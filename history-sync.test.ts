@@ -122,6 +122,43 @@ describe("revisioned memory", () => {
     expect(sync.revision).toBe(1);
   });
 
+  test("retry digests preserve array order and arbitrary nested keys across restarts", () => {
+    const metadata = { ["__proto__"]: "first", constructor: 2, nested: [{ a: 1, b: 2 }, { c: 3 }] };
+    const update = { ...mutation, upsert_tasks: [{ ...task, metadata }] };
+    expect(apply(update).outcome).toBe("committed");
+    const receipt = db.query("SELECT last_update,last_digest FROM sync_state").get();
+    expect(receipt).toEqual({ last_update: null, last_digest: expect.stringMatching(/^[a-f0-9]{64}$/) });
+    const resumed = new HistorySync(db, "account");
+    resumed.confirm();
+    const reordered = { nested: [{ b: 2, a: 1 }, { c: 3 }], constructor: 2, ["__proto__"]: "first" };
+    const retry = (fields: Fields) => replies({ type: "memory.update", update: {
+      next_task_id: 2, upsert_items: [item], upsert_files: [file], upsert_tasks: [{ metadata: fields, ...task }],
+      update_id: "u1", base_revision: 0,
+    } }, resumed)[0]!;
+    expect(retry(reordered)).toMatchObject({ outcome: "committed", revision: 1 });
+    expect(retry({ ...reordered, ["__proto__"]: "second" }).reason).toBe("revision_conflict");
+    expect(retry({ ...reordered, nested: [...reordered.nested].reverse() }).reason).toBe("revision_conflict");
+  });
+
+  test("confirmation migrates a legacy receipt and prunes expired text without losing replay detection", () => {
+    const update = { base_revision: 0, update_id: "legacy",
+      upsert_items: [{ ...item, text: "expired plaintext", expires_at: item.created }] };
+    expect(apply(update).outcome).toBe("committed");
+    db.exec("ALTER TABLE sync_state DROP COLUMN last_digest");
+    db.run("UPDATE sync_state SET last_update=?", [JSON.stringify(update)]);
+    const row = () => db.query("SELECT * FROM sync_state").get();
+    const resumed = new HistorySync(db, "account");
+    expect(row()).toMatchObject({ last_update: JSON.stringify(update) });
+    resumed.confirm();
+    expect(row()).toMatchObject({ last_update: null, last_digest: expect.stringMatching(/^[a-f0-9]{64}$/) });
+    expect(JSON.stringify(row())).not.toContain("expired plaintext");
+    const again = new HistorySync(db, "account");
+    again.confirm();
+    expect(apply(update, again)).toMatchObject({ outcome: "committed", revision: 1 });
+    expect(apply({ ...update, upsert_items: [item] }, again).reason).toBe("revision_conflict");
+    expect(storedState().items).toEqual([]);
+  });
+
   test("writer conflict and failed startup do not replace a committed history", () => {
     const other = new HistorySync(db, "account");
     other.confirm();

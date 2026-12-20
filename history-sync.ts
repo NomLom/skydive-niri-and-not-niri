@@ -1,7 +1,6 @@
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
-import { isDeepStrictEqual } from "node:util";
 import { check, encode, event, identifier, integer, KiB, MiB, object, type Fields } from "./protocol";
 
 const CHUNK = 32 * KiB;
@@ -35,7 +34,10 @@ type Snapshot = Record<Collection, Fields[]> & {
   next_task_id: number;
   last_update_id?: string;
 };
-type Stored = { id: string; number: number; revision: number; snapshot: string; last_update: string | null; last_activity: number | null };
+type Stored = {
+  id: string; number: number; revision: number; snapshot: string;
+  last_update: string | null; last_digest: string | null; last_activity: number | null;
+};
 type Attachment = { id: string; item: string; media: string; size: number };
 type Download = { attachment: Attachment; transfer: string; chunks: Chunks };
 type Pending = {
@@ -46,6 +48,17 @@ type Pending = {
   download?: Download;
 };
 export type Frame = string | Buffer;
+
+// Retry equality ignores JSON object key order but preserves array order.
+// Object.fromEntries also preserves keys such as "__proto__" as data.
+function updateDigest(update: Fields) {
+  const canonical = JSON.stringify(update, (_, value: unknown) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+    const row = object(value);
+    return Object.fromEntries(Object.keys(row).sort().map(key => [key, row[key]]));
+  });
+  return createHash("sha256").update(canonical).digest("hex");
+}
 
 function list(value: unknown): unknown[] {
   if (value === undefined) return [];
@@ -354,24 +367,27 @@ export class HistorySync {
   private readonly originalAttachments: Map<string, Attachment>;
   private assembling?: { id: string; chunks: Chunks };
   private pending?: Pending;
-  private lastUpdate?: Fields;
+  private lastDigest: string | null;
 
   constructor(private db: Database, private scope: string, fresh = false,
               mode: RestoreMode = "pagedTasks", private now = unixTime) {
     db.exec(`
       CREATE TABLE IF NOT EXISTS sync_state (
         scope TEXT PRIMARY KEY, id TEXT NOT NULL UNIQUE, number INTEGER NOT NULL,
-        revision INTEGER NOT NULL, snapshot TEXT NOT NULL, last_update TEXT, last_activity INTEGER
+        revision INTEGER NOT NULL, snapshot TEXT NOT NULL, last_update TEXT, last_digest TEXT, last_activity INTEGER
       );
       CREATE TABLE IF NOT EXISTS sync_attachments (
         history_id TEXT NOT NULL, id TEXT NOT NULL, media TEXT NOT NULL, bytes BLOB NOT NULL,
         PRIMARY KEY (history_id, id)
       );
     `);
-    if (!db.query("SELECT 1 FROM pragma_table_info('sync_state') WHERE name='last_activity'").get())
+    const columns = new Set(db.query<{ name: string }, []>("PRAGMA table_info(sync_state)").all().map(c => c.name));
+    if (!columns.has("last_activity"))
       db.exec("ALTER TABLE sync_state ADD COLUMN last_activity INTEGER");
+    if (!columns.has("last_digest"))
+      db.exec("ALTER TABLE sync_state ADD COLUMN last_digest TEXT");
     const stored = db.query<Stored, [string]>(
-      "SELECT id, number, revision, snapshot, last_update, last_activity FROM sync_state WHERE scope=?"
+      "SELECT id, number, revision, snapshot, last_update, last_digest, last_activity FROM sync_state WHERE scope=?"
     ).get(scope);
     const retained = fresh ? null : stored;
     this.preserve = !!retained;
@@ -383,7 +399,10 @@ export class HistorySync {
     };
     this.snapshot = retained ? JSON.parse(retained.snapshot) :
       { version: 1, revision: 0, next_task_id: 1, tasks: [], files: [], items: [] };
-    if (retained?.last_update) this.lastUpdate = JSON.parse(retained.last_update);
+    // Legacy stores retain a second copy of the last mutation, even after
+    // pruning. Replace it in the same transaction as startup confirmation.
+    this.lastDigest = retained?.last_update ? updateDigest(object(JSON.parse(retained.last_update))) :
+      retained?.last_digest ?? null;
     const count = this.snapshot.items.length;
     this.expired = prune(this.snapshot, now(), this.history.retention_days);
     this.pruned = count !== this.snapshot.items.length;
@@ -423,8 +442,10 @@ export class HistorySync {
           this.db.run("DELETE FROM sync_attachments WHERE history_id=? AND id=?", [previous.id, id]);
         if (previous.id !== this.history.id)
           this.db.run("UPDATE sync_attachments SET history_id=? WHERE history_id=?", [this.history.id, previous.id]);
-        this.db.run("UPDATE sync_state SET id=?,number=?,snapshot=coalesce(?,snapshot),last_activity=? WHERE scope=?",
-          [this.history.id, this.history.number, this.pruned ? JSON.stringify(this.snapshot) : null, this.now(), this.scope]);
+        this.db.run(`UPDATE sync_state SET id=?,number=?,snapshot=coalesce(?,snapshot),
+          last_update=NULL,last_digest=?,last_activity=? WHERE scope=?`,
+          [this.history.id, this.history.number, this.pruned ? JSON.stringify(this.snapshot) : null,
+            this.lastDigest, this.now(), this.scope]);
       } else {
         this.db.run("INSERT OR REPLACE INTO sync_state (scope,id,number,revision,snapshot,last_activity) VALUES (?,?,?,?,?,?)",
           [this.scope, this.history.id, this.history.number, 0, JSON.stringify(this.snapshot), this.now()]);
@@ -448,12 +469,14 @@ export class HistorySync {
   private commit(pending: Pending) {
     const { update, next, received } = pending;
     const id = identifier(update.update_id);
+    const digest = updateDigest(update);
     const refs = attachments(next);
     const retired = new Map<string, Buffer>();
     this.db.transaction(() => {
       const changed = this.db.run(
-        "UPDATE sync_state SET revision=?, snapshot=?, last_update=?, last_activity=? WHERE scope=? AND id=? AND revision=?",
-        [next.revision, JSON.stringify(next), JSON.stringify(update), this.now(), this.scope, this.history.id, this.revision]
+        `UPDATE sync_state SET revision=?, snapshot=?, last_update=NULL, last_digest=?, last_activity=?
+         WHERE scope=? AND id=? AND revision=?`,
+        [next.revision, JSON.stringify(next), digest, this.now(), this.scope, this.history.id, this.revision]
       );
       if (changed.changes !== 1) throw new Conflict("Stale history writer");
       for (const [blobId, data] of received) {
@@ -471,7 +494,7 @@ export class HistorySync {
     }).immediate();
     for (const [key, bytes] of retired) this.retired.set(key, bytes);
     this.snapshot = next;
-    this.lastUpdate = update;
+    this.lastDigest = digest;
     this.pending = undefined;
     return this.reply(id);
   }
@@ -491,7 +514,7 @@ export class HistorySync {
     if (id === this.snapshot.last_update_id) {
       const current = this.current();
       const same = current?.id === this.history.id && current.revision === this.revision &&
-        isDeepStrictEqual(update, this.lastUpdate);
+        updateDigest(update) === this.lastDigest;
       return this.reply(id, same ? undefined : "revision_conflict");
     }
     if (integer(update.base_revision) !== this.revision) return this.reply(id, "revision_conflict");
