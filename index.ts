@@ -1,3 +1,4 @@
+import { check, decode, object, offerBody, openChannel, requestClose, SessionState } from "./protocol";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -72,110 +73,85 @@ async function main() {
     },
   });
 
-  pc.addTransceiver("audio", { direction: "sendrecv" });
-  pc.addTransceiver("video", { direction: "sendonly" });
+  try {
+    pc.addTransceiver("audio", { direction: "sendrecv" });
+    pc.addTransceiver("video", { direction: "sendonly" });
 
-  const dc = pc.createDataChannel("oai-events", { ordered: true });
-  dc.stateChanged.subscribe((state) => {
-    console.log("[DC] state:", state);
-  });
-  dc.onMessage.subscribe((msg) => {
-    const text = typeof msg === "string" ? msg : Buffer.from(msg).toString("utf8");
-    console.log("[DC] recv:", text.slice(0, 500));
-  });
-
-  pc.iceConnectionStateChange.subscribe((state) => {
-    console.log("[ICE] state:", state);
-  });
-  pc.connectionStateChange.subscribe((state) => {
-    console.log("[PC] state:", state);
-  });
-
-  const offer = await pc.createOffer();
-  await pc.setLocalDescription(offer);
-
-  // Wait briefly for ICE gathering
-  await new Promise<void>((resolve) => {
-    if (pc.iceGatheringState === "complete") return resolve();
-    const timer = setTimeout(resolve, 2000);
-    pc.iceGatheringStateChange.subscribe((s) => {
-      if (s === "complete") {
-        clearTimeout(timer);
-        resolve();
-      }
+    const dc = openChannel(pc);
+    const state = new SessionState();
+    const ready = Promise.withResolvers<void>();
+    void ready.promise.catch(() => {});
+    dc.stateChanged.subscribe(status => {
+      if (status === "closed") ready.reject(new Error("DataChannel closed"));
     });
-  });
+    dc.onMessage.subscribe(data => {
+      try {
+        const message = decode(data);
+        if (message.type === "session.created") {
+          state.created(object(message.session), undefined, 0);
+          ready.resolve();
+        } else if (message.type === "error" || message.type === "session.closed") {
+          ready.reject(new Error(message.type));
+        }
+      } catch (error) { ready.reject(error); }
+    });
 
-  const localSdp = pc.localDescription?.sdp ?? offer.sdp;
-  console.log("[3] Created local SDP offer (" + localSdp.length + " bytes)");
+    pc.iceConnectionStateChange.subscribe((state) => {
+      console.log("[ICE] state:", state);
+    });
+    pc.connectionStateChange.subscribe((state) => {
+      console.log("[PC] state:", state);
+    });
 
-  // Step 3: Exchange SDP with https://chatgpt.com/realtime/sd
-  const connectUrl = "https://chatgpt.com/realtime/sd";
-  console.log("[4] POST", connectUrl, "(Content-Type: application/json) ...");
-  const res = await fetch(connectUrl, {
-    method: "POST",
-    headers: {
-      ...baseHeaders,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      session: {
-        type: "skydive",
-        computer: {
-          platform: "macos",
-          timing: {
-            client_action_freshness: true,
-          },
-        },
-      },
-      transport: {
-        type: "webrtc",
-        sdp: localSdp,
-      },
-    }),
-  });
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
 
-  const contentType = res.headers.get("content-type") ?? "";
-  const bodyText = await res.text();
-  console.log("    status:", res.status, res.statusText, "content-type:", contentType);
-  if (!res.ok) {
-    console.log("    response body:", bodyText.slice(0, 1000));
-    pc.close();
-    return;
-  }
-
-  let answerSdp = bodyText;
-  if (contentType.includes("application/json")) {
-    const json = JSON.parse(bodyText);
-    console.log("    JSON keys:", Object.keys(json));
-    console.log("    session:", JSON.stringify(json.session));
-    answerSdp = json.transport?.sdp ?? json.sdp ?? json.answer?.sdp ?? bodyText;
-  }
-
-  console.log("[5] Received remote SDP answer (" + answerSdp.length + " bytes), setting remote description...");
-  console.log("    offer  m-lines:", localSdp.split(/\r?\n/).filter((l) => l.startsWith("m=")));
-  console.log("    answer m-lines:", answerSdp.split(/\r?\n/).filter((l) => l.startsWith("m=")));
-  await pc.setRemoteDescription({ type: "answer", sdp: answerSdp });
-
-  // Wait up to 10s for DataChannel open + initial messages
-  await new Promise<void>((resolve) => {
-    const timer = setTimeout(resolve, 10000);
-    dc.stateChanged.subscribe((s) => {
-      if (s === "open") {
-        console.log("[6] DataChannel OPEN! Waiting 3s for session.created...");
-        setTimeout(() => {
+    // Wait briefly for ICE gathering
+    await new Promise<void>((resolve) => {
+      if (pc.iceGatheringState === "complete") return resolve();
+      const timer = setTimeout(resolve, 2000);
+      pc.iceGatheringStateChange.subscribe((s) => {
+        if (s === "complete") {
           clearTimeout(timer);
           resolve();
-        }, 3000);
-      }
+        }
+      });
     });
-  });
 
-  console.log("[7] Done. Final PC state:", pc.connectionState, "ICE:", pc.iceConnectionState, "DC:", dc.readyState);
-  pc.close();
+    const localSdp = pc.localDescription?.sdp ?? offer.sdp;
+    console.log("[3] Created local SDP offer (" + localSdp.length + " bytes)");
+
+    // Step 3: Exchange SDP with https://chatgpt.com/realtime/sd
+    const connectUrl = "https://chatgpt.com/realtime/sd";
+    console.log("[4] POST", connectUrl, "(Content-Type: application/json) ...");
+    const res = await fetch(connectUrl, {
+      method: "POST",
+      headers: {
+        ...baseHeaders,
+        "Content-Type": "application/json",
+      },
+      signal: AbortSignal.timeout(20_000),
+      body: offerBody({ type: "skydive", computer: { platform: "macos" } }, localSdp),
+    });
+    check(res.ok, `Session request failed: HTTP ${res.status}`);
+    const sdp = state.answer(await res.json());
+    const timeout = setTimeout(() => ready.reject(new Error("session.created timed out")), 15_000);
+    try {
+      await pc.setRemoteDescription({ type: "answer", sdp });
+      await ready.promise;
+      console.log("[session] Session ID verified");
+      const request = state.closing();
+      if (request) await requestClose(dc, request);
+    } finally {
+      clearTimeout(timeout);
+      state.closed();
+    }
+  } finally {
+    await pc.close();
+  }
 }
 
-main().catch((err) => {
+if (import.meta.main) main().catch((err) => {
   console.error("Error:", err);
   process.exit(1);
 });

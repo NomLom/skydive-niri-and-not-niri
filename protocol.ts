@@ -1,0 +1,243 @@
+import type { RTCDataChannel, RTCPeerConnection } from "werift";
+
+export const KiB = 1024;
+export const MiB = 1024 * KiB;
+export const MAX_EVENT = 64 * KiB;
+export const CHANNEL_ID = 0;
+export type Fields = Record<string, unknown>;
+export type Message = Fields & { type: string };
+
+export function check(ok: unknown, message: string): asserts ok {
+  if (!ok) throw new Error(message);
+}
+
+export function object(value: unknown): Fields {
+  check(value && typeof value === "object" && !Array.isArray(value), "Expected an object");
+  return value as Fields;
+}
+
+export function identifier(value: unknown): string {
+  check(typeof value === "string" && value.length > 0 && value.length <= 512 && !value.includes("\0"), "Invalid identifier");
+  return value;
+}
+
+export function integer(value: unknown, min = 0): number {
+  check(typeof value === "number" && Number.isSafeInteger(value) && value >= min, "Invalid integer");
+  return value;
+}
+
+export function event(type: string, fields: Fields = {}): Message {
+  return { ...fields, type, event_id: crypto.randomUUID() };
+}
+
+export function encode(data: Fields, max = MAX_EVENT): string {
+  const json = JSON.stringify(data);
+  check(Buffer.byteLength(json) <= max, "Message exceeds byte limit");
+  return json;
+}
+
+export function decode(data: string | Buffer): Message {
+  check(Buffer.byteLength(data) <= MAX_EVENT, "Oversized event");
+  const json = typeof data === "string" ? data : new TextDecoder("utf-8", { fatal: true }).decode(data);
+  const message = object(JSON.parse(json));
+  check(typeof message.type === "string" && message.type, "Missing event type");
+  return message as Message;
+}
+
+export function openChannel(pc: Pick<RTCPeerConnection, "createDataChannel">) {
+  return pc.createDataChannel("", { negotiated: true, id: CHANNEL_ID, ordered: true });
+}
+
+export function offerBody(session: Fields, sdp: string) {
+  if (session.state_snapshot) encode(object(session.state_snapshot), 7 * MiB);
+  encode(session, 8 * MiB);
+  return encode({ session, transport: { type: "webrtc", dcid: CHANNEL_ID, sdp } }, 10 * MiB);
+}
+
+export function parseAnswer(value: unknown) {
+  const answer = object(value);
+  const transport = object(answer.transport);
+  check(transport.type === "webrtc" && typeof transport.sdp === "string" && transport.sdp.trim(),
+    "Invalid WebRTC answer");
+  return { id: identifier(object(answer.session).id), sdp: transport.sdp };
+}
+
+export function selectedDot(payload: unknown) {
+  const selection = object(object(payload).selection);
+  if (selection.available === true) return identifier(selection.aeon_id ?? selection.aeonId);
+}
+
+// Wait for the protocol reply, not just the local SCTP queue to empty.
+export async function requestClose(dc: RTCDataChannel, message: Message) {
+  if (dc.readyState !== "open") return;
+  const done = Promise.withResolvers<void>();
+  const listener = dc.onMessage.subscribe(data => {
+    try { if (decode(data).type === "session.closed") done.resolve(); } catch { /* already closing */ }
+  });
+  const state = dc.stateChanged.subscribe(status => { if (status === "closed") done.resolve(); });
+  const timeout = setTimeout(() => done.resolve(), 1000);
+  try {
+    dc.send(encode(message));
+    await done.promise;
+  } finally {
+    clearTimeout(timeout);
+    listener.unSubscribe();
+    state.unSubscribe();
+  }
+}
+
+export class SessionState {
+  private answerId?: string;
+  private phase: "opening" | "ready" | "closing" | "closed" = "opening";
+  private inputs = new Map<string, string>();
+  private nextBatch?: number;
+  private terminal = new Set<string>();
+  private cancelled = new Set<string>();
+  private pending = new Map<string, { controller: AbortController; type: string }>();
+  private safetyChecks = new Map<string, PromiseWithResolvers<boolean>>();
+
+  get ready() { return this.phase === "ready"; }
+
+  answer(value: unknown) {
+    check(this.phase === "opening" && !this.answerId, "Unexpected answer");
+    const answer = parseAnswer(value);
+    this.answerId = answer.id;
+    return answer.sdp;
+  }
+
+  created(session: Fields, expected: { id: string; number: number; resume: boolean } | undefined, revision: number) {
+    check(this.phase === "opening" && this.answerId, "Unexpected session.created");
+    check(session.id === this.answerId, "Session ID mismatch");
+    if (expected?.resume || session.state_revision != null)
+      check(session.state_revision === revision, "Restored state revision mismatch");
+    if (expected && (expected.resume || session.history != null)) {
+      const history = object(session.history);
+      check(history.id === expected.id && (history.number == null || history.number === expected.number),
+        "Restored history mismatch");
+    }
+    this.phase = "ready";
+    return this.answerId;
+  }
+
+  submit(text: string, send: (message: Message) => void) {
+    check(this.ready, "Session is not ready");
+    const size = Buffer.byteLength(text);
+    check(size >= 1 && size <= 8192, "Input must be 1–8192 UTF-8 bytes");
+    const submission_id = crypto.randomUUID();
+    const message = event("input.text.append", { text, source: "typed", submission_id });
+    const id = identifier(message.event_id);
+    this.inputs.set(id, submission_id);
+    try { send(message); } catch (e) { this.inputs.delete(id); throw e; }
+    return submission_id;
+  }
+
+  receipt(message: Fields) {
+    const id = identifier(message.client_event_id);
+    const submission = this.inputs.get(id);
+    check(this.ready && submission && message.delivery === "inference_transport" &&
+      (message.submission_id == null || message.submission_id === submission), "Invalid input receipt");
+    this.inputs.delete(id);
+    return submission;
+  }
+
+  rejectInput(message: Fields) {
+    if (typeof message.client_event_id !== "string") return;
+    const submission = this.inputs.get(message.client_event_id);
+    this.inputs.delete(message.client_event_id);
+    return submission;
+  }
+
+  // Register cancellation on receipt, even while a previously queued batch is running.
+  batch(message: Fields) {
+    check(this.ready && Array.isArray(message.updates), "Invalid command batch");
+    const seq = integer(message.batch_seq);
+    if (this.nextBatch !== undefined) {
+      if (seq < this.nextBatch) return [];
+      check(seq === this.nextBatch, "Command batch gap");
+    }
+    const updates = message.updates.map(object);
+    if (message.input_video_capture_ntp_ms != null) integer(message.input_video_capture_ntp_ms);
+    check(this.pending.size + updates.length <= 4096, "Desktop queue full");
+    for (const u of updates) {
+      check(["ready", "begin", "delta", "cancelled"].includes(String(u.op)), "Invalid command update");
+      identifier(u.command_id);
+      if (u.op === "ready") object(u.command);
+      if (u.input_video_capture_ntp_ms != null) integer(u.input_video_capture_ntp_ms);
+    }
+    this.nextBatch = seq + 1;
+    for (const u of updates) {
+      const id = identifier(u.command_id);
+      if (u.op === "cancelled") {
+        this.cancelled.add(id);
+        this.pending.get(id)?.controller.abort("cancelled");
+        this.pending.delete(id);
+        continue;
+      }
+      if (this.terminal.has(id) || !this.active(id)) continue;
+      const command = u.op === "ready" ? object(u.command) : undefined;
+      const type = String(command?.type ?? u.command_type ?? "").replace(/^computer\./, "");
+      if (type === "confirm.cancel" && command) {
+        for (const pending of this.pending.values())
+          if (pending.type === "confirm") pending.controller.abort("review_cancelled");
+      }
+      const entry = this.pending.get(id) ?? { controller: new AbortController(), type };
+      if (type) entry.type = type;
+      this.pending.set(id, entry);
+    }
+    return updates;
+  }
+
+  signal(id: string) { return this.pending.get(id)?.controller.signal; }
+  finish(id: string) { this.pending.delete(id); }
+  interrupt(reason: string) {
+    for (const entry of this.pending.values()) {
+      if (reason !== "closed" && ["confirm.cancel", "release"].includes(entry.type)) continue;
+      entry.controller.abort(reason);
+    }
+  }
+
+  safety(message: Message) {
+    const id = identifier(message.check_id);
+    if (message.type === "computer.safety.started") {
+      check(!this.safetyChecks.has(id), "Duplicate safety check");
+      this.safetyChecks.set(id, Promise.withResolvers<boolean>());
+      return;
+    }
+    const gate = this.safetyChecks.get(id);
+    check(gate, "Unknown safety check");
+    this.safetyChecks.delete(id);
+    gate.resolve(message.outcome === "allowed");
+  }
+
+  // Capture checks already pending at enqueue time, even if they finish
+  // before an earlier command releases the queue.
+  permission() {
+    const checks = Array.from(this.safetyChecks.values(), gate => gate.promise);
+    return Promise.all(checks).then(results => this.ready && results.every(Boolean));
+  }
+
+  active(id: string) { return this.ready && !this.cancelled.has(id); }
+  claim(id: string) {
+    if (!this.active(id) || this.terminal.has(id)) return false;
+    this.terminal.add(id);
+    return true;
+  }
+
+  closing() {
+    if (!this.ready) return;
+    this.phase = "closing";
+    this.interrupt("closed");
+    return event("session.close");
+  }
+
+  closed() {
+    this.phase = "closed";
+    this.interrupt("closed");
+    this.pending.clear();
+    this.inputs.clear();
+    this.cancelled.clear();
+    this.terminal.clear();
+    for (const gate of this.safetyChecks.values()) gate.resolve(false);
+    this.safetyChecks.clear();
+  }
+}
