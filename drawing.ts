@@ -70,6 +70,10 @@ function text(value: unknown) {
 }
 export class CanvasLimitError extends Error {}
 const MAX_CANVAS_RESULTS = 32;
+function canvasPair(value: unknown) {
+  check(Array.isArray(value) && value.length === 2 && value.every(Number.isSafeInteger), "Invalid canvas coordinate pair");
+  return point(value);
+}
 function extent(cmd: Fields) {
   const start = point(cmd.origin ?? cmd.from ?? cmd.at ?? cmd);
   if (cmd.to != null) {
@@ -304,11 +308,11 @@ export class Drawings {
     const canvas = cmd.canvas_id == null ? undefined : name(cmd.canvas_id);
     const match = (s: Shape) => s.canvas === canvas && s.id === id;
     if (kind === "canvas") {
-      const cid = canvas ?? crypto.randomUUID();
-      const [a, b] = extent(cmd);
-      const panel = { ...a, id: cid, title: text(cmd.title ?? "Canvas"),
-        width: number(b.x - a.x, 1), height: number(b.y - a.y, 1) };
-      next.canvases = next.canvases.filter(c => c.id !== cid);
+      check(typeof cmd.canvas_id === "string" && canvas && !/\p{White_Space}/u.test(canvas), "Invalid canvas ID");
+      const origin = canvasPair(cmd.origin), size = canvasPair(cmd.size);
+      const panel = { ...origin, id: canvas, title: text(cmd.title ?? "Canvas"),
+        width: number(size.x, 1), height: number(size.y, 1) };
+      next.canvases = next.canvases.filter(c => c.id !== canvas);
       next.canvases.push(panel);
     } else if (kind === "annotations.clear") {
       next.shapes = [];

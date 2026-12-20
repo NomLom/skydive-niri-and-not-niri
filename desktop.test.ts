@@ -389,6 +389,26 @@ test("a bad drawing or unsupported angle cannot alter the displayed scene", asyn
   expect(f.reports.every(r => r.status === "failed")).toBeTrue();
 });
 
+test("canvas creation requires a whitespace-free ID and integer origin and size pairs before rendering", async () => {
+  const f = await fixture();
+  await f.frame();
+  const valid = { canvas_id: "panel", origin: [1, 2], size: [300, 200] };
+  await f.enqueue(ready("create", "canvas", valid));
+  const invalid = [
+    { canvas_id: undefined }, { canvas_id: 7 }, { canvas_id: "" }, { canvas_id: "bad id" }, { canvas_id: "a\u3000b" },
+    { origin: undefined, at: [3, 4] }, { origin: [1] }, { origin: { x: 1, y: 2 } }, { origin: [1, 2.5] },
+    { size: undefined, to: [20, 20] }, { size: [20, 20, 1] }, { size: { width: 20, height: 20 } },
+    { size: [10.5, 20] }, { size: ["20", 20] }, { size: [0, 1] },
+  ];
+  for (const [i, fields] of invalid.entries())
+    await f.enqueue(ready(String(i), "canvas", { ...valid, ...fields }));
+  expect(f.reports[0]?.status).toBe("succeeded");
+  expect(f.reports.slice(1).every(r => r.status === "failed")).toBeTrue();
+  expect(f.scenes).toHaveLength(1);
+  await f.enqueue(ready("list", "canvas.list"));
+  expect(f.reports.at(-1)?.output?.canvases).toEqual([{ canvas_id: "panel", status: "open" }]);
+});
+
 test("canvas.list enforces its output limit without dropping open canvases", async () => {
   const f = await fixture();
   await f.frame();
