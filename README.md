@@ -1,4 +1,4 @@
-# skydive-niri
+# skydive-niri-and-not-niri
 
 Unofficial Linux client for OpenAI Skydive. Share a monitor and control your
 Wayland or X11 desktop with text or voice.
