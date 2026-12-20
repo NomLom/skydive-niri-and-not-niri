@@ -583,6 +583,31 @@ test("preview changes are reversible and final commands render once", async () =
   expect(f.scenes.at(-1)?.shapes[0]?.points.at(-1)).toEqual({ x: 9, y: 3 });
 });
 
+test("only a committed clear discards the drawing preview", async () => {
+  for (const failure of ["before", "during", "renderer"]) {
+    const controller = new AbortController();
+    const scenes: Scene[] = [];
+    let failClear = true;
+    const drawings = new Drawings({ drawing: true, async render(scene) {
+      if (failClear && !scene.shapes.length) {
+        if (failure === "renderer") throw new Error("clear rejected");
+        controller.abort();
+      }
+      scenes.push(scene);
+    } }, { width: 100, height: 100 });
+    await drawings.update("draft", { op: "begin", preview: { at: [2, 3], text: "one" } });
+    if (failure === "before") controller.abort();
+    await expect(drawings.execute("annotations.clear", {}, controller.signal)).rejects.toThrow();
+    expect(scenes.at(-1)?.shapes[0]?.text).toBe("one");
+    await drawings.update("draft", { op: "delta", append: " two" });
+    expect(scenes.at(-1)?.shapes[0]?.text).toBe("one two");
+    failClear = false;
+    await drawings.execute("annotations.clear", {}, new AbortController().signal);
+    await drawings.update("draft", { op: "delta", append: " three" });
+    expect(scenes.at(-1)?.shapes).toEqual([]);
+  }
+});
+
 test("the renderer receives one selection path and no editing state within the scene byte limit", async () => {
   const scenes: Scene[] = [];
   const drawings = new Drawings({ drawing: true, async render(scene) { scenes.push(scene); } },

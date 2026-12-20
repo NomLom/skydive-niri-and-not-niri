@@ -296,11 +296,17 @@ export class Drawings {
       check(prior.length + u.append.length <= 8192, "Ink preview too long");
       cmd.points = [...prior, ...u.append];
     }
-    if (cmd.type === "label" && !cmd.text || cmd.type === "ink" && !(Array.isArray(cmd.points) && cmd.points.length) && !cmd.text) return;
+    const draft = this.previewScene();
+    if (draft !== this.scene) await this.paint(draft);
+  }
+  private previewScene(): DrawingState {
+    const cmd = this.preview?.command;
+    if (!cmd || (!cmd.text && !(cmd.type === "ink" && Array.isArray(cmd.points) && cmd.points.length)))
+      return this.scene;
     const draft = { ...this.scene, shapes: [...this.scene.shapes] };
     if (cmd.type === "label") draft.shapes.push(shape("label", cmd));
     else ink(draft, cmd, this.clipboard);
-    await this.paint(draft);
+    return draft;
   }
   async execute(kind: string, cmd: Fields, signal: AbortSignal) {
     check(this.renderer.drawing, "Drawing UI unavailable");
@@ -329,7 +335,6 @@ export class Drawings {
       next.textBackground = undefined;
       next.cursors = {};
       next.selection = undefined;
-      this.preview = undefined;
       next.canvases = [];
       clipboard = [];
     } else {
@@ -356,10 +361,12 @@ export class Drawings {
       await this.paint(next);
       signal.throwIfAborted();
     } catch (error) {
-      if ((animate || signal.aborted) && this.renderer.drawing) await this.paint(this.scene);
+      if ((animate || signal.aborted) && this.renderer.drawing)
+        await this.paint(kind === "annotations.clear" ? this.previewScene() : this.scene);
       throw error;
     }
     if (kind === "annotations.clear") {
+      this.preview = undefined;
       for (const canvas of this.scene.canvases) this.closed.add(canvas.id);
       // Keep one list's worth of recently closed canvases after a clear.
       while (this.closed.size > MAX_CANVAS_RESULTS) this.closed.delete(this.closed.values().next().value!);
