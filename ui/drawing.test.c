@@ -29,11 +29,12 @@ int main(void) {
     test_confirmation();
     assert(scene_render("{\"width\":100,\"height\":100,\"canvases\":[],\"shapes\":["
         "{\"kind\":\"fill\",\"points\":[{\"x\":10,\"y\":10},{\"x\":40,\"y\":40}],\"fill\":\"#ff0000\"},"
-        "{\"kind\":\"eraser\",\"points\":[{\"x\":20,\"y\":15},{\"x\":20,\"y\":30}],\"width\":4},"
+        "{\"kind\":\"eraser\",\"points\":[{\"x\":20,\"y\":15},{\"x\":20,\"y\":30}],\"width\":4,\"selected\":true},"
         "{\"kind\":\"circle\",\"points\":[{\"x\":70,\"y\":70}],\"radius\":10,\"end\":360,\"fill\":\"#00ff00\"},"
         "{\"kind\":\"label\",\"points\":[{\"x\":5,\"y\":50}],\"text\":\"Hi\",\"size\":16,\"stroke\":\"#ffffff\"}"
         "]}", 200, 200));
     assert(pixel(25, 25) == 0xffff0000);
+    assert(pixel(40, 30) == 0xff009fff);
     assert(pixel(40, 40) == 0);
     assert(pixel(140, 140) == 0xff00ff00);
     int glyph = 0;
