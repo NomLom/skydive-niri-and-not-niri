@@ -1,5 +1,6 @@
 {
   "name": "skydive-niri",
+  "license": "MIT",
   "module": "skydive-niri.ts",
   "type": "module",
   "private": true,
