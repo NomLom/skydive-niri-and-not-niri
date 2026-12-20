@@ -625,7 +625,12 @@ int main(int argc, char **argv) {
                     if (tmp[i] == '\n') {
                         linebuf[linelen] = '\0';
                         int nx = 0, ny = 0;
-                        if (sscanf(linebuf, "move %d %d", &nx, &ny) == 2) {
+                        double degrees;
+                        if (sscanf(linebuf, "angle %lf", &degrees) == 1 && fabs(degrees) <= 360) {
+                            target_angle = angle + wrap_angle(degrees * M_PI / 180.0 - angle);
+                            visible = 1; moving = 1; dirty = 1;
+                            clock_gettime(CLOCK_MONOTONIC, &last_tick);
+                        } else if (sscanf(linebuf, "move %d %d", &nx, &ny) == 2) {
                             if (!visible) { x = nx; y = ny; }
                             double dx = nx - x, dy = ny - y;
                             if (hypot(dx, dy) > 4.0) {

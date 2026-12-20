@@ -733,12 +733,19 @@ static void draw_mic_icon(cairo_t *cr, Rect r, int on, int hovered) {
     }
 }
 
+#include "drawing.h"
+
 static void render_frame(double t) {
     memset(g_pixels, 0, g_buf_size);
 
     cairo_surface_t *surf = cairo_image_surface_create_for_data(
         (unsigned char *)g_pixels, CAIRO_FORMAT_ARGB32, g_width, g_height, g_width * 4);
     cairo_t *cr = cairo_create(surf);
+
+    if (drawing_layer) {
+        cairo_set_source_surface(cr, drawing_layer, 0, 0);
+        cairo_paint(cr);
+    }
 
     /* 1. Optional Ink dim backdrop */
     if (g_ink_bg) {
@@ -962,7 +969,17 @@ static void commit_frame(void) {
 
 static void handle_stdin_line(const char *line) {
     int nx = 0, ny = 0, ms = 0;
-    if (sscanf(line, "move %d %d", &nx, &ny) == 2) {
+    double degrees;
+    if (sscanf(line, "angle %lf", &degrees) == 1 && fabs(degrees) <= 360) {
+        g_atangle = g_aangle + wrap_angle(degrees * M_PI / 180.0 - g_aangle);
+        g_avisible = 1;
+    } else if (strncmp(line, "scene ", 6) == 0) {
+        char *json;
+        unsigned long serial = strtoul(line + 6, &json, 10);
+        int ok = *json == ' ' && scene_render(json + 1, g_width, g_height);
+        printf("scene %lu %s\n", serial, ok ? "ok" : "err");
+        fflush(stdout);
+    } else if (sscanf(line, "move %d %d", &nx, &ny) == 2) {
         move_agent_cursor(nx, ny, 0);
     } else if (sscanf(line, "click %d %d", &nx, &ny) == 2) {
         move_agent_cursor(nx, ny, 1);
@@ -1142,7 +1159,8 @@ int main(int argc, char **argv) {
     }
 
     if (g_live_mode) fcntl(STDIN_FILENO, F_SETFL, O_NONBLOCK);
-    char linebuf[8192];
+    static char linebuf[1024 * 1024 + 64];
+    if (g_live_mode) { printf("ui_ready 1 %d\n", g_vkb_mgr_id != 0); fflush(stdout); }
     size_t linelen = 0;
 
     struct timespec start_ts, last_ts;
@@ -1161,7 +1179,7 @@ int main(int argc, char **argv) {
             if (pfds[0].revents & POLLIN) wl_process_events();
             if (pfds[0].revents & (POLLERR | POLLHUP)) break;
             if (g_live_mode && (pfds[1].revents & POLLIN)) {
-                char tmp[512];
+                char tmp[16384];
                 ssize_t r = read(STDIN_FILENO, tmp, sizeof(tmp));
                 if (r == 0) break;
                 if (r > 0) {
