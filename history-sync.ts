@@ -144,6 +144,10 @@ function citedItems(snapshot: Snapshot) {
   return new Set(snapshot.files.flatMap(file => list(file.referenced_item_ids).map(identifier)));
 }
 
+function requiresCitation({ kind }: Fields) {
+  return kind === "observation" || kind === "image_header" || kind === "system_prompt";
+}
+
 function validateRelations(snapshot: Snapshot) {
   const tasks = new Set(snapshot.tasks.map(t => integer(t.id, 1)));
   const items = new Set(snapshot.items.map(t => identifier(t.id)));
@@ -163,7 +167,7 @@ function prune(snapshot: Snapshot, now: number, days: number) {
   snapshot.items = snapshot.items.filter(item => {
     if (cited.has(identifier(item.id))) return true;
     const text = item.kind === "user_text" || item.kind === "assistant_text";
-    if (!(typeof item.expires_at === "number" && item.expires_at <= now) &&
+    if (!requiresCitation(item) && !(typeof item.expires_at === "number" && item.expires_at <= now) &&
         !(text && typeof item.created === "number" && item.created <= now - days * 86400)) return true;
     for (const a of list(item.attachments)) expired.add(identifier(object(a).id));
     return false;
@@ -505,6 +509,14 @@ export class HistorySync {
     // Only restores of already-stored state can defer these rows.
     check(byteLength({ ...next, items: [] }) <= SNAPSHOT, "Tasks and files exceed the bootstrap limit");
     const cited = citedItems(next);
+    // Check upserts against the final file references before collecting older
+    // orphans (0x100457f48, 0x10045a094). commit() retires their blobs atomically.
+    for (const value of list(update.upsert_items)) {
+      const item = object(value);
+      check(!requiresCitation(item) || cited.has(identifier(item.id)), "Reference-only history has no citing file");
+    }
+    if (changed.size || deleted.size || list(update.delete_file_ids).length)
+      next.items = next.items.filter(item => !requiresCitation(item) || cited.has(identifier(item.id)));
     const known = attachments(this.snapshot);
     const missing: Attachment[] = [];
     let size = 0;
@@ -514,7 +526,6 @@ export class HistorySync {
         check(old.item === a.item && old.size === a.size && old.media === a.media, "Attachment identity changed");
         continue;
       }
-      check(cited.has(a.item), "Cannot download uncited history media");
       check(!this.retired.has(a.id), "Attachment ID already used by the archive");
       size += a.size;
       check(size <= MAX_ATTACHMENTS, "Attachments exceed update limit");

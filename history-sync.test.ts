@@ -431,6 +431,59 @@ function saveBlob() {
   expect(reply[0]?.outcome).toBe("committed");
 }
 
+function storedState() {
+  const row = db.query<{ snapshot: string }, []>("SELECT snapshot FROM sync_state WHERE scope='account'").get()!;
+  return JSON.parse(row.snapshot) as Fields;
+}
+
+test("reference-only items need a citing file even with no attachments", () => {
+  const refs = ["observation", "image_header", "system_prompt"].map((kind, i) => ({
+    ...itemFields, id: "session1/window0/item00000" + (i + 2), kind, ciphertext: "opaque",
+  }));
+  for (const ref of refs) {
+    expect(apply({ ...mutation, upsert_items: [ref] })).toMatchObject({ outcome: "rejected", revision: 0 });
+  }
+  const cite = { ...file, referenced_item_ids: refs.map(r => r.id) };
+  const second = { ...cite, id: "other", owner_task_id: null };
+  expect(apply({ ...mutation, upsert_items: [item, ...refs], upsert_files: [cite, second] }).outcome).toBe("committed");
+  expect(apply({ update_id: "u2", upsert_files: [{ ...second, revision: 2, referenced_item_ids: [] }] })
+    .outcome).toBe("committed");
+  expect(storedState().items).toHaveLength(4);
+  expect(apply({ update_id: "u3", delete_task_ids: [1], upsert_items: [{ ...refs[0], revision: 2 }] }))
+    .toMatchObject({ outcome: "rejected", revision: 2 });
+  expect(apply({ update_id: "u3", delete_task_ids: [1] }).outcome).toBe("committed");
+  expect(storedState().items).toEqual([item]);
+});
+
+test("removing the final citation retires the item and blob atomically for frozen reads", () => {
+  saveBlob();
+  const resumed = new HistorySync(db, "account");
+  resumed.confirm();
+  const edit = { update_id: "u2", upsert_files: [{ id: "cite", revision: 2, ciphertext: "new" }] };
+  db.exec("CREATE TRIGGER broken BEFORE DELETE ON sync_attachments BEGIN SELECT RAISE(ABORT,'test'); END;");
+  expect(apply(edit, resumed)).toMatchObject({ outcome: "rejected", revision: 1 });
+  expect(storedState().items).toHaveLength(1);
+  expect(replies(readBlob, new HistorySync(db, "account"))[0]?.data).toBe("YWJj");
+  db.exec("DROP TRIGGER broken");
+  expect(apply(edit, resumed)).toMatchObject({ outcome: "committed", revision: 2 });
+  expect(storedState().items).toEqual([]);
+  expect(db.query("SELECT 1 FROM sync_attachments").get()).toBeNull();
+  expect(replies(readBlob, resumed)[0]?.data).toBe("YWJj");
+  expect(replies(readBlob, new HistorySync(db, "account"))[0]?.type).toBe("memory.attachment.unavailable");
+});
+
+test("startup prunes legacy uncited observations only after confirmation", () => {
+  saveBlob();
+  db.run("UPDATE sync_state SET snapshot=?", [JSON.stringify({ ...storedState(), files: [] })]);
+  const startup = new HistorySync(db, "account");
+  expect(startup.bootstrap().state_snapshot).toMatchObject({ items: [] });
+  expect(storedState().items).toHaveLength(1);
+  expect(db.query("SELECT 1 FROM sync_attachments").get()).not.toBeNull();
+  startup.confirm();
+  expect(storedState().items).toEqual([]);
+  expect(db.query("SELECT 1 FROM sync_attachments").get()).toBeNull();
+});
+
 test("media transfers require citations in the corresponding snapshot", () => {
   expect(apply({ ...withAttachment(3), upsert_files: [] }).outcome).toBe("rejected");
   saveBlob();
@@ -439,6 +492,8 @@ test("media transfers require citations in the corresponding snapshot", () => {
   expect(() => replies({ ...readBlob, update_id: "u1" }, reader)).toThrow("update_id");
   expect(replies(readBlob, reader)[0]?.data).toBe("YWJj");
   expect(apply({ update_id: "u2", delete_file_ids: ["cite"] }).outcome).toBe("committed");
+  expect(storedState().items).toEqual([]);
+  expect(db.query("SELECT 1 FROM sync_attachments").get()).toBeNull();
   expect(replies(readBlob, new HistorySync(db, "account"))[0]?.type).toBe("memory.attachment.unavailable");
 });
 
