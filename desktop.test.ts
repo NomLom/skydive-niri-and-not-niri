@@ -172,21 +172,26 @@ test("an overlapping denial skips the waiting click and leaves the other check p
   expect(f.reports[1]).toMatchObject({ id: "second", status: "succeeded" });
 });
 
+async function queueBehindRelease() {
+  const f = await fixture();
+  await f.frame();
+  const started = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  f.backends.input.release = () => { started.resolve(); return resume.promise; };
+  void f.enqueue(ready("first", "release"));
+  await started.promise;
+  return { ...f, resume: resume.resolve };
+}
+
 test("a denial during queue wait suppresses the queued preview and click but not a later batch", async () => {
   for (const stillChecking of [false, true]) {
-    const f = await fixture();
-    await f.frame();
-    const started = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
-    f.backends.input.release = () => { started.resolve(); return resume.promise; };
-    void f.enqueue(ready("first", "release"));
-    await started.promise;
+    const f = await queueBehindRelease();
     const queued = f.enqueue({ op: "begin", command_id: "draft", command_type: "computer.label",
       preview: { at: [1, 2], text: "draft" } }, ready("queued", "click"));
     for (const check_id of ["a", "b"]) f.state.safety({ type: "computer.safety.started", check_id });
     const allowA = () => f.state.safety({ type: "computer.safety.finished", check_id: "a", outcome: "allowed" });
     f.state.safety({ type: "computer.safety.finished", check_id: "b", outcome: "blocked" });
     if (!stillChecking) allowA();
-    resume.resolve();
+    f.resume();
     await queued;
     expect(f.actions).toHaveLength(0);
     expect(f.scenes).toHaveLength(0);
@@ -207,14 +212,9 @@ test("a denial during queue wait suppresses the queued preview and click but not
 
 test("a safety-blocked review stops dependent clicks but later canvas commands wait for their own checks", async () => {
   for (const outcome of ["allowed", "blocked"]) {
-    const f = await fixture();
-    await f.frame();
-    const started = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
-    f.backends.input.release = () => { started.resolve(); return resume.promise; };
+    const f = await queueBehindRelease();
     let reviews = 0;
     f.backends.overlay.confirm = async () => { reviews++; return "continued"; };
-    void f.enqueue(ready("first", "release"));
-    await started.promise;
     void f.enqueue(ready("review", "confirm", reviewFields));
     void f.enqueue(ready("early", "canvas.list"));
     for (const check_id of ["a", "b"]) f.state.safety({ type: "computer.safety.started", check_id });
@@ -222,7 +222,7 @@ test("a safety-blocked review stops dependent clicks but later canvas commands w
     const click = f.enqueue(ready("click", "click"));
     void f.enqueue(ready("list", "canvas.list"));
     const clear = f.enqueue(ready("clear", "annotations.clear"));
-    resume.resolve();
+    f.resume();
     await click;
     await nextTurn();
     expect(reviews).toBe(0);
@@ -238,6 +238,56 @@ test("a safety-blocked review stops dependent clicks but later canvas commands w
     expect(f.reports.slice(4)).toMatchObject([{ id: "list", ...expected }, { id: "clear", ...expected }]);
     expect(f.scenes).toHaveLength(outcome === "allowed" ? 1 : 0);
   }
+});
+
+async function splitAcrossBlockedReview(...updates: Fields[]) {
+  const f = await fixture();
+  await f.frame();
+  for (const check_id of ["a", "b"]) f.state.safety({ type: "computer.safety.started", check_id });
+  const review = f.enqueue(ready("review", "confirm", reviewFields));
+  f.state.safety({ type: "computer.safety.finished", check_id: "b", outcome: "blocked" });
+  void f.enqueue(...updates);
+  await review;
+  return f;
+}
+
+test("split canvas commands wait for the remaining check after a blocked review", async () => {
+  for (const outcome of ["allowed", "blocked"]) {
+    const f = await splitAcrossBlockedReview(
+      { op: "begin", command_id: "list", command_type: "computer.canvas.list" },
+      { op: "begin", command_id: "clear", preview: { at: [1, 2], text: "draft" } },
+      { op: "delta", command_id: "clear", append: "!" });
+    void f.enqueue(ready("list", "canvas.list"));
+    const clear = f.enqueue(ready("clear", "annotations.clear"));
+    await nextTurn();
+    expect(f.reports).toMatchObject([{ id: "review", status: "skipped", code: "safety_blocked" }]);
+    f.state.safety({ type: "computer.safety.finished", check_id: "a", outcome });
+    await clear;
+    const expected = outcome === "allowed" ? { status: "succeeded" } : { status: "skipped", code: "safety_blocked" };
+    expect(f.reports.slice(1)).toMatchObject([{ id: "list", ...expected }, { id: "clear", ...expected }]);
+    expect(f.scenes).toHaveLength(outcome === "allowed" ? 1 : 0);
+  }
+});
+
+test("a split click stays blocked and skips a list in the same batch", async () => {
+  const f = await splitAcrossBlockedReview({ op: "begin", command_id: "click", command_type: "computer.canvas.list" });
+  f.state.safety({ type: "computer.safety.finished", check_id: "a", outcome: "allowed" });
+  await f.enqueue(ready("click", "click"), ready("list", "canvas.list"));
+  expect(f.actions).toEqual([]);
+  expect(f.reports.slice(1)).toMatchObject([
+    { id: "click", status: "skipped", code: "safety_blocked" },
+    { id: "list", status: "skipped", code: "safety_blocked" },
+  ]);
+});
+
+test("interruption and cancellation still stop split canvas commands after a blocked review", async () => {
+  const f = await splitAcrossBlockedReview({ op: "begin", command_id: "list" }, { op: "begin", command_id: "clear" });
+  void f.enqueue(cancel("list"));
+  f.queue.interrupt();
+  f.state.safety({ type: "computer.safety.finished", check_id: "a", outcome: "allowed" });
+  await f.enqueue(ready("list", "canvas.list"), ready("clear", "annotations.clear"));
+  expect(f.reports.slice(1)).toMatchObject([{ id: "clear", status: "skipped", code: "stale_context" }]);
+  expect(f.scenes).toEqual([]);
 });
 
 test("a click waits for a new check started before it resumes from an allowed check", async () => {

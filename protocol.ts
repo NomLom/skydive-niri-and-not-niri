@@ -87,7 +87,13 @@ export async function requestClose(dc: RTCDataChannel, message: Message) {
 }
 
 type InputKind = "user" | "commandResult" | "reviewResult";
-type PendingCommand = { controller: AbortController; type: string; turn: number; readyOrder?: number };
+type PendingCommand = {
+  controller: AbortController;
+  type: string;
+  turn: number;
+  readyOrder?: number;
+  blockedByReview?: boolean;
+};
 export const cleanupCommands: ReadonlySet<string> = new Set(["confirm.cancel", "release"]);
 export const contextIndependentCommands: ReadonlySet<string> =
   new Set([...cleanupCommands, "annotations.clear", "canvas.list"]);
@@ -228,6 +234,7 @@ export class SessionState {
       if (type) entry.type = type;
       if (command) {
         entry.readyOrder = this.nextReady++;
+        if (entry.blockedByReview && !contextIndependentCommands.has(type)) entry.controller.abort("safety_blocked");
         // A previously aborted preview may resolve to an explicit release.
         if (cleanupCommands.has(type) && entry.controller.signal.aborted) entry.controller = new AbortController();
         if (type === "confirm.cancel") this.pending.forEach(cancelReview);
@@ -239,6 +246,7 @@ export class SessionState {
   }
 
   signal(id: string) { return this.pending.get(id)?.controller.signal; }
+  previewBlocked(id: string) { return this.pending.get(id)?.blockedByReview; }
   finish(id: string) { this.pending.delete(id); }
   interrupt(reason: string, fromReady = 0) {
     // A safety denial prevented the prompt from opening. Independent ready
@@ -246,6 +254,12 @@ export class SessionState {
     const exempt = reason === "safety_blocked" ? contextIndependentCommands : cleanupCommands;
     for (const entry of this.pending.values()) {
       if (entry.readyOrder != null && entry.readyOrder < fromReady) continue;
+      // A preview can omit or change its type. Suppress it now and apply
+      // the review block to the final command when it becomes ready.
+      if (reason === "safety_blocked" && entry.readyOrder == null) {
+        entry.blockedByReview = true;
+        continue;
+      }
       if (reason !== "closed" && entry.readyOrder != null && exempt.has(entry.type)) continue;
       entry.controller.abort(reason);
     }

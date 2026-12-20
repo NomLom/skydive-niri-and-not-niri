@@ -246,7 +246,7 @@ export class Desktop {
     } else if (type === "confirm.cancel") {
       // SessionState already interrupted pending reviews on receipt.
     } else if (drawingTypes.has(type)) {
-      if (!["annotations.clear", "canvas.list"].includes(type) && !this.frames.current(stamp))
+      if (!contextIndependentCommands.has(type) && !this.frames.current(stamp))
         return { status: "skipped", code: "stale_context" };
       output = await this.drawings.execute(type, cmd, signal);
     } else {
@@ -324,7 +324,7 @@ export class CommandQueue {
           if (!this.state.claim(id)) continue;
           this.stamps.delete(id);
           await this.desktop.preview(id);
-        }
+        } else if (this.state.previewBlocked(id)) continue;
         const skip = skipReason && (!cmd || !cleanupCommands.has(commandType(cmd)));
         // A check can start and finish entirely behind another command, or
         // a new one can start before the queue resumes from the last gate.
