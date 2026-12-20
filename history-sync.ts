@@ -36,8 +36,9 @@ type Snapshot = Record<Collection, Fields[]> & {
 };
 type Stored = {
   id: string; number: number; revision: number; snapshot: string;
-  last_update: string | null; last_digest: string | null; last_activity: number | null;
+  last_update: string | null; last_digest: string | null; last_activity: number | null; writer_epoch: string | null;
 };
+type Position = Pick<Stored, "id" | "revision" | "writer_epoch">;
 type Attachment = { id: string; item: string; media: string; size: number };
 type Download = { attachment: Attachment; transfer: string; chunks: Chunks };
 type Pending = {
@@ -368,13 +369,16 @@ export class HistorySync {
   private assembling?: { id: string; chunks: Chunks };
   private pending?: Pending;
   private lastDigest: string | null;
+  private writerEpoch: string | null = null;
+  private readonly previous?: Position;
 
   constructor(private db: Database, private scope: string, fresh = false,
               mode: RestoreMode = "pagedTasks", private now = unixTime) {
     db.exec(`
       CREATE TABLE IF NOT EXISTS sync_state (
         scope TEXT PRIMARY KEY, id TEXT NOT NULL UNIQUE, number INTEGER NOT NULL,
-        revision INTEGER NOT NULL, snapshot TEXT NOT NULL, last_update TEXT, last_digest TEXT, last_activity INTEGER
+        revision INTEGER NOT NULL, snapshot TEXT NOT NULL, last_update TEXT, last_digest TEXT,
+        last_activity INTEGER, writer_epoch TEXT
       );
       CREATE TABLE IF NOT EXISTS sync_attachments (
         history_id TEXT NOT NULL, id TEXT NOT NULL, media TEXT NOT NULL, bytes BLOB NOT NULL,
@@ -386,8 +390,11 @@ export class HistorySync {
       db.exec("ALTER TABLE sync_state ADD COLUMN last_activity INTEGER");
     if (!columns.has("last_digest"))
       db.exec("ALTER TABLE sync_state ADD COLUMN last_digest TEXT");
+    if (!columns.has("writer_epoch"))
+      db.exec("ALTER TABLE sync_state ADD COLUMN writer_epoch TEXT");
     const stored = db.query<Stored, [string]>(
-      "SELECT id, number, revision, snapshot, last_update, last_digest, last_activity FROM sync_state WHERE scope=?"
+      `SELECT id, number, revision, snapshot, last_update, last_digest, last_activity, writer_epoch
+       FROM sync_state WHERE scope=?`
     ).get(scope);
     const retained = fresh ? null : stored;
     this.preserve = !!retained;
@@ -414,14 +421,21 @@ export class HistorySync {
     const cited = citedItems(this.origin);
     for (const [id, a] of this.originalAttachments) if (!cited.has(a.item)) this.originalAttachments.delete(id);
     if (retained) check(this.snapshot.revision === retained.revision, "Inconsistent persisted revision");
-    if (stored) this.previous = { id: stored.id, revision: stored.revision };
+    if (stored) this.previous = { id: stored.id, revision: stored.revision, writer_epoch: stored.writer_epoch };
   }
 
-  private readonly previous?: Pick<Stored, "id" | "revision">;
   private current() {
-    return this.db.query<Pick<Stored, "id" | "revision">, [string]>(
-      "SELECT id, revision FROM sync_state WHERE scope=?"
+    return this.db.query<Position, [string]>(
+      "SELECT id, revision, writer_epoch FROM sync_state WHERE scope=?"
     ).get(this.scope);
+  }
+
+  // Unconfirmed readers can inspect only the state observed during startup.
+  // A resumed writer can prune records without advancing the revision.
+  private isCurrent() {
+    const current = this.current();
+    return current?.id === this.history.id && current.revision === this.revision &&
+      current.writer_epoch === (this.writerEpoch ?? this.previous?.writer_epoch);
   }
 
   get revision() { return this.snapshot.revision; }
@@ -433,9 +447,11 @@ export class HistorySync {
   // Do not replace the last usable history if opening a new connection failed.
   confirm() {
     const previous = this.previous;
+    const epoch = crypto.randomUUID();
     this.db.transaction(() => {
       const current = this.current();
-      if (current?.id !== previous?.id || current?.revision !== previous?.revision)
+      if (current?.id !== previous?.id || current?.revision !== previous?.revision ||
+          current?.writer_epoch !== previous?.writer_epoch)
         throw new Conflict("History changed during startup");
       if (this.preserve && previous) {
         for (const id of this.expired)
@@ -443,21 +459,24 @@ export class HistorySync {
         if (previous.id !== this.history.id)
           this.db.run("UPDATE sync_attachments SET history_id=? WHERE history_id=?", [this.history.id, previous.id]);
         this.db.run(`UPDATE sync_state SET id=?,number=?,snapshot=coalesce(?,snapshot),
-          last_update=NULL,last_digest=?,last_activity=? WHERE scope=?`,
+          last_update=NULL,last_digest=?,last_activity=?,writer_epoch=? WHERE scope=?`,
           [this.history.id, this.history.number, this.pruned ? JSON.stringify(this.snapshot) : null,
-            this.lastDigest, this.now(), this.scope]);
+            this.lastDigest, this.now(), epoch, this.scope]);
       } else {
-        this.db.run("INSERT OR REPLACE INTO sync_state (scope,id,number,revision,snapshot,last_activity) VALUES (?,?,?,?,?,?)",
-          [this.scope, this.history.id, this.history.number, 0, JSON.stringify(this.snapshot), this.now()]);
+        this.db.run(`INSERT OR REPLACE INTO sync_state (scope,id,number,revision,snapshot,last_activity,writer_epoch)
+          VALUES (?,?,?,?,?,?,?)`,
+          [this.scope, this.history.id, this.history.number, 0, JSON.stringify(this.snapshot), this.now(), epoch]);
         if (previous) this.db.run("DELETE FROM sync_attachments WHERE history_id=?", [previous.id]);
       }
     }).immediate();
+    this.writerEpoch = epoch;
   }
 
   touch() {
     const now = this.now();
-    this.db.run("UPDATE sync_state SET last_activity=? WHERE scope=? AND id=? AND last_activity IS NOT ?",
-      [now, this.scope, this.history.id, now]);
+    this.db.run(`UPDATE sync_state SET last_activity=?
+      WHERE scope=? AND id=? AND revision=? AND writer_epoch=? AND last_activity IS NOT ?`,
+      [now, this.scope, this.history.id, this.revision, this.writerEpoch, now]);
   }
 
   private reply(id: string, reason?: "storage_failure" | "revision_conflict") {
@@ -475,8 +494,8 @@ export class HistorySync {
     this.db.transaction(() => {
       const changed = this.db.run(
         `UPDATE sync_state SET revision=?, snapshot=?, last_update=NULL, last_digest=?, last_activity=?
-         WHERE scope=? AND id=? AND revision=?`,
-        [next.revision, JSON.stringify(next), digest, this.now(), this.scope, this.history.id, this.revision]
+         WHERE scope=? AND id=? AND revision=? AND writer_epoch=?`,
+        [next.revision, JSON.stringify(next), digest, this.now(), this.scope, this.history.id, this.revision, this.writerEpoch]
       );
       if (changed.changes !== 1) throw new Conflict("Stale history writer");
       for (const [blobId, data] of received) {
@@ -511,12 +530,8 @@ export class HistorySync {
 
   private apply(update: Fields) {
     const id = identifier(update.update_id);
-    if (id === this.snapshot.last_update_id) {
-      const current = this.current();
-      const same = current?.id === this.history.id && current.revision === this.revision &&
-        updateDigest(update) === this.lastDigest;
-      return this.reply(id, same ? undefined : "revision_conflict");
-    }
+    if (id === this.snapshot.last_update_id)
+      return this.reply(id, updateDigest(update) === this.lastDigest ? undefined : "revision_conflict");
     if (integer(update.base_revision) !== this.revision) return this.reply(id, "revision_conflict");
     const next: Snapshot = {
       ...this.snapshot, revision: integer(this.revision + 1), last_update_id: id,
@@ -582,13 +597,15 @@ export class HistorySync {
     const transfer_id = identifier(message.transfer_id);
     check(message.update_id == null, "Unexpected update_id on archive read");
     const ref = this.originalAttachments.get(attachment_id);
-    const saved = this.retired.get(attachment_id);
-    const row = ref && (saved ? { bytes: saved } : this.readAttachment(attachment_id));
-    if (!ref || !row || !matchesManifest(row.bytes, ref)) {
+    // Read the epoch and the blob from the same SQLite snapshot.
+    const bytes = ref && this.db.transaction(() => {
+      if (this.isCurrent()) return this.retired.get(attachment_id) ?? this.readAttachment(attachment_id)?.bytes;
+    })();
+    if (!ref || !bytes || !matchesManifest(bytes, ref)) {
       yield encode(event("memory.attachment.unavailable", { attachment_id, transfer_id }));
       return;
     }
-    for (const { index, count, data } of split(Buffer.from(row.bytes))) {
+    for (const { index, count, data } of split(Buffer.from(bytes))) {
       yield encode(event("memory.attachment.chunk", {
         attachment_id, transfer_id, index, count, data: data.toString("base64"),
       }));
@@ -631,6 +648,7 @@ export class HistorySync {
       const stream = page === 0 && message.stream === "gzip-binary-v1";
       const end = stream ? this.pages.length : page + 1;
       for (let index = page; index < end; index++) {
+        if (!this.isCurrent()) throw new Conflict("Stale history reader");
         yield* historyPage(this.pages[index]!, this.origin.revision, index, stream);
         this.nextPage = Math.max(this.nextPage, index + 1);
       }
@@ -649,6 +667,7 @@ export class HistorySync {
     check(!activeId || !incomingId || incomingId === activeId, "Interleaved updates");
     let response: string | undefined;
     try {
+      if (!this.writerEpoch || !this.isCurrent()) throw new Conflict("Stale history writer");
       response = message.type === "memory.update" ? this.receiveUpdate(message) : this.receiveAttachment(message);
     } catch (error) {
       this.pending = undefined;

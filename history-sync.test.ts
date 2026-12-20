@@ -165,8 +165,8 @@ describe("revisioned memory", () => {
     const attempt = new HistorySync(db, "account", true);
     expect(attempt.history.id).not.toBe(sync.history.id);
     expect(new HistorySync(db, "account").history.id).toBe(sync.history.id);
-    apply(mutation);
-    expect(apply({ update_id: "race" }, other)).toMatchObject({ outcome: "rejected", reason: "revision_conflict" });
+    expect(apply(mutation, other).outcome).toBe("committed");
+    expect(apply({ update_id: "race" })).toMatchObject({ outcome: "rejected", reason: "revision_conflict" });
     expect(() => attempt.confirm()).toThrow();
     expect(new HistorySync(db, "different").revision).toBe(0);
     const fresh = new HistorySync(db, "account", true);
@@ -323,6 +323,7 @@ test("oversized restore sends a bounded snapshot then streams all remaining page
   };
   db.run("UPDATE sync_state SET revision=?,snapshot=? WHERE scope=?", [10, JSON.stringify(snapshot), "account"]);
   const from = new HistorySync(db, "account");
+  from.confirm();
   const boot = from.bootstrap();
   const inline = boot.state_snapshot as { items: Fields[] };
   expect(inline.items.length).toBe(27);
@@ -342,6 +343,8 @@ test("oversized restore sends a bounded snapshot then streams all remaining page
   });
   expect([...inline.items, ...paged]).toEqual([...snapshot.items].reverse());
   expect(replies({ ...request, page_index: 1 }, from)[0]).toMatchObject({ type: "memory.history.page", page_index: 1 });
+  new HistorySync(db, "account").confirm();
+  expect(() => replies(request, from)).toThrow("Stale history reader");
 });
 
 test("abandoned transfers release the pending update and can be retried", () => {
@@ -361,6 +364,59 @@ test("stale writer cannot acknowledge a replay after another writer advanced", (
   other.confirm();
   apply({ update_id: "u2" }, other);
   expect(apply(mutation)).toMatchObject({ outcome: "rejected", reason: "revision_conflict" });
+});
+
+test("a same-revision confirmation fences older writers and competing startups", () => {
+  saveBlob();
+  let time = item.created;
+  const open = () => new HistorySync(db, "account", false, "pagedTasks", () => time);
+  const first = open();
+  first.confirm();
+  const second = open(), racing = open();
+  expect(replies(readBlob, second)[0]?.data).toBe("YWJj");
+  expect(apply({ update_id: "unconfirmed" }, second).reason).toBe("revision_conflict");
+  second.confirm();
+  expect(second.history.id).toBe(first.history.id);
+  expect(second.revision).toBe(first.revision);
+  expect(() => racing.confirm()).toThrow("History changed");
+  const retry = { ...withAttachment(3), base_revision: 0 };
+  expect(apply(retry, first).reason).toBe("revision_conflict");
+  expect(apply({ update_id: "next" }, first).reason).toBe("revision_conflict");
+  expect(apply(retry, second).outcome).toBe("committed");
+  time++;
+  first.touch();
+  racing.touch();
+  expect(db.query("SELECT last_activity FROM sync_state").get()).toEqual({ last_activity: item.created });
+  second.touch();
+  expect(db.query("SELECT last_activity FROM sync_state").get()).toEqual({ last_activity: time });
+  expect(replies(readBlob, first)[0]?.type).toBe("memory.attachment.unavailable");
+  expect(replies(readBlob, racing)[0]?.type).toBe("memory.attachment.unavailable");
+  expect(replies(readBlob, second)[0]?.data).toBe("YWJj");
+  expect(apply({ update_id: "next", delete_file_ids: ["cite"] }, second).outcome).toBe("committed");
+  expect(replies(readBlob, second)[0]?.data).toBe("YWJj");
+  open().confirm();
+  expect(replies(readBlob, second)[0]?.type).toBe("memory.attachment.unavailable");
+});
+
+test("a pending attachment cannot commit after another writer confirms", () => {
+  const pending = apply(withAttachment(3));
+  new HistorySync(db, "account").confirm();
+  const result = replies({ ...pending, type: "memory.attachment.chunk", data: "YWJj", count: 1, index: 0 });
+  expect(result[0]).toMatchObject({ outcome: "rejected", revision: 0, reason: "revision_conflict" });
+  expect(sync.incomplete).toBeFalse();
+  expect(db.query("SELECT 1 FROM sync_attachments").get()).toBeNull();
+});
+
+test("a writer cannot restore the text pruned by a same-revision restart", () => {
+  const old = { ...item, created: item.created - 31 * 86400 };
+  expect(apply({ upsert_items: [old] }).outcome).toBe("committed");
+  expect(storedState().items).toEqual([old]);
+  const resumed = new HistorySync(db, "account");
+  resumed.confirm();
+  expect(storedState().items).toEqual([]);
+  expect(apply({ update_id: "next" })).toMatchObject({ outcome: "rejected", reason: "revision_conflict", revision: 1 });
+  expect(apply({ update_id: "next" }, resumed)).toMatchObject({ outcome: "committed", revision: 2 });
+  expect(storedState().items).toEqual([]);
 });
 
 test("a rejected transfer keeps the preceding tasks and files intact", () => {
@@ -537,6 +593,7 @@ test("media transfers require citations in the corresponding snapshot", () => {
 test("eight idle hours rotate only the session identity, including on legacy databases", () => {
   saveBlob();
   db.exec("ALTER TABLE sync_state DROP COLUMN last_activity");
+  db.exec("ALTER TABLE sync_state DROP COLUMN writer_epoch");
   let time = item.created;
   const open = () => new HistorySync(db, "account", false, "pagedTasks", () => time);
   const legacy = open();
@@ -557,6 +614,7 @@ test("eight idle hours rotate only the session identity, including on legacy dat
   const again = open();
   expect(again.history).toMatchObject({ id: next.history.id, resume: true, number: 2 });
   expect(replies(readBlob, again)[0]?.data).toBe("YWJj");
+  again.confirm();
   expect(apply(withAttachment(3), again)).toMatchObject({ outcome: "rejected" });
   expect(apply({ ...withAttachment(3), base_revision: 0 }, again)).toMatchObject({ outcome: "committed", revision: 1 });
 });
