@@ -205,6 +205,41 @@ test("a denial during queue wait suppresses the queued preview and click but not
   }
 });
 
+test("a safety-blocked review stops dependent clicks but later canvas commands wait for their own checks", async () => {
+  for (const outcome of ["allowed", "blocked"]) {
+    const f = await fixture();
+    await f.frame();
+    const started = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+    f.backends.input.release = () => { started.resolve(); return resume.promise; };
+    let reviews = 0;
+    f.backends.overlay.confirm = async () => { reviews++; return "continued"; };
+    void f.enqueue(ready("first", "release"));
+    await started.promise;
+    void f.enqueue(ready("review", "confirm", reviewFields));
+    void f.enqueue(ready("early", "canvas.list"));
+    for (const check_id of ["a", "b"]) f.state.safety({ type: "computer.safety.started", check_id });
+    f.state.safety({ type: "computer.safety.finished", check_id: "b", outcome: "blocked" });
+    const click = f.enqueue(ready("click", "click"));
+    void f.enqueue(ready("list", "canvas.list"));
+    const clear = f.enqueue(ready("clear", "annotations.clear"));
+    resume.resolve();
+    await click;
+    await nextTurn();
+    expect(reviews).toBe(0);
+    expect(f.actions).toEqual([]);
+    expect(f.scenes).toEqual([]);
+    expect(f.reports.map(r => [r.id, r.status, r.code])).toEqual([
+      ["first", "succeeded", undefined], ["review", "skipped", "safety_blocked"],
+      ["early", "skipped", "safety_blocked"], ["click", "skipped", "safety_blocked"],
+    ]);
+    f.state.safety({ type: "computer.safety.finished", check_id: "a", outcome });
+    await clear;
+    const expected = outcome === "allowed" ? { status: "succeeded" } : { status: "skipped", code: "safety_blocked" };
+    expect(f.reports.slice(4)).toMatchObject([{ id: "list", ...expected }, { id: "clear", ...expected }]);
+    expect(f.scenes).toHaveLength(outcome === "allowed" ? 1 : 0);
+  }
+});
+
 test("a click waits for a new check started before it resumes from an allowed check", async () => {
   const f = await fixture();
   await f.frame();
@@ -461,11 +496,12 @@ test("a cancelled review invalidates already queued follow-ups in later batches"
   f.backends.overlay.confirm = () => { started.resolve(); return approve.promise; };
   void f.enqueue(ready("a", "confirm", reviewFields));
   await started.promise;
+  void f.enqueue(ready("list", "canvas.list"));
   const next = f.enqueue(ready("b", "click"), ready("c", "release"));
   approve.resolve("cancelled");
   await next;
   expect(f.actions).toHaveLength(0);
-  expect(f.reports.map(r => r.status)).toEqual(["interrupted", "skipped", "succeeded"]);
+  expect(f.reports.map(r => r.status)).toEqual(["interrupted", "skipped", "skipped", "succeeded"]);
   await f.enqueue(ready("d", "move", { x: 13, y: 49 }));
   expect(f.actions).toHaveLength(1);
 });
@@ -583,12 +619,13 @@ test("cancelling a queued review also stops already queued later batches", async
   f.backends.overlay.confirm = async () => { reviews++; return "continued"; };
   void f.enqueue(ready("wait", "sleep", { ms: 20 }));
   void f.enqueue(ready("a", "confirm", reviewFields));
+  void f.enqueue(ready("list", "canvas.list"));
   void f.enqueue(ready("b", "click"), ready("release", "release"));
   await f.enqueue(cancel("a"));
   expect(reviews).toBe(0);
   expect(f.actions).toEqual([]);
   expect(f.reports.map(r => [r.id, r.status])).toEqual([
-    ["wait", "succeeded"], ["b", "skipped"], ["release", "succeeded"],
+    ["wait", "succeeded"], ["list", "skipped"], ["b", "skipped"], ["release", "succeeded"],
   ]);
 });
 

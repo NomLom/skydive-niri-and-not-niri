@@ -1,6 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { CanvasLimitError, Drawings, drawingTypes, number, point, type Point, type Renderer, type Size } from "./drawing";
-import { check, identifier, integer, object, SessionState, type Fields } from "./protocol";
+import { check, cleanupCommands, contextIndependentCommands, identifier, integer, object,
+  SessionState, type Fields } from "./protocol";
 
 export type Display = { name: string; logical: Size; picture: Size };
 export type VideoFrame = { nalus: Buffer[]; capturedAt: number; monotonic: number };
@@ -324,7 +325,7 @@ export class CommandQueue {
           this.stamps.delete(id);
           await this.desktop.preview(id);
         }
-        const skip = skipReason && (!cmd || !["confirm.cancel", "release"].includes(commandType(cmd)));
+        const skip = skipReason && (!cmd || !cleanupCommands.has(commandType(cmd)));
         // A check can start and finish entirely behind another command, or
         // a new one can start before the queue resumes from the last gate.
         let allowed = denials === this.state.safetyDenials;
@@ -350,8 +351,7 @@ export class CommandQueue {
           } else {
             signal.throwIfAborted();
             if (!allowed) result = { status: "skipped", code: "safety_blocked" };
-            else if ((waiting || this.state.awaitingContext) &&
-                     !["release", "confirm.cancel", "annotations.clear", "canvas.list"].includes(commandType(cmd)))
+            else if ((waiting || this.state.awaitingContext) && !contextIndependentCommands.has(commandType(cmd)))
               result = { status: "skipped", code: "stale_context" };
             else {
               started = true;

@@ -88,7 +88,9 @@ export async function requestClose(dc: RTCDataChannel, message: Message) {
 
 type InputKind = "user" | "commandResult" | "reviewResult";
 type PendingCommand = { controller: AbortController; type: string; turn: number; readyOrder?: number };
-const cleanupCommands = new Set(["confirm.cancel", "release"]);
+export const cleanupCommands: ReadonlySet<string> = new Set(["confirm.cancel", "release"]);
+export const contextIndependentCommands: ReadonlySet<string> =
+  new Set([...cleanupCommands, "annotations.clear", "canvas.list"]);
 const historyKeys = ["id", "number", "resume", "retention_days", "remaining_items", "last_item_sequence"];
 
 export class SessionState {
@@ -239,9 +241,12 @@ export class SessionState {
   signal(id: string) { return this.pending.get(id)?.controller.signal; }
   finish(id: string) { this.pending.delete(id); }
   interrupt(reason: string, fromReady = 0) {
+    // A safety denial prevented the prompt from opening. Independent ready
+    // commands still check for denials since their own batch arrived.
+    const exempt = reason === "safety_blocked" ? contextIndependentCommands : cleanupCommands;
     for (const entry of this.pending.values()) {
       if (entry.readyOrder != null && entry.readyOrder < fromReady) continue;
-      if (reason !== "closed" && entry.readyOrder != null && cleanupCommands.has(entry.type)) continue;
+      if (reason !== "closed" && entry.readyOrder != null && exempt.has(entry.type)) continue;
       entry.controller.abort(reason);
     }
   }
