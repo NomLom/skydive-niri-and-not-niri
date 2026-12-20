@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import { isDeepStrictEqual } from "node:util";
 import { check, encode, event, identifier, integer, KiB, MiB, object, type Fields } from "./protocol";
@@ -91,8 +92,20 @@ function validateItem(item: Fields) {
       throw new Error("Unknown history item kind");
   }
   const manifests = list(item.attachments);
-  check(manifests.length <= 2 && (!manifests.length || kind === "observation") &&
-    new Set(manifests.map(a => object(a).media_type)).size === manifests.length, "Invalid history attachments");
+  check(manifests.length <= 2 && (!manifests.length || kind === "observation"), "Invalid history attachments");
+  const media = new Set<string>();
+  for (const value of manifests) {
+    const manifest = object(value);
+    check(/^[0-9a-f]{64}$/.test(identifier(manifest.id)), "Invalid attachment digest");
+    const type = identifier(manifest.media_type);
+    check(!media.has(type), "Duplicate attachment media type");
+    media.add(type);
+  }
+}
+
+// The manifest identifies the opaque bytes exactly as transferred (0x100b4c4e4).
+function matchesManifest(bytes: Uint8Array, manifest: Attachment) {
+  return bytes.length === manifest.size && createHash("sha256").update(bytes).digest("hex") === manifest.id;
 }
 
 function merge(collection: Collection, previous: Fields[], update: Fields) {
@@ -516,7 +529,7 @@ export class HistorySync {
     check(message.type === "memory.attachment.chunk", "Required attachment unavailable");
     const data = download.chunks.push(message, download.attachment.size);
     if (!data) return;
-    check(data.length === download.attachment.size, "Attachment size mismatch");
+    check(matchesManifest(data, download.attachment), "Attachment does not match its manifest");
     pending.received.set(download.attachment.id, data);
     return this.advance(pending);
   }
@@ -534,7 +547,7 @@ export class HistorySync {
     const ref = this.originalAttachments.get(attachment_id);
     const saved = this.retired.get(attachment_id);
     const row = ref && (saved ? { bytes: saved } : this.readAttachment(attachment_id));
-    if (!row || row.bytes.length !== ref?.size) {
+    if (!ref || !row || !matchesManifest(row.bytes, ref)) {
       yield encode(event("memory.attachment.unavailable", { attachment_id, transfer_id }));
       return;
     }

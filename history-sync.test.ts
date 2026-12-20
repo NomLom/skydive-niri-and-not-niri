@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { gunzipSync } from "node:zlib";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -34,9 +34,12 @@ const item = { ...itemFields, kind: "user_text", text: "hello" };
 const file = { id: "f", revision: 1, owner_task_id: 1, ciphertext: "opaque" };
 const mutation = { base_revision: 0, update_id: "u1", upsert_tasks: [task], upsert_files: [file],
   upsert_items: [item], next_task_id: 2 };
-function withAttachment(size: number, id = item.id) {
+const blobId = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"; // SHA-256("abc")
+const readBlob = { type: "memory.attachment.request", transfer_id: "read", attachment_id: blobId };
+function withAttachment(size: number, attachmentId = blobId, id = item.id) {
   return { upsert_files: [{ id: "cite", revision: 1, ciphertext: "opaque", referenced_item_ids: [id] }],
-    upsert_items: [{ ...itemFields, id, kind: "observation", attachments: [{ id: "blob", media_type: "image/jpeg", byte_count: size }] }] };
+    upsert_items: [{ ...itemFields, id, kind: "observation",
+      attachments: [{ id: attachmentId, media_type: "image/jpeg", byte_count: size }] }] };
 }
 
 describe("revisioned memory", () => {
@@ -172,22 +175,52 @@ describe("revisioned memory", () => {
 });
 
 describe("history transfers", () => {
-  const request = { type: "memory.attachment.request", transfer_id: "t1", attachment_id: "blob" };
-  const piece = (transfer_id: unknown, bytes: Buffer, index = 0, count = 1) => ({
+  const piece = ({ transfer_id, attachment_id }: Fields, bytes: Buffer, index = 0, count = 1) => ({
     type: "memory.attachment.chunk", index, count, data: bytes.toString("base64"),
-    transfer_id, attachment_id: "blob",
+    transfer_id, attachment_id,
+  });
+
+  test("only 64 lowercase hex digits can identify an incoming attachment", () => {
+    for (const id of [blobId.slice(1), blobId + "0", blobId.toUpperCase(), "g" + blobId.slice(1)]) {
+      expect(apply(withAttachment(3, id))).toMatchObject({ outcome: "rejected", revision: 0 });
+      expect(sync.incomplete).toBeFalse();
+    }
+  });
+
+  test("a same-size digest mismatch rolls back all attachments in the update", () => {
+    const update = withAttachment(3);
+    update.upsert_items[0]!.attachments.push({ id: "0".repeat(64), media_type: "audio/wav", byte_count: 3 });
+    const first = apply(update);
+    const second = replies(piece(first, Buffer.from("abc")))[0]!;
+    expect(second.type).toBe("memory.attachment.request");
+    expect(replies(piece(second, Buffer.from("xyz")))[0]).toMatchObject({
+      outcome: "rejected", reason: "storage_failure", revision: 0,
+    });
+    expect(sync.incomplete).toBeFalse();
+    expect(db.query("SELECT 1 FROM sync_attachments").get()).toBeNull();
+    expect(new HistorySync(db, "account").revision).toBe(0);
+    saveBlob();
+  });
+
+  test("the archive refuses a saved blob with same-length corruption", () => {
+    saveBlob();
+    const reader = new HistorySync(db, "account");
+    db.run("UPDATE sync_attachments SET bytes=? WHERE id=?", [Buffer.from("abd"), blobId]);
+    expect(replies(readBlob, reader)[0]).toMatchObject({ ...readBlob, type: "memory.attachment.unavailable" });
   });
 
   test("attachment round trip, isolation and deletion", () => {
     const blob = randomBytes(32 * KiB + 5);
-    const incoming = apply(withAttachment(blob.length));
-    expect(incoming).toMatchObject({ type: "memory.attachment.request", update_id: "u1", attachment_id: "blob" });
-    expect(replies(piece(incoming.transfer_id, blob.subarray(0, 32768), 0, 2))).toHaveLength(0);
+    const attachment_id = createHash("sha256").update(blob).digest("hex");
+    const request = { ...readBlob, attachment_id };
+    const incoming = apply(withAttachment(blob.length, attachment_id));
+    expect(incoming).toMatchObject({ type: "memory.attachment.request", update_id: "u1", attachment_id });
+    expect(replies(piece(incoming, blob.subarray(0, 32768), 0, 2))).toHaveLength(0);
     expect(new HistorySync(db, "account").revision).toBe(0);
-    expect(replies(piece(incoming.transfer_id, blob.subarray(32768), 1, 2))[0]).toMatchObject({ outcome: "committed" });
+    expect(replies(piece(incoming, blob.subarray(32768), 1, 2))[0]).toMatchObject({ outcome: "committed" });
     const chunks = replies(request, new HistorySync(db, "account"));
     expect(chunks).toHaveLength(2);
-    expect(chunks[1]).toMatchObject({ index: 1, count: 2, transfer_id: "t1", attachment_id: "blob" });
+    expect(chunks[1]).toMatchObject({ index: 1, count: 2, transfer_id: request.transfer_id, attachment_id });
     expect(Buffer.concat(chunks.map(c => Buffer.from(String(c.data), "base64")))).toEqual(blob);
     expect(replies(request, new HistorySync(db, "other"))[0]!.type).toBe("memory.attachment.unavailable");
     expect(apply({ update_id: "u2", delete_file_ids: ["cite"], delete_item_ids: [item.id] }).outcome).toBe("committed");
@@ -197,19 +230,19 @@ describe("history transfers", () => {
   test("storage failure rolls back the revision and the blob together", () => {
     db.exec("CREATE TRIGGER broken BEFORE INSERT ON sync_attachments BEGIN SELECT RAISE(ABORT,'test'); END;");
     const incoming = apply(withAttachment(3));
-    const result = replies(piece(incoming.transfer_id, Buffer.from("abc")));
+    const result = replies(piece(incoming, Buffer.from("abc")));
     expect(result[0]).toMatchObject({ outcome: "rejected", reason: "storage_failure", revision: 0 });
     expect(new HistorySync(db, "account").revision).toBe(0);
-    expect(replies(request)[0]!.type).toBe("memory.attachment.unavailable");
+    expect(replies(readBlob)[0]!.type).toBe("memory.attachment.unavailable");
   });
 
   test("wrong transfer, unavailable blob and truncated attachment never commit", () => {
     apply(withAttachment(3));
-    expect(replies(piece("wrong", Buffer.from("abc")))[0]?.outcome).toBe("rejected");
+    expect(replies(piece({ ...readBlob, transfer_id: "wrong" }, Buffer.from("abc")))[0]?.outcome).toBe("rejected");
     const unavailable = apply(withAttachment(3));
     expect(replies({ ...unavailable, type: "memory.attachment.unavailable" })[0]?.outcome).toBe("rejected");
     const retry = apply(withAttachment(3));
-    expect(replies(piece(retry.transfer_id, Buffer.from("a")))[0]?.outcome).toBe("rejected");
+    expect(replies(piece(retry, Buffer.from("a")))[0]?.outcome).toBe("rejected");
     expect(sync.revision).toBe(0);
   });
 
@@ -296,7 +329,7 @@ test("stale writer cannot acknowledge a replay after another writer advanced", (
 test("a rejected transfer keeps the preceding tasks and files intact", () => {
   apply(mutation);
   const request = apply({ update_id: "u2", delete_task_ids: [1], delete_file_ids: ["f"],
-    ...withAttachment(4, "session1/window0/item000002") });
+    ...withAttachment(3, blobId, "session1/window0/item000002") });
   expect(request.type).toBe("memory.attachment.request");
   const result = replies({ ...request, type: "memory.attachment.unavailable" });
   expect(result[0]).toMatchObject({ outcome: "rejected", revision: 1 });
@@ -334,15 +367,12 @@ test("resume derives the sequence only from this session's item namespace", () =
 });
 
 test("a frozen archive keeps its own attachments during live deletion", () => {
-  const pending = apply(withAttachment(3));
-  replies({ type: "memory.attachment.chunk", attachment_id: "blob", transfer_id: pending.transfer_id,
-    data: "YWJj", count: 1, index: 0 });
+  saveBlob();
   const resumed = new HistorySync(db, "account");
   resumed.confirm();
   expect(apply({ update_id: "u2", delete_file_ids: ["cite"], delete_item_ids: [item.id] }, resumed).outcome).toBe("committed");
-  const request = { type: "memory.attachment.request", transfer_id: "test", attachment_id: "blob" };
-  expect(replies(request, resumed)[0]?.data).toBe("YWJj");
-  expect(replies(request, new HistorySync(db, "account"))[0]?.type).toBe("memory.attachment.unavailable");
+  expect(replies(readBlob, resumed)[0]?.data).toBe("YWJj");
+  expect(replies(readBlob, new HistorySync(db, "account"))[0]?.type).toBe("memory.attachment.unavailable");
 });
 
 test("oversized task metadata is paged before complete file folders", () => {
@@ -400,7 +430,6 @@ function saveBlob() {
   const reply = replies({ ...transfer, type: "memory.attachment.chunk", index: 0, count: 1, data: "YWJj" });
   expect(reply[0]?.outcome).toBe("committed");
 }
-const readBlob = { type: "memory.attachment.request", transfer_id: "read", attachment_id: "blob" };
 
 test("media transfers require citations in the corresponding snapshot", () => {
   expect(apply({ ...withAttachment(3), upsert_files: [] }).outcome).toBe("rejected");
