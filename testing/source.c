@@ -18,8 +18,11 @@ static void process(void *unused) {
     *header = (struct spa_meta_header){.seq = ++seq, .pts = now.tv_sec * 1000000000LL + now.tv_nsec};
   struct spa_meta_cursor *cursor = spa_buffer_find_meta_data(buf, SPA_META_Cursor, sizeof *cursor);
   if (cursor) {
-    bool motion = access("cursor-moved", F_OK) == 0;
-    *cursor = (struct spa_meta_cursor){.id = 1, .position = {motion ? 320 : 100, 180}};
+    *cursor = (struct spa_meta_cursor){.id = 1, .position = {100, 180}};
+    if (access("cursor-moved", F_OK) == 0)
+      cursor->position = SPA_POINT(320, 180);
+    else if (access("cursor-echo", F_OK) == 0)
+      cursor->position = SPA_POINT(200, 150);
   }
   struct spa_data *data = buf->datas;
   if (data->data && data->maxsize >= 640 * 360 * 4) {

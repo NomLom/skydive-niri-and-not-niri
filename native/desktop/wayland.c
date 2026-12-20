@@ -1,4 +1,5 @@
 #include "sdn.h"
+#include <errno.h>
 #include <wayland-client.h>
 #include <sys/mman.h>
 #include <xkbcommon/xkbcommon.h>
@@ -317,11 +318,33 @@ bool wl_input(int type, int code, int a, int b) {
   }
   return wl_display_flush(control.d) >= 0;
 }
+static bool dispatch_events(struct wl_display *display, int timeout) {
+  while (wl_display_prepare_read(display) < 0) {
+    if (errno != EAGAIN || wl_display_dispatch_pending(display) < 0)
+      return false;
+    // A queued event may already have completed the copy.
+    timeout = 0;
+  }
+  struct pollfd p = {.fd = wl_display_get_fd(display), .events = POLLIN};
+  if (wl_display_flush(display) < 0) {
+    if (errno != EAGAIN) {
+      wl_display_cancel_read(display);
+      return false;
+    }
+    p.events |= POLLOUT;
+  }
+  int result = poll(&p, 1, timeout);
+  bool failed = result < 0 ? errno != EINTR : (p.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0;
+  if (failed || !(p.revents & POLLIN)) {
+    wl_display_cancel_read(display);
+    return !failed;
+  }
+  return wl_display_read_events(display) >= 0 && wl_display_dispatch_pending(display) >= 0;
+}
 void wl_check(void) {
   if (!control.ready)
     return;
-  struct pollfd p = {.fd = wl_display_get_fd(control.d), .events = POLLIN};
-  if (poll(&p, 1, 0) > 0 && wl_display_dispatch(control.d) < 0) {
+  if (!dispatch_events(control.d, 0)) {
     revoke_access("Wayland disconnected");
     return;
   }
@@ -406,9 +429,7 @@ DISPATCH(copy_event) {
 static bool wait_copy(Copy *c, bool *flag) {
   double limit = now_ms() + 1200;
   while (!*flag && !c->failed && !video.invalid && now_ms() < limit) {
-    wl_display_flush(video.d);
-    struct pollfd p = {.fd = wl_display_get_fd(video.d), .events = POLLIN};
-    if (poll(&p, 1, 50) > 0 && wl_display_dispatch(video.d) < 0)
+    if (!dispatch_events(video.d, 50))
       return false;
   }
   return *flag && !c->failed && !video.invalid;

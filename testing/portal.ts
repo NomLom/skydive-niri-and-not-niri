@@ -43,6 +43,8 @@ for (const scenario of ["cancel", "explicit", "auto", "eis"]) {
       if (e.kind === "pointer") moved.resolve(e.kind);
       else stopped.resolve(e.kind);
     });
+    // An early echo of our own motion must not invalidate the click or the next move.
+    await client.request("input", { frame: f.id, action: { type: "click", at: { x: 200, y: 150 } } });
     await client.request("input", { frame: f.id, action: { type: "move", at: { x: 123, y: 234 } } });
     assert.equal(await Promise.race([moved.promise, Bun.sleep(400)]), "pointer");
     await assert.rejects(client.request("input", { frame: f.id, action: {type: "click"} }), /Stale/);

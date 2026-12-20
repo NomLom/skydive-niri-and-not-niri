@@ -94,6 +94,7 @@ bool pw_grab(Image *im);
 void pw_finish(void);
 void cursor_update(void);
 void cursor_expect(int x, int y);
+void cursor_cancel_expectation(void);
 void probe_portal(Json *caps);
 bool portal_open(void);
 bool portal_text(const char *s);

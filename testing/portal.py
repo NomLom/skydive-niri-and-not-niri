@@ -29,13 +29,17 @@ def method(conn, sender, obj, interface, name, args, call):
             index = fds.append(stream.fileno())
             return call.return_value_with_unix_fd_list(V("(h)", (index,)), fds)
     if name.startswith("Notify") or name == "Close":
-        call.return_value(V("()", ()))
         if name == "NotifyPointerMotionAbsolute":
+            if args.unpack()[2:] == (node, 200.0, 150.0):
+                # Let PipeWire deliver the injected motion before the D-Bus reply.
+                Path(runtime, "cursor-echo").touch()
+                GLib.timeout_add(150, lambda: call.return_value(V("()", ())) or False)
+                return
             assert args.unpack()[2:] == (node, 123.0, 234.0)
             Path(runtime, "cursor-moved").touch()
             GLib.timeout_add(550, lambda: bus.emit_signal(sender, session,
                 "org.freedesktop.portal.Session", "Closed", V("(a{sv})", ({},))) and False)
-        return
+        return call.return_value(V("()", ()))
     data = {}
     if name == "CreateSession":
         data["session_handle"] = V("s", session)
@@ -72,7 +76,8 @@ def register(suffix, props, methods):
 register("RemoteDesktop", {"version": 2, "AvailableDeviceTypes": 3}, {
     "CreateSession": ("a{sv}", "o"), "SelectDevices": ("o a{sv}", "o"),
     "Start": ("o s a{sv}", "o"), "ConnectToEIS": ("o a{sv}", "h"),
-    "NotifyPointerMotionAbsolute": ("o a{sv} u d d", "")})
+    "NotifyPointerMotionAbsolute": ("o a{sv} u d d", ""),
+    "NotifyPointerButton": ("o a{sv} i u", "")})
 register("ScreenCast", {"AvailableSourceTypes": 1, "AvailableCursorModes": 5}, {
     "SelectSources": ("o a{sv}", "o"), "OpenPipeWireRemote": ("o a{sv}", "h")})
 register("Session", {}, {"Close": ("", "")})

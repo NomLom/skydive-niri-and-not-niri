@@ -110,11 +110,14 @@ static bool move(Json *p) {
   int x = num(p, "x"), y = num(p, "y");
   if (!get(p, "x") || !get(p, "y") || x < 0 || y < 0 || x >= app.w || y >= app.h)
     return false;
-  if (!send_input(MOVE, 0, x, y))
+  // PipeWire can report the new position before the input call returns.
+  cursor_expect(x, y);
+  if (!send_input(MOVE, 0, x, y)) {
+    cursor_cancel_expectation();
     return false;
+  }
   app.px = x;
   app.py = y;
-  cursor_expect(x, y);
   return true;
 }
 static bool chord(Json *keys, bool hold) {

@@ -6,6 +6,7 @@ import PangoCairo from 'gi://PangoCairo';
 import Cairo from 'cairo';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+import {parseScene} from './scene.js';
 
 const name = 'org.gnome.Shell.Extensions.SdnControls';
 const path = '/org/gnome/Shell/Extensions/SdnControls';
@@ -177,10 +178,13 @@ export default class SdnControls extends Extension {
         if (sender !== this.owner) throw Error('No active session');
         const [a, b, ms, label] = args;
         switch (op) {
-        case 'scene':
-            this.scene = JSON.parse(line.slice(7 + a.length));
+        case 'scene': {
+            const scene = parseScene(line.slice(7 + a.length));
+            if (!scene) return 'scene ' + a + ' err';
+            this.scene = scene;
             this.area.queue_repaint();
             return 'scene ' + a + ' ok';
+        }
         case 'task_hex': this.entry.hint_text = utf8(a); break;
         case 'task_clear': this.entry.hint_text = 'Ask Skydive'; break;
         case 'mic_state':

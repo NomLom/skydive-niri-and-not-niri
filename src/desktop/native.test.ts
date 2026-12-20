@@ -14,6 +14,8 @@ test("prefer isolated seats, then physical monitoring, metadata and finally basi
   expect(selectBackends(shared, { activity: "cursor" }).capture).toBe("pipewire");
   expect(selectBackends({ ...shared, activity: ["none", "cursor"], overlay: ["gnome", "x11"] }, {}))
     .toMatchObject({ activity: "cursor", overlay: "gnome" });
+  expect(selectBackends({ ...shared, capture: ["pipewire"], overlay: ["x11"] }, {}))
+    .toMatchObject({ capture: "pipewire", input: "libei", overlay: "x11" });
   expect(selectBackends({ ...shared, capture: ["drm", "wlr-screencopy"], activity: ["none"] }, {}))
     .toMatchObject({ capture: "wlr-screencopy", input: "uinput", activity: "none" });
   expect(selectBackends({ ...shared, capture: ["drm"] }, {})).toMatchObject({ capture: "drm", input: "uinput" });

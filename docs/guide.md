@@ -149,14 +149,15 @@ Disconnect, permission loss and an ambiguous output change end the session.
 
 Layer Shell v4 is detected through the Wayland registry, including on KDE.
 On GNOME, install the included Shell extension and GJS. Copy
-`gnome/extension.js` and `gnome/metadata.json` into
+`gnome/extension.js`, `gnome/scene.js` and `gnome/metadata.json` into
 `~/.local/share/gnome-shell/extensions/sdn-controls@local/`, then sign
 out and back in if needed and run `gnome-extensions enable sdn-controls@local`.
 The extension exports a session bus service only while enabled. The local
-bridge stays in this repository. Without Layer Shell or the extension, the
-X11 UI needs an ARGB visual and X Shape input regions. XWayland stacking
-and scaling depend on the compositor. Check that the control bar and
-review prompt are visible on the shared monitor.
+bridge stays in this repository. If neither Layer Shell nor the extension
+is available, the overlay falls back to XWayland. It needs an ARGB visual
+and X Shape input regions. Stacking and scaling depend on the compositor,
+and XWayland may miss a Wayland window covering the overlay. Check that
+the control bar and review prompt are visible on the shared monitor.
 
 See [protocol notes](protocol.md) for frame matching and IPC.
 

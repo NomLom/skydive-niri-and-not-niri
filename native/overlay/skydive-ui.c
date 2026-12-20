@@ -31,11 +31,6 @@
 #define ID_KEYBOARD      9
 #define ID_SURFACE       10
 #define ID_REGION        11
-#define ID_LAYER_SURFACE 12
-#define ID_SHM_POOL      13
-#define ID_BUFFER_0      14
-#define ID_BUFFER_1      15
-#define ID_BUFFER_2      16
 
 static int wl_fd = -1;
 static int x11_mode;
@@ -44,7 +39,10 @@ static void x11_regions(void);
 static uint32_t g_compositor = 0, g_shm = 0, g_layer_shell = 0, g_seat = 0;
 static uint32_t g_bg_effect_mgr = 0;
 static uint32_t g_bg_effect_mgr_id = 0, g_bg_effect_surf_id = 0;
-static uint32_t g_next_id = 17;
+/* Allocate IDs in wire order, including the optional wl_output. */
+static uint32_t g_next_id = ID_REGION + 1;
+static uint32_t g_layer_surface, g_first_buffer;
+static int g_registry_done;
 static int g_width = 1920, g_height = 1200;
 static int g_configured = 0;
 static int g_running = 1;
@@ -361,6 +359,9 @@ static void wl_process_events(void) {
         if (obj == ID_DISPLAY && op == 0 && sz >= 16) {
             fprintf(stderr, "wl_display.error obj=%u code=%u msg=%s\n",
                     args[0], args[1], (const char *)(buf + off + 20));
+            g_running = 0;
+        } else if (obj == ID_CALLBACK && op == 0 && sz >= 12) {
+            g_registry_done = 1;
         } else if (obj == ID_REGISTRY && op == 0 && sz >= 20) {
             uint32_t name = args[0];
             uint32_t slen = args[1];
@@ -376,18 +377,18 @@ static void wl_process_events(void) {
         } else if (g_frame_cb && obj == g_frame_cb && op == 0) {
             g_frame_cb = 0;
             g_frame_ready = 1;
-        } else if ((obj == ID_BUFFER_0 || obj == ID_BUFFER_1 || obj == ID_BUFFER_2) && op == 0) {
-            g_buf_busy[obj - ID_BUFFER_0] = 0;
-        } else if (obj == ID_LAYER_SURFACE && op == 0 && sz >= 20) {
+        } else if (g_first_buffer && obj >= g_first_buffer && obj < g_first_buffer + 3 && op == 0) {
+            g_buf_busy[obj - g_first_buffer] = 0;
+        } else if (obj == g_layer_surface && op == 0 && sz >= 20) {
             uint32_t serial = args[0];
             if ((g_live_mode || g_configured) &&
                 ((args[1] && args[1] != (uint32_t)g_width) ||
                  (args[2] && args[2] != (uint32_t)g_height))) exit(1);
             if (args[1] > 0) g_width = (int)args[1];
             if (args[2] > 0) g_height = (int)args[2];
-            wl_req(ID_LAYER_SURFACE, 6, &serial, 1, -1);
+            wl_req(g_layer_surface, 6, &serial, 1, -1);
             g_configured = 1;
-        } else if (obj == ID_LAYER_SURFACE && op == 1) {
+        } else if (obj == g_layer_surface && op == 1) {
             g_running = 0;
         } else if (obj == ID_POINTER) {
             if ((op == 0 && sz >= 24) || (op == 2 && sz >= 20)) {
@@ -808,7 +809,7 @@ static int acquire_free_buffer(void) {
 }
 
 static void commit_frame(void) {
-    uint32_t buf_id = (uint32_t)(ID_BUFFER_0 + g_cur_buf);
+    uint32_t buf_id = g_first_buffer + g_cur_buf;
     g_buf_busy[g_cur_buf] = 1;
     uint32_t attach[] = { buf_id, 0, 0 };
     uint32_t damage[] = { 0, 0, (uint32_t)g_width, (uint32_t)g_height };
@@ -894,12 +895,13 @@ static int setup_wayland(void) {
     uint32_t cb_id = ID_CALLBACK;
     wl_req(ID_DISPLAY, 0, &cb_id, 1, -1);
 
-    for (int i = 0; i < 40 && (!g_compositor || !g_shm || !g_layer_shell || !g_seat); i++) {
+    for (int i = 0; i < 40 && g_running && !g_registry_done; i++) {
         struct pollfd p = { .fd = wl_fd, .events = POLLIN };
         poll(&p, 1, 25);
         wl_process_events();
     }
-    if (!g_compositor || !g_shm || !g_layer_shell || !g_seat || (g_live_mode && (!target_output || !target_seat))) {
+    if (!g_running || !g_registry_done || !g_compositor || !g_shm || !g_layer_shell || !g_seat ||
+        (g_live_mode && (!target_output || !target_seat))) {
         fprintf(stderr, "skydive-ui: missing Wayland globals\n");
         return 1;
     }
@@ -913,8 +915,6 @@ static int setup_wayland(void) {
     uint32_t kbd_id = ID_KEYBOARD;
     wl_req(ID_SEAT, 1, &kbd_id, 1, -1);
 
-    /* The initial sync callback has completed and freed id 3. */
-    if (target_output) wl_bind(target_output, "wl_output", 1, ID_CALLBACK);
     uint32_t surf_id = ID_SURFACE;
     wl_req(ID_COMPOSITOR, 0, &surf_id, 1, -1);
     uint32_t regn_id = ID_REGION;
@@ -922,6 +922,9 @@ static int setup_wayland(void) {
     wl_req(ID_SURFACE, 5, &regn_id, 1, -1);
     wl_req(ID_REGION, 0, NULL, 0, -1);
 
+    uint32_t out = target_output ? g_next_id++ : 0;
+    if (out) wl_bind(target_output, "wl_output", 1, out);
+    g_layer_surface = g_next_id++;
     {
         const char *ns = "skydive-ui";
         uint32_t nlen = (uint32_t)strlen(ns) + 1;
@@ -929,10 +932,10 @@ static int setup_wayland(void) {
         unsigned char req[64] = {0};
         uint32_t total = 8 + 4 + 4 + 4 + 4 + 4 + npad;
         uint32_t obj = ID_LAYER_SHELL, hdr = (total << 16) | 0;
-        uint32_t ls_id = ID_LAYER_SURFACE, sf = ID_SURFACE, out = target_output ? ID_CALLBACK : 0, layer = 3;
+        uint32_t sf = ID_SURFACE, layer = 3;
         memcpy(req + 0, &obj, 4);
         memcpy(req + 4, &hdr, 4);
-        memcpy(req + 8, &ls_id, 4);
+        memcpy(req + 8, &g_layer_surface, 4);
         memcpy(req + 12, &sf, 4);
         memcpy(req + 16, &out, 4);
         memcpy(req + 20, &layer, 4);
@@ -941,39 +944,46 @@ static int setup_wayland(void) {
         wl_send(req, total, -1);
     }
     uint32_t size_args[] = { (uint32_t)g_width, (uint32_t)g_height };
-    wl_req(ID_LAYER_SURFACE, 0, size_args, 2, -1);
+    wl_req(g_layer_surface, 0, size_args, 2, -1);
     uint32_t anchor = 1 | 2 | 4 | 8;
-    wl_req(ID_LAYER_SURFACE, 1, &anchor, 1, -1);
+    wl_req(g_layer_surface, 1, &anchor, 1, -1);
     int32_t excl = -1;
-    wl_req(ID_LAYER_SURFACE, 2, (uint32_t *)&excl, 1, -1);
+    wl_req(g_layer_surface, 2, (uint32_t *)&excl, 1, -1);
     uint32_t kbd_mode = 2; /* ON_DEMAND */
-    wl_req(ID_LAYER_SURFACE, 4, &kbd_mode, 1, -1);
+    wl_req(g_layer_surface, 4, &kbd_mode, 1, -1);
     wl_req(ID_SURFACE, 6, NULL, 0, -1);
 
-    for (int i = 0; i < 40 && !g_configured; i++) {
+    for (int i = 0; i < 40 && g_running && !g_configured; i++) {
         struct pollfd p = { .fd = wl_fd, .events = POLLIN };
         poll(&p, 1, 25);
         wl_process_events();
     }
 
-    if (!g_configured || !g_running) return 1;
+    if (!g_configured || !g_running || g_width <= 0 || g_height <= 0 ||
+        g_width > 16384 || g_height > 16384) return 1;
     g_buf_size = (size_t)g_width * (size_t)g_height * 4;
     size_t pool_size = g_buf_size * 3;
+    if (pool_size > INT32_MAX) {
+        fprintf(stderr, "skydive-ui: Wayland SHM pool exceeds the protocol size limit\n");
+        return 1;
+    }
     int mfd = memfd_create("skydive-ui", MFD_CLOEXEC);
     if (mfd < 0 || ftruncate(mfd, (off_t)pool_size) < 0) return 1;
     g_pixels_all = mmap(NULL, pool_size, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
     if (g_pixels_all == MAP_FAILED) return 1;
     g_pixels = g_pixels_all;
 
-    uint32_t pool_args[] = { ID_SHM_POOL, (uint32_t)pool_size };
+    uint32_t pool_id = g_next_id++;
+    uint32_t pool_args[] = { pool_id, (uint32_t)pool_size };
     wl_req(ID_SHM, 0, pool_args, 2, mfd);
     close(mfd);
+    g_first_buffer = g_next_id;
     for (int i = 0; i < 3; i++) {
         uint32_t b_args[] = {
-            (uint32_t)(ID_BUFFER_0 + i), (uint32_t)(g_buf_size * (size_t)i),
+            g_next_id++, (uint32_t)(g_buf_size * (size_t)i),
             (uint32_t)g_width, (uint32_t)g_height, (uint32_t)(g_width * 4), 0
         };
-        wl_req(ID_SHM_POOL, 0, b_args, 6, -1);
+        wl_req(pool_id, 0, b_args, 6, -1);
     }
 
     if (g_bg_effect_mgr) {

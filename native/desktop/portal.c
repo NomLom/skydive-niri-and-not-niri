@@ -202,8 +202,15 @@ static bool eis_open(void) {
     FAIL("ConnectToEIS unavailable or permission denied");
   }
   sender = ei_new_sender(NULL);
-  if (!sender || ei_setup_backend_fd(sender, fd) < 0)
+  if (!sender) {
+    close(fd);
+    FAIL("Cannot create EIS sender");
+  }
+  // ei_setup_backend_fd takes ownership of fd. Release it through the context.
+  if (ei_setup_backend_fd(sender, fd) < 0) {
+    sender = ei_unref(sender);
     FAIL("Cannot connect to EIS");
+  }
   double until = now_ms() + 3000;
   while (!complete() && now_ms() < until && !app.quit) {
     while (g_main_context_iteration(NULL, FALSE)) {

@@ -3,6 +3,7 @@
 #include <spa/param/video/format-utils.h>
 #include <spa/buffer/meta.h>
 #include <math.h>
+#include <stdlib.h>
 
 static struct pw_thread_loop *loop;
 static struct pw_context *context;
@@ -13,23 +14,27 @@ static struct spa_video_info_raw format;
 static GMutex lock;
 static GCond changed;
 static Image latest;
-static atomic_bool dead;
-static bool started, seen, metadata, available;
+static atomic_bool dead, metadata;
+static bool started, seen, available;
 static int cx, cy, expected_x, expected_y;
 static double expectation, moved;
+static void stream_failed(void) {
+  g_mutex_lock(&lock);
+  dead = true;
+  g_cond_broadcast(&changed);
+  g_mutex_unlock(&lock);
+}
 static void state_changed(void *unused, enum pw_stream_state old, enum pw_stream_state state,
                           const char *error) {
   if (state == PW_STREAM_STATE_ERROR ||
-      (old >= PW_STREAM_STATE_PAUSED && state == PW_STREAM_STATE_UNCONNECTED)) {
-    dead = true;
-    g_cond_broadcast(&changed);
-  }
+      (old >= PW_STREAM_STATE_PAUSED && state == PW_STREAM_STATE_UNCONNECTED))
+    stream_failed();
 }
 static void param(void *unused, uint32_t id, const struct spa_pod *pod) {
   if (id != SPA_PARAM_Format || !pod)
     return;
   if (spa_format_video_raw_parse(pod, &format) < 0) {
-    dead = true;
+    stream_failed();
     return;
   }
   uint8_t bytes[1024];
@@ -91,7 +96,7 @@ static void update(struct spa_buffer *b) {
     dead = true;
     return;
   }
-  if ((int64_t)abs(w * app.h - h * app.w) > MAX(app.w, app.h) * 2) {
+  if (llabs((int64_t)w * app.h - (int64_t)h * app.w) > 2LL * MAX(app.w, app.h)) {
     dead = true;
     return;
   }
@@ -124,6 +129,13 @@ void cursor_expect(int x, int y) {
   expected_x = x;
   expected_y = y;
   expectation = now_ms() + 300;
+  g_mutex_unlock(&lock);
+}
+void cursor_cancel_expectation(void) {
+  if (!metadata)
+    return;
+  g_mutex_lock(&lock);
+  expectation = 0;
   g_mutex_unlock(&lock);
 }
 void cursor_update(void) {
