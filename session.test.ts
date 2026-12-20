@@ -133,6 +133,61 @@ test("a rejected user input clears its task and releases the context gate", asyn
   expect(f.errors).toEqual([]);
 });
 
+test("a rejected command result leaves the newer submission pending", async () => {
+  const f = await fixture();
+  await f.commands({ type: "computer.canvas.list" });
+  const result = f.sent.at(-1)!;
+  f.session.sendText("new turn");
+  const submission = f.sent.at(-1)!;
+  const turn = f.session.waitTurn(1);
+  f.receive({ type: "error", error: { client_event_id: result.event_id, message: "late rejection" } });
+  expect(f.state.awaitingContext).toBeTrue();
+  f.accept(submission);
+  await f.commands({ type: "computer.stop" });
+  expect(await turn).toBe("stop");
+  expect(f.errors).toEqual([]);
+});
+
+for (const command of [{ type: "computer.canvas.list" },
+  { type: "computer.confirm", at: [20, 30], action: "Continue?", ms: 5000 }]) {
+  test(`a late ${command.type} rejection does not interrupt a newer accepted turn`, async () => {
+    const f = await fixture();
+    const stamp = f.frame();
+    await f.commands(command);
+    const result = f.sent.at(-1)!;
+    f.session.sendText("new turn");
+    const turn = f.session.waitTurn(1);
+    f.accept(f.sent.at(-1)!);
+    const fresh = f.frame(stamp + 100);
+    f.receive({ type: "error", error: { client_event_id: result.event_id, message: "late rejection" } });
+    expect(f.state.awaitingContext).toBeFalse();
+    await f.batch(fresh, { type: "computer.click", at: [20, 30] }, { type: "computer.stop" });
+    expect(f.actions).toHaveLength(1);
+    expect(await turn).toBe("stop");
+    expect(f.errors).toEqual([]);
+  });
+
+  test(`a current ${command.type} rejection still ends its turn`, async () => {
+    const f = await fixture();
+    f.session.sendText("current");
+    f.accept(f.sent.at(-1)!);
+    const turn = f.session.waitTurn(1);
+    await f.batch(f.frame(), command);
+    f.receive({ type: "error", error: { client_event_id: f.sent.at(-1)!.event_id, message: "rejected" } });
+    expect(await turn).toBe("server error");
+    expect(f.state.awaitingContext).toBeFalse();
+    expect(f.errors).toEqual([]);
+  });
+}
+
+test("a server error without a client event still ends the current turn", async () => {
+  const f = await fixture();
+  f.session.sendText("test");
+  const turn = f.session.waitTurn(1);
+  f.receive({ type: "error", error: { message: "server error" } });
+  expect(await turn).toBe("server error");
+});
+
 test("a rejected review releases the context gate and invalidates old frames", async () => {
   const f = await fixture();
   const stamp = f.frame();

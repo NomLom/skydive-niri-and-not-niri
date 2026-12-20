@@ -108,6 +108,30 @@ describe("Skydive v1", () => {
     expect(state.awaitingContext).toBeFalse();
   });
 
+  test("a command queued before submit keeps its turn when reported later", () => {
+    const state = opened();
+    state.batch({ batch_seq: 1, updates: [
+      { op: "ready", command_id: "old", command: { type: "computer.canvas.list" } },
+    ] });
+    state.submit("next", () => {});
+    expect(state.claim("old")).toBeTrue();
+    state.finish("old");
+    let error = {};
+    state.result("old", { status: "skipped" }, false, [], m => { error = { client_event_id: m.event_id }; });
+    expect(state.rejectInput(error)).toBeUndefined();
+    expect(() => state.receipt({ ...error, delivery: "inference_transport" })).toThrow();
+    expect(state.awaitingContext).toBeTrue();
+  });
+
+  test("a failed submit does not supersede pending results", () => {
+    const state = opened();
+    let error = {};
+    state.result("c", { status: "failed" }, false, [], m => { error = { client_event_id: m.event_id }; });
+    expect(() => state.submit("next", () => { throw Error(); })).toThrow();
+    expect(state.rejectInput(error)).toBe("commandResult");
+    expect(state.rejectInput(error)).toBeUndefined();
+  });
+
   test("uses only an available primary selection", () => {
     expect(selectedDot({ selection: { available: false, aeon_id: "ignored" } })).toBeUndefined();
     expect(selectedDot({ selection: { available: true, aeon_id: "dot" } })).toBe("dot");

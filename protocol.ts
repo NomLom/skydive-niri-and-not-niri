@@ -87,16 +87,17 @@ export async function requestClose(dc: RTCDataChannel, message: Message) {
 }
 
 type InputKind = "user" | "commandResult" | "reviewResult";
-type PendingCommand = { controller: AbortController; type: string; readyOrder?: number };
+type PendingCommand = { controller: AbortController; type: string; turn: number; readyOrder?: number };
 const cleanupCommands = new Set(["confirm.cancel", "release"]);
 const historyKeys = ["id", "number", "resume", "retention_days", "remaining_items", "last_item_sequence"];
 
 export class SessionState {
   private answerId?: string;
   private phase: "opening" | "ready" | "closing" | "closed" = "opening";
-  private inputs = new Map<string, InputKind>();
+  private turn = 0;
+  private inputs = new Map<string, { kind: InputKind; turn: number }>();
   private nextBatch = 1;
-  private terminal = new Set<string>();
+  private terminal = new Map<string, number>();
   private cancelled = new Set<string>();
   private pending = new Map<string, PendingCommand>();
   private nextReady = 0;
@@ -132,13 +133,14 @@ export class SessionState {
     const message = event("input.text.append", { text, source: "typed" });
     const id = identifier(message.event_id);
     message.submission_id = id;
-    this.track(message, "user", send);
+    this.track(message, "user", this.turn + 1, send);
+    this.turn++;
     return id;
   }
 
-  private track(message: Message, kind: InputKind, send: (message: Message) => void) {
+  private track(message: Message, kind: InputKind, turn: number, send: (message: Message) => void) {
     const id = identifier(message.event_id);
-    this.inputs.set(id, kind);
+    this.inputs.set(id, { kind, turn });
     try { send(message); } catch (e) { this.inputs.delete(id); throw e; }
   }
 
@@ -149,18 +151,18 @@ export class SessionState {
       results: [{ command_id: id, ...result }], held_modifiers: heldModifiers,
     });
     if (review || result.status !== "succeeded" || result.output != null)
-      this.track(message, review ? "reviewResult" : "commandResult", send);
+      this.track(message, review ? "reviewResult" : "commandResult", this.terminal.get(id) ?? this.turn, send);
     else send(message);
   }
 
   get awaitingContext() {
-    for (const kind of this.inputs.values()) if (kind !== "commandResult") return true;
+    for (const { kind } of this.inputs.values()) if (kind !== "commandResult") return true;
     return false;
   }
 
   receipt(message: Fields) {
     const id = identifier(message.client_event_id);
-    const kind = this.inputs.get(id);
+    const kind = this.inputs.get(id)?.kind;
     check(this.ready && kind && message.delivery === "inference_transport" &&
       (kind === "user" ? message.submission_id === id : message.submission_id == null), "Invalid input receipt");
     this.inputs.delete(id);
@@ -169,9 +171,11 @@ export class SessionState {
 
   rejectInput(message: Fields) {
     if (typeof message.client_event_id !== "string") return;
-    const kind = this.inputs.get(message.client_event_id);
+    const input = this.inputs.get(message.client_event_id);
     this.inputs.delete(message.client_event_id);
-    return kind;
+    // Consume late result errors without interrupting a newer turn. User
+    // errors still need to dismiss their own task, even after another submit.
+    if (input && (input.kind === "user" || input.turn === this.turn)) return input.kind;
   }
 
   // Register cancellation on receipt, even while a previously queued batch is running.
@@ -213,7 +217,7 @@ export class SessionState {
       if (pending?.readyOrder != null || this.terminal.has(id) || !this.active(id)) continue;
       const command = u.op === "ready" ? object(u.command) : undefined;
       const type = String(command?.type ?? u.command_type ?? "").replace(/^computer\./, "");
-      const entry = pending ?? { controller: new AbortController(), type };
+      const entry = pending ?? { controller: new AbortController(), type, turn: this.turn };
       if (type) entry.type = type;
       if (command) {
         entry.readyOrder = this.nextReady++;
@@ -260,7 +264,8 @@ export class SessionState {
   active(id: string) { return this.ready && !this.cancelled.has(id); }
   claim(id: string) {
     if (!this.active(id) || this.terminal.has(id)) return false;
-    this.terminal.add(id);
+    // The queue can finish a command after a newer submission interrupted it.
+    this.terminal.set(id, this.pending.get(id)?.turn ?? this.turn);
     return true;
   }
 
