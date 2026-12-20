@@ -340,6 +340,59 @@ describe("history transfers", () => {
     expect(replies(readBlob, resumed)[0]?.data).toBe("YWJj");
   });
 
+  const source = withAttachment(3).upsert_items[0]!;
+  const release = { ...itemFields, kind: "observation", revision: 2 };
+  const target = { ...source, id: "session1/window0/item000002" };
+  const move = { update_id: "move", upsert_items: [release, target],
+    upsert_files: [{ ...file, owner_task_id: null, referenced_item_ids: [target.id] }] };
+
+  test("moving an attachment to a later upsert downloads it again and preserves the frozen archive", () => {
+    saveBlob();
+    const resumed = new HistorySync(db, "account");
+    resumed.confirm();
+    const request = apply(move, resumed);
+    expect(request).toMatchObject({ type: "memory.attachment.request", attachment_id: blobId, update_id: "move" });
+    expect(storedState().items).toEqual([source]);
+    expect(replies(piece(request, Buffer.from("abc")), resumed)[0]).toMatchObject({ outcome: "committed", revision: 2 });
+    expect(storedState().items).toEqual([release, target]);
+    expect(replies(readBlob, new HistorySync(db, "account"))[0]?.data).toBe("YWJj");
+    db.run("DELETE FROM sync_attachments WHERE id=?", [blobId]);
+    expect(resumed.bootstrap().state_snapshot).toMatchObject({ revision: 1, items: [source] });
+    expect(replies(readBlob, resumed)[0]?.data).toBe("YWJj");
+  });
+
+  test("failed attachment moves retain the original owner and bytes", () => {
+    saveBlob();
+    const before = storedState();
+    const attempt = (bytes: string) => {
+      const request = apply(move);
+      expect(request.type).toBe("memory.attachment.request");
+      expect(replies(piece(request, Buffer.from(bytes)))[0]).toMatchObject({
+        outcome: "rejected", reason: "storage_failure", revision: 1,
+      });
+      expect(storedState()).toEqual(before);
+      expect(replies(readBlob, new HistorySync(db, "account"))[0]?.data).toBe("YWJj");
+    };
+    attempt("abd");
+    db.exec("CREATE TRIGGER broken BEFORE INSERT ON sync_attachments BEGIN SELECT RAISE(ABORT,'test'); END;");
+    attempt("abc");
+  });
+
+  test("attachment moves require an earlier release and identical manifest metadata", () => {
+    saveBlob();
+    const manifest = target.attachments[0]!;
+    for (const upsert_items of [
+      [target, release],
+      [{ ...source, revision: 2 }, target],
+      [release, { ...target, attachments: [{ ...manifest, byte_count: 4 }] }],
+      [release, { ...target, attachments: [{ ...manifest, media_type: "audio/wav" }] }],
+    ]) {
+      expect(apply({ ...move, upsert_items })).toMatchObject({ outcome: "rejected", reason: "storage_failure", revision: 1 });
+      expect(sync.incomplete).toBeFalse();
+    }
+    expect(storedState().items).toEqual([source]);
+  });
+
   test("only an upsert of the affected observation requests a missing live blob", () => {
     saveBlob();
     const resumed = new HistorySync(db, "account");

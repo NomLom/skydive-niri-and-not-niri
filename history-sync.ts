@@ -579,14 +579,14 @@ export class HistorySync {
     // Only restores of already-stored state can defer these rows.
     check(byteLength({ ...next, items: [] }) <= SNAPSHOT, "Tasks and files exceed the bootstrap limit");
     const cited = citedItems(next);
-    const changedItems = new Set<string>();
+    const upsertOrder = new Map<string, number>();
     // Check upserts against the final file references before collecting older
     // orphans (0x100457f48, 0x10045a094). commit() retires their blobs atomically.
-    for (const value of upsertItems) {
+    for (const [index, value] of upsertItems.entries()) {
       const item = object(value);
       const id = identifier(item.id);
       check(!requiresCitation(item) || cited.has(id), "Reference-only history has no citing file");
-      changedItems.add(id);
+      upsertOrder.set(id, index);
     }
     if (changed.size || deleted.size || deleteFiles.length)
       next.items = next.items.filter(item => !requiresCitation(item) || cited.has(identifier(item.id)));
@@ -596,9 +596,17 @@ export class HistorySync {
     for (const a of attachments(next).values()) {
       const old = known.get(a.id);
       if (old) {
-        check(old.item === a.item && old.size === a.size && old.media === a.media, "Attachment identity changed");
-        // A matching manifest alone does not prove that its live bytes still exist (0x1004577ec).
-        if (!changedItems.has(a.item) || this.hasLiveAttachment(a)) continue;
+        check(old.size === a.size && old.media === a.media, "Attachment identity changed");
+        const position = upsertOrder.get(a.item);
+        if (old.item === a.item) {
+          // A matching manifest alone does not prove that its live bytes still exist (0x1004577ec).
+          if (position === undefined || this.hasLiveAttachment(a)) continue;
+        } else {
+          // Each upsert releases omitted IDs (0x100458cc8) before the next insert.
+          // attachments(next) enforces uniqueness. A new owner downloads its own bytes (0x100454200).
+          const release = upsertOrder.get(old.item);
+          check(release !== undefined && position !== undefined && release < position, "Attachment still in use");
+        }
       }
       size += a.size;
       check(size <= MAX_ATTACHMENTS, "Attachments exceed update limit");
