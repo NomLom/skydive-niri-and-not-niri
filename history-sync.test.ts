@@ -28,17 +28,65 @@ function chunk(id: string, data: Buffer, index: number, count = 2) {
   return replies({ type: "memory.update", chunk: { update_id: id, index, count, data: data.toString("base64") } });
 }
 const task = { id: 1, request: "first", source: "typed", state: "active" };
-const item = { id: "session1/window0/item000001", revision: 1, created: Math.floor(Date.now() / 1000),
-  kind: "user_text", text: "hello" };
+const itemFields = { id: "session1/window0/item000001", revision: 1, created: Math.floor(Date.now() / 1000),
+  expires_at: 4_000_000_000, task_ids: [] };
+const item = { ...itemFields, kind: "user_text", text: "hello" };
 const file = { id: "f", revision: 1, owner_task_id: 1, ciphertext: "opaque" };
 const mutation = { base_revision: 0, update_id: "u1", upsert_tasks: [task], upsert_files: [file],
   upsert_items: [item], next_task_id: 2 };
-function withAttachment(size: number) {
-  return { upsert_files: [{ id: "cite", revision: 1, ciphertext: "opaque", referenced_item_ids: [item.id] }],
-    upsert_items: [{ ...item, kind: "observation", attachments: [{ id: "blob", media_type: "image/jpeg", byte_count: size }] }] };
+function withAttachment(size: number, id = item.id) {
+  return { upsert_files: [{ id: "cite", revision: 1, ciphertext: "opaque", referenced_item_ids: [id] }],
+    upsert_items: [{ ...itemFields, id, kind: "observation", attachments: [{ id: "blob", media_type: "image/jpeg", byte_count: size }] }] };
 }
 
 describe("revisioned memory", () => {
+  test("item dates, task IDs and signed 64-bit namespaces are checked on upsert", () => {
+    for (const fields of [
+      { created: undefined }, { created: NaN }, { created: -Infinity }, { expires_at: undefined },
+      { expires_at: Infinity }, { expires_at: item.created - 1 }, { task_ids: undefined }, { task_ids: null },
+      { task_ids: [1, 1] }, { task_ids: [0] }, { task_ids: [-1] }, { task_ids: [0.5] }, { task_ids: ["1"] },
+      { id: "session9223372036854775808/window0/item000001" },
+      { id: "session1/window9223372036854775808/item000001" },
+    ]) {
+      expect(apply({ ...mutation, upsert_items: [{ ...item, ...fields }] }))
+        .toMatchObject({ outcome: "rejected", revision: 0 });
+    }
+    expect(sync.tasks).toEqual([]);
+    expect(apply({ upsert_items: [{ ...item, id: "session9223372036854775807/window9223372036854775807/item000001",
+      expires_at: item.created, task_ids: [1, 2] }] }).outcome).toBe("committed");
+  });
+
+  test("item kinds require their corresponding text or sealed body", () => {
+    const sealed = ["assistant_text", "reasoning", "command", "command_result", "image_header", "system_prompt"];
+    const cite = (items: Fields[]) => apply({ upsert_items: items, upsert_files: [
+      { ...file, owner_task_id: null, referenced_item_ids: items.map(i => i.id) },
+    ] });
+    for (const body of [
+      { kind: "unknown", ciphertext: "opaque" }, { kind: "user_text" }, { kind: "user_text", text: 0 },
+      { kind: "user_text", text: "", ciphertext: "opaque" }, { kind: "observation", text: "" },
+      { kind: "observation", ciphertext: "" }, { kind: "observation", ciphertext: true },
+      ...sealed.flatMap(kind => [{ kind }, { kind, ciphertext: "" }, { kind, ciphertext: "opaque", text: "" }]),
+    ]) {
+      expect(cite([{ ...itemFields, ...body }])).toMatchObject({ outcome: "rejected", revision: 0 });
+    }
+    const bodies = [{ kind: "user_text", text: "" }, { kind: "observation" },
+      { kind: "observation", ciphertext: "opaque" }, ...sealed.map(kind => ({ kind, ciphertext: "opaque" }))];
+    expect(cite(bodies.map((body, i) => ({ ...itemFields, id: "session1/window0/item00000" + (i + 1), ...body })))
+      .outcome).toBe("committed");
+  });
+
+  test("only observations can attach one image and one audio blob with distinct IDs", () => {
+    const image = { id: "a".repeat(64), media_type: "image/jpeg", byte_count: 1 };
+    const audio = { ...image, id: "b".repeat(64), media_type: "audio/wav" };
+    const attach = (attachments: Fields[], row: Fields = { ...itemFields, kind: "observation" }) =>
+      apply({ ...withAttachment(1), upsert_items: [{ ...row, attachments }] });
+    expect(attach([image], item).outcome).toBe("rejected");
+    expect(attach([image, { ...image, id: audio.id }]).outcome).toBe("rejected");
+    expect(attach([image, { ...audio, id: image.id }]).outcome).toBe("rejected");
+    expect(attach([image, audio, { ...image, id: "c".repeat(64) }]).outcome).toBe("rejected");
+    expect(attach([image, audio]).type).toBe("memory.attachment.request");
+  });
+
   test("restart persists all collections independently of legacy logs", () => {
     const dir = mkdtempSync(join(tmpdir(), "skydive-sync-test-"));
     const filePath = join(dir, "state.db");
@@ -112,9 +160,13 @@ describe("revisioned memory", () => {
   test("invalid operations and excessive manifests are rejected", () => {
     expect(apply({ upsert_tasks: [task], delete_task_ids: [1] }).outcome).toBe("rejected");
     expect(apply(withAttachment(8 * MiB + 1)).outcome).toBe("rejected");
-    const attachments = Array.from({ length: 5 }, (_, i) =>
-      ({ id: String(i), media_type: "audio/wav", byte_count: 8 * MiB }));
-    expect(apply({ ...withAttachment(1), upsert_items: [{ ...item, attachments }] }).outcome).toBe("rejected");
+    const items = Array.from({ length: 5 }, (_, i) => ({
+      ...itemFields, id: "session1/window0/item00000" + (i + 1), kind: "observation",
+      attachments: [{ id: String(i).repeat(64), media_type: "audio/wav", byte_count: 8 * MiB }],
+    }));
+    expect(apply({ upsert_items: items, upsert_files: [
+      { ...file, owner_task_id: null, referenced_item_ids: items.map(row => row.id) },
+    ] }).outcome).toBe("rejected");
     expect(sync.revision).toBe(0);
   });
 });
@@ -243,9 +295,8 @@ test("stale writer cannot acknowledge a replay after another writer advanced", (
 
 test("a rejected transfer keeps the preceding tasks and files intact", () => {
   apply(mutation);
-  const attachment = withAttachment(4);
-  const request = apply({ update_id: "u2", delete_task_ids: [1], delete_file_ids: ["f"], ...attachment,
-    upsert_items: [{ ...attachment.upsert_items[0], kind: item.kind, revision: 2 }] });
+  const request = apply({ update_id: "u2", delete_task_ids: [1], delete_file_ids: ["f"],
+    ...withAttachment(4, "session1/window0/item000002") });
   expect(request.type).toBe("memory.attachment.request");
   const result = replies({ ...request, type: "memory.attachment.unavailable" });
   expect(result[0]).toMatchObject({ outcome: "rejected", revision: 1 });
@@ -261,7 +312,7 @@ test("record revisions reject stale and conflicting writes atomically", () => {
     { upsert_files: [{ ...file, revision: 7 }] },
     { upsert_files: [{ ...file, revision: 8 }] },
     { upsert_items: [{ ...item, revision: 5, created: item.created + 1 }] },
-    { upsert_items: [{ ...item, revision: 5, kind: "command" }] },
+    { upsert_items: [{ ...itemFields, revision: 5, kind: "command", ciphertext: "opaque" }] },
     { upsert_items: [{ ...item, revision: 4, text: "conflict" }] },
     { upsert_items: [item] },
     { upsert_items: [{ ...item, revision: 3 }] },
@@ -391,7 +442,8 @@ test("eight idle hours rotate only the session identity, including on legacy dat
 
 test("pruning respects file references and only persists after startup confirmation", () => {
   const old = { ...item, created: item.created - 30 * 86400 };
-  const expired = { ...item, id: "session1/window0/item000002", kind: "command", expires_at: item.created };
+  const expired = { ...itemFields, id: "session1/window0/item000002", kind: "command",
+    ciphertext: "opaque", expires_at: item.created };
   const keep = { ...expired, id: "session1/window0/item000003" };
   expect(apply({ upsert_items: [old, expired, keep], upsert_files: [
     { ...file, owner_task_id: null, referenced_item_ids: [keep.id] },

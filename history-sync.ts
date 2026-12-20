@@ -58,9 +58,41 @@ function key(id: unknown) {
 
 function itemId(value: unknown) {
   const id = identifier(value);
-  check(/^session[1-9][0-9]{0,18}\/window(0|[1-9][0-9]{0,18})\/item[0-9]{6}$/.test(id) &&
-    !id.endsWith("/item000000"), "Invalid history item identity");
+  const parts = /^session([1-9][0-9]{0,18})\/window(0|[1-9][0-9]{0,18})\/item([0-9]{6})$/.exec(id);
+  const maxInt64 = (1n << 63n) - 1n;
+  check(parts && parts[3] !== "000000" && BigInt(parts[1]!) <= maxInt64 && BigInt(parts[2]!) <= maxInt64,
+    "Invalid history item identity");
   return id;
+}
+
+// The native item decoder (0x100b4d460) validates new records. Older snapshots
+// can lack these fields, so do not revalidate unchanged rows during restore.
+function validateItem(item: Fields) {
+  const { created, expires_at, task_ids, kind, text, ciphertext } = item;
+  check(typeof created === "number" && Number.isFinite(created) &&
+    typeof expires_at === "number" && Number.isFinite(expires_at) && created <= expires_at,
+    "Invalid history item dates");
+  check(Array.isArray(task_ids) && new Set(task_ids.map(id => integer(id, 1))).size === task_ids.length,
+    "Invalid history task IDs");
+
+  const sealed = typeof ciphertext === "string" && ciphertext.length > 0;
+  switch (kind) {
+    case "user_text":
+      check(typeof text === "string" && ciphertext == null, "Invalid user history body");
+      break;
+    case "observation":
+      check(text == null && (ciphertext == null || sealed), "Invalid observation history body");
+      break;
+    case "assistant_text": case "reasoning": case "command": case "command_result":
+    case "image_header": case "system_prompt":
+      check(text == null && sealed, "Expected a sealed history body");
+      break;
+    default:
+      throw new Error("Unknown history item kind");
+  }
+  const manifests = list(item.attachments);
+  check(manifests.length <= 2 && (!manifests.length || kind === "observation") &&
+    new Set(manifests.map(a => object(a).media_type)).size === manifests.length, "Invalid history attachments");
 }
 
 function merge(collection: Collection, previous: Fields[], update: Fields) {
@@ -84,8 +116,11 @@ function merge(collection: Collection, previous: Fields[], update: Fields) {
       if (old && (row.revision == null || integer(row.revision) <= integer(old.revision ?? 0)))
         throw new Conflict("Record revision did not advance");
       integer(row.revision, 1);
-      if (collection === "items" && old && (old.kind !== row.kind || old.created !== row.created))
-        throw new Conflict("History item identity changed");
+      if (collection === "items") {
+        if (old && (old.kind !== row.kind || old.created !== row.created))
+          throw new Conflict("History item identity changed");
+        validateItem(row);
+      }
     }
     rows.set(id, row);
   }

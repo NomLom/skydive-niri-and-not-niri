@@ -25,7 +25,8 @@ test("negotiated WebRTC channel carries text, binary history and close", async (
   const db = new Database(":memory:");
   const initial = new HistorySync(db, "local");
   initial.confirm();
-  const deferred = { id: "session1/window0/item000001", kind: "command", created: 1, revision: 1, text: "x".repeat(7 * 1024 * 1024) };
+  const deferred = { id: "session1/window0/item000001", kind: "command", created: 1, revision: 1,
+    expires_at: 4_000_000_000, task_ids: [], ciphertext: "x".repeat(7 * 1024 * 1024) };
   const update = { update_id: "seed", base_revision: 0, upsert_items: [deferred] };
   expect(decode([...initial.handle({ type: "memory.update", update })][0]!).outcome).toBe("committed");
   const sync = new HistorySync(db, "local");

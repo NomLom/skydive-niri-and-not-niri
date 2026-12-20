@@ -156,7 +156,8 @@ test("a partial session.created cannot confirm a fresh replacement", async () =>
   const f = await fixture(false);
   f.sync.confirm();
   const id = f.sync.history.id;
-  const item = { id: "session1/window0/item000001", kind: "command", revision: 1 };
+  const item = { id: "session1/window0/item000001", kind: "command", revision: 1,
+    created: 1, expires_at: 4_000_000_000, task_ids: [], ciphertext: "opaque" };
   Array.from(f.sync.handle({ type: "memory.update", update: { update_id: "u", base_revision: 0, upsert_items: [item] } }));
   f.bind(new HistorySync(f.db, "local", true));
   f.receive({ type: "session.created", session: { id: "s" } });
@@ -170,7 +171,8 @@ test("a partial session.created cannot confirm a fresh replacement", async () =>
 test("pre-ready protocol errors preserve the requested restore downgrade", async () => {
   const f = await fixture(false);
   f.sync.confirm();
-  const item = { id: "session1/window0/item000002", kind: "command", revision: 1 };
+  const item = { id: "session1/window0/item000002", kind: "command", revision: 1,
+    created: 1, expires_at: 4_000_000_000, task_ids: [], ciphertext: "opaque" };
   Array.from(f.sync.handle({ type: "memory.update", update: { update_id: "u", base_revision: 0, upsert_items: [item] } }));
   f.bind(new HistorySync(f.db, "local"));
   f.receive({ type: "error", error: { code: "invalid_session", message: "Unsupported field in session.history." } });
