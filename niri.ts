@@ -208,7 +208,7 @@ class WaylandOverlay implements OverlayBackend {
   }
   async confirm(x: number, y: number, ms: number, action: string, signal: AbortSignal) {
     const hex = Buffer.from(action).toString("hex");
-    check(hex.length <= 254, "Confirmation too long for UI");
+    check(hex.length <= 32 * 4 * 2, "Confirmation too long for UI");
     const duration = Math.max(1, Math.round(ms));
     const reply = await this.request("confirm", `confirm_hex ${x} ${y} ${duration} ${hex}`, duration + 1000, signal);
     if (reply === "ui_confirm_ok" || reply === "ui_confirm_elapsed") {

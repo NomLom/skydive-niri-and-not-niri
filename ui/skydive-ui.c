@@ -128,7 +128,7 @@ static int g_mic_on = 1;
 static char g_input_buf[256] = "";
 static size_t g_input_len = 0;
 static char g_task_title[256] = "";
-static char g_confirm_action[128] = "";
+static char g_confirm_action[32 * 4 + 1] = "";  /* Up to 32 Unicode scalars in UTF-8, plus NUL */
 static double g_confirm_x = 1260.0, g_confirm_y = 420.0;
 static double g_confirm_rem = 0.0;
 static double g_confirm_total = 5.0;
@@ -403,7 +403,7 @@ static void wl_process_events(void) {
                     } else {
                         ink_begin_card();
                         char msg[192];
-                        snprintf(msg, sizeof(msg), "「%.80s」を続行しました", g_confirm_action);
+                        snprintf(msg, sizeof(msg), "「%s」を続行しました", g_confirm_action);
                         ink_add_line(msg);
                         g_ink_card_open = 0;
                         trigger_phase(STATE_INK);
@@ -1013,16 +1013,14 @@ static void handle_stdin_line(const char *line) {
     } else if (strcmp(line, "ink_clear") == 0) {
         ink_clear_all();
     } else if (strncmp(line, "confirm_hex ", 12) == 0) {
-        char hex[256] = {0};
-        if (sscanf(line + 12, "%d %d %d %255s", &nx, &ny, &ms, hex) == 4) {
-            unsigned char dec[128];
-            size_t n = decode_hex(hex, dec, sizeof(dec) - 1);
-            dec[n] = '\0';
+        char hex[257];
+        if (sscanf(line + 12, "%d %d %d %256s", &nx, &ny, &ms, hex) == 4) {
+            size_t n = decode_hex(hex, (unsigned char *)g_confirm_action, sizeof(g_confirm_action) - 1);
+            g_confirm_action[n] = '\0';
             g_confirm_x = nx;
             g_confirm_y = ny;
             g_confirm_total = ms > 0 ? ms / 1000.0 : 5.0;
             g_confirm_rem = g_confirm_total;
-            snprintf(g_confirm_action, sizeof(g_confirm_action), "%s", (const char *)dec);
             trigger_phase(STATE_CONFIRM);
         }
     } else if (strcmp(line, "confirm_cancel") == 0) {

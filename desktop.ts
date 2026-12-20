@@ -55,6 +55,15 @@ export function controlLevel(backends: Backends): 0 | 1 | 2 | 3 {
 export function commandType(cmd: Fields) {
   return String(cmd.type ?? cmd.kind ?? cmd.action ?? "").replace(/^(computer|drawing)\./, "");
 }
+
+function confirmationLabel(value: unknown) {
+  const action = identifier(value);
+  // Check the raw scalar count before trimming the text for display.
+  check(!/[\r\n]/.test(action) && action.isWellFormed() && [...action].length <= 32, "Invalid confirmation action");
+  const label = action.trim();
+  return /^\p{L}[\p{L}\p{M} '’-]{0,31}$/u.test(label) ? label : "continue";
+}
+
 export const ntpNow = () => Date.now() + 2_208_988_800_000;
 export class FrameContext {
   private recent: { capture: number; sent: number; at: number }[] = [];
@@ -243,7 +252,7 @@ export class Desktop {
         check(!this.keyHeld() && !this.input.buttonHeld, "Cannot confirm while holding keys or buttons");
         check(Array.isArray(cmd.at) && cmd.at.length === 2, "Invalid confirmation point");
         const at = coords(cmd.at, display);
-        const action = identifier(cmd.action);
+        const action = confirmationLabel(cmd.action);
         check(typeof cmd.ms === "number" && cmd.ms > 0 && cmd.ms <= 10_000, "Invalid confirmation duration");
         const review = await this.overlay.confirm(at.x, at.y, cmd.ms, action, signal);
         signal.throwIfAborted();

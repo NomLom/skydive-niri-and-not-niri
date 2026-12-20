@@ -155,6 +155,9 @@ test("confirm requires an action, a coordinate pair, and a duration of at most t
   f.backends.overlay.confirm = async () => { reviews++; return "continued"; };
   const invalid = [
     { action: undefined, title: "Title", message: "Message" }, { action: "" }, { action: 1 },
+    { action: "Review\r" }, { action: "\nReview" }, { action: "a\nb" }, { action: "a\0b" },
+    { action: "\ud800" }, { action: "𐐀".repeat(33) }, { action: "a".repeat(32) + " " },
+    { action: "e\u0301".repeat(16) + "a" },
     { at: undefined }, { at: { x: 1, y: 2 } }, { at: [1] }, { at: [1, 2, 3] },
     { at: [-1, 0] }, { at: [0, NaN] }, { at: ["1", 1] },
     { ms: undefined }, { ms: 0 }, { ms: -1 }, { ms: 10_001 }, { ms: "5000" },
@@ -164,6 +167,39 @@ test("confirm requires an action, a coordinate pair, and a duration of at most t
   expect(reviews).toBe(0);
   expect(f.reports).toHaveLength(invalid.length);
   expect(f.reports.every(r => r.status === "failed")).toBeTrue();
+});
+
+test("confirmation labels trim surrounding whitespace and fall back to continue for unsupported text", async () => {
+  const f = await fixture();
+  await f.frame();
+  const labels: string[] = [];
+  f.backends.overlay.confirm = async (_, __, ___, action) => { labels.push(action); return "continued"; };
+  const cases = [
+    ["A", "A"], ["\t 送信　", "送信"], ["Re-open l’e\u0301cran", "Re-open l’e\u0301cran"],
+    ["C'est bon", "C'est bon"], ["e\u0301".repeat(16), "e\u0301".repeat(16)],
+    ["  ", "continue"], ["\u0301Send", "continue"], ["-Send", "continue"], ["Send 1", "continue"],
+    ["Go!", "continue"], ["Approve✅", "continue"], ["a\tb", "continue"], ["a\u202eb", "continue"],
+  ] as const;
+  for (const [i, [action]] of cases.entries())
+    await f.enqueue(ready(String(i), "confirm", { ...reviewFields, action }));
+  expect(labels).toEqual(cases.map(([, label]) => label));
+  expect(f.reports.every(r => r.status === "succeeded")).toBeTrue();
+});
+
+test("a 32-scalar label can fill all 128 UTF-8 bytes of the Wayland confirmation", async () => {
+  const f = await fixture();
+  await f.frame();
+  const lines: string[] = [];
+  f.backends.overlay = Object.assign(niriBackends().overlay, {
+    drawing: true,
+    async request(_key: string, line: string) { lines.push(line); return "ui_confirm_ok"; },
+  });
+  const action = "𐐀".repeat(32);
+  await f.enqueue(ready("review", "confirm", { ...reviewFields, action }));
+  expect(f.reports[0]?.status).toBe("succeeded");
+  await expect(f.backends.overlay.confirm(48, 18, 5000, action + "A", new AbortController().signal))
+    .rejects.toThrow("Confirmation too long for UI");
+  expect(lines).toEqual([`confirm_hex 48 18 5000 ${Buffer.from(action).toString("hex")}`]);
 });
 
 test("continued and elapsed reviews set the origin for implicit clicks, drags and relative moves", async () => {
