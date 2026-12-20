@@ -321,6 +321,43 @@ test("queued activation and stop share a selection without replacing a newer act
   expect(f.errors).toEqual([]);
 });
 
+test("a queued stop leaves a new activation after an existing active row untouched", async () => {
+  const f = await taskFixture();
+  const stop = f.commands({ type: "computer.stop" });
+  const next = { ...f.second, id: 74, title: "new", submission_id: "new" };
+  f.update({ upsert_tasks: [next] });
+  const turn = f.session.waitTurn(1);
+  await stop;
+  expect(f.tasks()).toEqual([["two", "done"], ["one", "active"]]);
+  expect(f.title()).toBe("new");
+  await f.commands({ type: "computer.finish" });
+  expect(await turn).toBe("finish");
+  expect(f.errors).toEqual([]);
+});
+
+test("restore selects the first active task and later edits cannot revive older activations", async () => {
+  const f = await fixture(false);
+  f.sync.confirm();
+  const first = { id: 37, title: "first", state: "active", source: "spoken_summary",
+    request: "first", hidden: false, created: 1 };
+  const second = { ...first, id: 74, title: "second" };
+  Array.from(f.sync.handle({ type: "memory.update",
+    update: { ...emptyUpdate, next_task_id: 75, upsert_tasks: [first, second] } }));
+  const sync = new HistorySync(f.db, "local");
+  f.bind(sync);
+  f.receive({ type: "session.created", session: { id: "s", history: sync.bootstrap().history, state_revision: 1 } });
+  expect(f.title()).toBe("first");
+  await f.commands({ type: "computer.finish" });
+  f.receive({ type: "memory.update", update: { ...emptyUpdate, base_revision: 1, update_id: "rename",
+    next_task_id: 75, upsert_tasks: [{ ...second, title: "renamed" }] } });
+  expect(f.title()).toBeNull();
+  f.receive({ type: "memory.update", update: { ...emptyUpdate, base_revision: 2, update_id: "delete",
+    next_task_id: 75, delete_task_ids: [first.id] } });
+  expect(sync.revision).toBe(3);
+  expect(f.title()).toBeNull();
+  expect(f.errors).toEqual([]);
+});
+
 test("an omitted submission ID becoming null keeps the queued activation across a spoken task rename", async () => {
   const f = await taskFixture("spoken_summary");
   expect(f.sync.tasks[1]).not.toHaveProperty("submission_id");

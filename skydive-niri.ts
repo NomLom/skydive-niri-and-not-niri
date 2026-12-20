@@ -859,20 +859,21 @@ export class SkydiveSession {
     if (previous?.length === rows.length && previous.every((row, i) => row === rows[i])) return;
     const shown = this.selection.remote?.row;
     const tasks = new Map<unknown, RemoteTask>();
+    let activated: RemoteTask | undefined;
     for (const row of rows) {
       const old = this.tasks.get(row.id);
       // Title edits keep the mapping. Reusing an ID after deletion, a state
       // change or reassignment must not revive an earlier activation.
       const same = old && old.row.state === row.state &&
         (old.row.submission_id ?? null) === (row.submission_id ?? null);
-      tasks.set(row.id, old?.row === row ? old : { row, sinceRevision: same ? old.sinceRevision : revision });
+      const task = old?.row === row ? old : { row, sinceRevision: same ? old.sinceRevision : revision };
+      tasks.set(row.id, task);
+      // Several rows can stay active. After restore, only a new activation starts a turn.
+      if (!activated && row.state === "active" && (!previous || task.sinceRevision === revision)) activated = task;
     }
     this.tasks = tasks;
-    const activeRow = rows.find(task => task.state === "active");
-    const active = activeRow && tasks.get(activeRow.id);
-    const prior = previous?.find(task => task.state === "active");
-    if (!previous || (active && (active.row.id !== prior?.id || active.sinceRevision === revision))) {
-      this.selectTask(active);
+    if (!previous || activated) {
+      this.selectTask(activated);
     } else if (shown !== this.selection.remote?.row) {
       this.refreshTask();
     }
