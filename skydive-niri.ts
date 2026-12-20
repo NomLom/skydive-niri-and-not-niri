@@ -779,7 +779,7 @@ export class SkydiveSession {
             const task = this.history.localTask(error.client_event_id);
             if (task != null) this.history.finishTask(task, "dismissed");
             if (task !== this.currentTaskId) return;
-            this.currentTaskId = null;
+            this.selectTask();
           }
           this.onTurnEnd?.("server error");
           return;
@@ -803,9 +803,9 @@ export class SkydiveSession {
           // potentially large archive reads wait for DataChannel backpressure.
           const edit = message.type === "memory.update" || message.type === "memory.attachment.chunk" ||
             message.type === "memory.attachment.unavailable";
-          const before = sync.revision;
+          const before = sync.revision, previousTasks = sync.tasks;
           const frames = edit ? [...sync.handle(message)] : sync.handle(message);
-          if (before !== sync.revision) this.updateTask(sync);
+          if (before !== sync.revision) this.updateTask(sync, previousTasks);
           if (edit) {
             clearTimeout(this.historyTimer);
             if (sync.incomplete) this.historyTimer = setTimeout(() => {
@@ -842,12 +842,26 @@ export class SkydiveSession {
 
   private send(message: Message) { this.write(encode(message)); }
 
-  private updateTask(sync: HistorySync) {
+  private updateTask(sync: HistorySync, previous?: readonly Fields[]) {
     const active = sync.tasks.find(task => task.state === "active");
-    if (active || this.activeRemoteId != null)
-      this.currentTaskId = this.history.localTask(active?.submission_id);
-    this.activeRemoteId = active?.id as number | undefined;
-    this.desktop.overlay.setTask(active ? String(active.title ?? active.request ?? "") : null);
+    const prior = previous?.find(task => task.state === "active");
+    if (!previous || (active && (active.id !== prior?.id || active.submission_id !== prior?.submission_id))) {
+      this.selectTask(active);
+      return;
+    }
+    // Commands and new input can move the selection ahead of the snapshot.
+    // Without a new activation, follow edits to the selected row only.
+    if (this.activeRemoteId == null) return;
+    const selected = (task: Fields) => task.id === this.activeRemoteId;
+    const before = previous.find(selected), after = sync.tasks.find(selected);
+    if (before === after) return;
+    this.selectTask(after && after.state === before?.state ? after : active);
+  }
+
+  private selectTask(remote?: Fields, local = this.history.localTask(remote?.submission_id)) {
+    this.currentTaskId = local;
+    this.activeRemoteId = remote?.id as number | undefined;
+    this.desktop.overlay.setTask(remote ? String(remote.title ?? remote.request ?? "") : null);
   }
 
   private receive(message: Message, state: SessionState, fail: (e: unknown) => void) {
@@ -917,15 +931,11 @@ export class SkydiveSession {
     if (type === "task.activate") {
       if (!remote) return;
       if (task != null) this.history.activateTask(task);
-      this.currentTaskId = task;
-      this.activeRemoteId = command.task_id as number;
-      this.desktop.overlay.setTask(String(remote.title ?? remote.request ?? ""));
+      this.selectTask(remote, task);
     } else if (targeted || type === "finish" || type === "stop") {
       if (task != null) this.history.finishTask(task, type === "task.dismiss" ? "dismissed" : "done");
       if (targeted && command.task_id !== this.activeRemoteId && (task == null || task !== this.currentTaskId)) return;
-      this.currentTaskId = null;
-      this.activeRemoteId = undefined;
-      this.desktop.overlay.setTask(null);
+      this.selectTask();
       this.onTurnEnd?.(type);
     }
   }
@@ -995,8 +1005,7 @@ export class SkydiveSession {
     }
     const submission_id = this.state.submit(prompt, message => this.send(message));
     this.interrupt();
-    this.activeRemoteId = undefined;
-    this.currentTaskId = this.history.createTask(this.sessionId, prompt, submission_id);
+    this.selectTask(undefined, this.history.createTask(this.sessionId, prompt, submission_id));
     this.history.append(this.sessionId, "input.text.append", { submission_id }, this.currentTaskId);
     console.log(`[send] input.text.append (task #${this.currentTaskId})`);
   }

@@ -174,28 +174,81 @@ test("hangup stops capture, closing the session before another command can run",
   expect(f.errors).toEqual([]);
 });
 
-test("remote task commands follow submission IDs even after acceptance", async () => {
+async function taskFixture() {
   const f = await fixture();
-  const submit = (title: string) => {
+  const submit = (id: number, title: string, state: string) => {
     f.session.sendText(title);
     const m = f.sent.at(-1)!;
     f.accept(m);
-    return m.submission_id;
+    return { id, title, state, request: title, source: "typed", hidden: false, created: 1, submission_id: m.submission_id };
   };
-  const first = submit("one"), second = submit("two");
+  const update = (fields: Fields) => {
+    const base_revision = f.sync.revision;
+    f.receive({ type: "memory.update", update: { base_revision, update_id: "u" + base_revision, next_task_id: 100,
+      upsert_tasks: [], delete_task_ids: [], upsert_files: [], delete_file_ids: [], ...fields } });
+    expect(f.sync.revision).toBe(base_revision + 1);
+  };
+  const first = submit(52, "one", "queued"), second = submit(37, "two", "active");
+  update({ upsert_tasks: [first, second] });
+  const addItem = () => update({ upsert_items: [{ id: "session1/window0/item000001", kind: "command",
+    revision: 1, created: 1, expires_at: 4_000_000_000, task_ids: [], ciphertext: "opaque" }] });
   const tasks = () => f.session.history.listTasks().map(row => [row.request, row.state]);
+  return { ...f, first, second, update, addItem, tasks };
+}
+
+test("remote task commands follow submission IDs even after acceptance", async () => {
+  const f = await taskFixture();
   await f.commands({ type: "computer.task.finish", task_id: 731 });
-  expect(tasks()).toEqual([["two", "active"], ["one", "active"]]);
-  f.receive({ type: "memory.update", update: { base_revision: 0, update_id: "u1", next_task_id: 100,
-    upsert_tasks: [{ id: 52, title: "one", submission_id: first, state: "queued" },
-      { id: 37, title: "two", submission_id: second, state: "active" }] } });
+  expect(f.tasks()).toEqual([["two", "active"], ["one", "active"]]);
   await f.commands({ type: "computer.task.activate", task_id: 52 });
   expect(f.title()).toBe("one");
   await f.commands({ type: "computer.task.dismiss", task_id: 37 });
   expect(f.title()).toBe("one");
   await f.commands({ type: "computer.task.finish", task_id: 52 });
   expect(f.title()).toBeNull();
-  expect(tasks()).toEqual([["two", "dismissed"], ["one", "done"]]);
+  expect(f.tasks()).toEqual([["two", "dismissed"], ["one", "done"]]);
+  expect(f.errors).toEqual([]);
+});
+
+test("unrelated edits keep the command-selected task for stop without rewriting server state", async () => {
+  const f = await taskFixture();
+  await f.commands({ type: "computer.task.activate", task_id: f.first.id });
+  f.addItem();
+  expect(f.title()).toBe("one");
+  expect(f.sync.tasks).toEqual([f.first, f.second]);
+  f.update({ upsert_tasks: [{ ...f.second, title: "renamed" }] });
+  expect(f.title()).toBe("one");
+  f.update({ upsert_tasks: [{ ...f.first, title: "selected" }] });
+  expect(f.title()).toBe("selected");
+  await f.commands({ type: "computer.stop" });
+  expect(f.tasks()).toEqual([["two", "active"], ["one", "done"]]);
+  expect(f.errors).toEqual([]);
+});
+
+for (const action of ["finish", "dismiss"]) {
+  test(`memory edits after task.${action} wait for a new active task`, async () => {
+    const f = await taskFixture();
+    await f.commands({ type: "computer.task." + action, task_id: f.second.id });
+    f.addItem();
+    expect(f.title()).toBeNull();
+    await f.commands({ type: "computer.stop" });
+    expect(f.tasks()[0]).toEqual(["two", action === "finish" ? "done" : "dismissed"]);
+    f.update({ upsert_tasks: [{ ...f.first, state: "active" }, { ...f.second, state: "queued" }] });
+    expect(f.title()).toBe("one");
+    f.update({ delete_task_ids: [f.first.id] });
+    expect(f.title()).toBeNull();
+    expect(f.errors).toEqual([]);
+  });
+}
+
+test("a new submission survives item edits while the old task is still active on the server", async () => {
+  const f = await taskFixture();
+  f.session.sendText("three");
+  const submission = f.sent.at(-1)!;
+  f.addItem();
+  f.accept(submission);
+  await f.commands({ type: "computer.stop" });
+  expect(f.tasks()).toEqual([["three", "done"], ["two", "active"], ["one", "active"]]);
   expect(f.errors).toEqual([]);
 });
 
