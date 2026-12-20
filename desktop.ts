@@ -210,7 +210,8 @@ export class Desktop {
     if (type === "release" || type === "mouse_up" || type === "up") await this.input.release();
     else if (type === "sleep" || type === "wait") {
       const now = performance.now();
-      const target = type === "wait" && cmd.timestamp != null ? number(cmd.timestamp, 0, Number.MAX_SAFE_INTEGER)
+      // The protocol carries monotonic timestamps in seconds and durations in milliseconds.
+      const target = type === "wait" ? number(cmd.timestamp, 0, Number.MAX_SAFE_INTEGER) * 1000
         : received + number(cmd.ms ?? cmd.duration_ms ?? 500, 0, 60_000);
       check(target <= now + 60_000, "Invalid wait timestamp");
       if (target > now) await delay(target - now, undefined, { signal });
@@ -245,7 +246,7 @@ export class Desktop {
       }
     }
     signal.throwIfAborted();
-    return { status: "succeeded", output, timestamp: performance.now() };
+    return { status: "succeeded", output, timestamp: performance.now() / 1000 };
   }
 }
 

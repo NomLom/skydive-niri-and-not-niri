@@ -88,6 +88,29 @@ test("in-flight capture cannot revoke a user interruption", async () => {
   expect(f.desktop.frames.current(undefined)).toBeFalse();
 });
 
+test("wait accepts result timestamps in monotonic seconds while sleep uses milliseconds", async () => {
+  const f = await fixture();
+  const before = performance.now() / 1000;
+  await f.enqueue(ready("start", "release"));
+  const start = f.reports[0]!.timestamp!;
+  expect(start).toBeGreaterThanOrEqual(before);
+  expect(start).toBeLessThanOrEqual(performance.now() / 1000);
+  await f.enqueue(ready("wait", "wait", { timestamp: start + 0.03 }));
+  const waited = f.reports[1]!.timestamp!;
+  expect(waited - start).toBeGreaterThanOrEqual(0.025);
+  await f.enqueue(ready("sleep", "sleep", { ms: 30 }));
+  expect(f.reports[2]!.timestamp! - waited).toBeGreaterThanOrEqual(0.025);
+  await f.enqueue(ready("past", "wait", { timestamp: start }));
+  expect(f.reports.map(r => r.status)).toEqual(["succeeded", "succeeded", "succeeded", "succeeded"]);
+}, 1000);
+
+test("wait requires a timestamp and rejects deadlines over a minute away", async () => {
+  const f = await fixture();
+  await f.enqueue(ready("missing", "wait", { ms: 0 }));
+  await f.enqueue(ready("future", "wait", { timestamp: performance.now() / 1000 + 120 }));
+  expect(f.reports.map(r => r.status)).toEqual(["failed", "failed"]);
+}, 1000);
+
 test("cancelling a running sleep interrupts promptly and skips the rest of that batch", async () => {
   const f = await fixture();
   await f.frame();
