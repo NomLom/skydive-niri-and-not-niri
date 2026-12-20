@@ -1,5 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { check, identifier, MiB, object, type Fields } from "./protocol";
+import { check, identifier, MiB, object, type Fields } from "../protocol";
 
 export type Point = { x: number; y: number };
 export type Size = { width: number; height: number };

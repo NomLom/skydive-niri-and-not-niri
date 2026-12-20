@@ -1,10 +1,10 @@
 import { afterEach, expect, test } from "bun:test";
 import type { RTCDataChannel } from "werift";
-import { Desktop, ntpNow, type Action } from "./desktop";
+import { Desktop, ntpNow, type Action } from "./desktop/desktop";
 import { HistorySync, RestoreRejected } from "./history-sync";
 import { emptyUpdate } from "./history-sync.fixtures";
 import { decode, encode, type Fields, type Message } from "./protocol";
-import { SkydiveSession } from "./skydive-niri";
+import { SkydiveSession } from "./main";
 
 const sessions: SkydiveSession[] = [];
 afterEach(async () => {

@@ -1,17 +1,18 @@
 import { expect, test } from "bun:test";
+import type { Activity } from "./control";
 import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import { CommandQueue, Desktop, FrameContext, controlLevel, ntpNow,
-  type Action, type Backends, type CommandResult } from "./desktop";
+  type Action, type Backends, type CommandResult, type OverlayBackend } from "./desktop";
 import { Drawings, type Scene } from "./drawing";
-import { niriBackends } from "./niri";
-import { SessionState, type Fields } from "./protocol";
+import { ProcessOverlay } from "./overlay";
+import { SessionState, type Fields } from "../protocol";
 
 const ready = (id: string, type: string, fields: Fields = {}) =>
   ({ op: "ready", command_id: id, command: { type: type.startsWith("computer.") ? type : "computer." + type, ...fields } });
 const cancel = (id: string) => ({ op: "cancelled", command_id: id });
 const reviewFields = { action: "Review", at: [32, 12], ms: 5000 };
 
-async function fixture() {
+async function fixture(physical = false) {
   const state = new SessionState();
   state.answer({ session: { id: "local" }, transport: { type: "webrtc", sdp: "local" } });
   state.created({ id: "local", state_revision: 0 }, undefined, 0);
@@ -19,7 +20,13 @@ async function fixture() {
   const actions: Action[] = [], scenes: Scene[] = [];
   const display = { name: "fake", logical: { width: 1920, height: 1080 }, picture: { width: 1280, height: 720 } };
   let releases = 0, seq = 1;
+  let notify: (event?: Activity) => void = () => {};
   const backends: Backends = {
+    activity: physical ? {
+      detection: "physical",
+      async start(_, observer) { notify = observer; },
+      stop() {},
+    } : undefined,
     capture: {
       async open() { return display; }, close() {},
       async capture() { return { nalus: [Buffer.from("frame")], capturedAt: ntpNow(), monotonic: performance.now() }; },
@@ -34,11 +41,65 @@ async function fixture() {
   };
   const desktop = new Desktop(backends);
   const queue = new CommandQueue(state, desktop, () => (id, _, result) => reports.push({ ...result, id }), e => { throw e; });
-  await desktop.open(new AbortController().signal, () => queue.interrupt());
+  await desktop.open(new AbortController().signal, e => queue.interrupt(e));
   const enqueue = (...updates: Fields[]) => queue.enqueue({ batch_seq: seq++, updates });
   const frame = () => desktop.frame(() => {});
-  return { state, queue, desktop, backends, reports, actions, scenes, enqueue, frame, releases: () => releases };
+  return { state, queue, desktop, backends, reports, actions, scenes, enqueue, frame, notify, releases: () => releases };
 }
+
+test("physical input uses acquisition time and cancels a pending drag without cancelling typing", async () => {
+  const f = await fixture(true);
+  const stamp = ntpNow();
+  const frame = (at: number) => f.desktop.frames.sent(f.desktop.frames.generation, stamp + at, stamp + at,
+    performance.now(), { monotonic: at, id: at });
+  frame(99);
+  const stale = f.enqueue({ ...ready("one", "click"), input_video_capture_ntp_ms: stamp + 99 });
+  f.notify({ kind: "pointer", at: 100 });
+  await stale;
+  expect(f.actions).toEqual([]);
+  frame(100);
+  await f.enqueue({ ...ready("two", "click"), input_video_capture_ntp_ms: stamp + 100 });
+  expect(f.actions).toEqual([]);
+  await f.enqueue(ready("three", "press", {key: "k"}));
+  frame(101);
+  await f.enqueue({ ...ready("four", "click"), input_video_capture_ntp_ms: stamp + 101 });
+  expect(f.actions.map(a => a.type)).toEqual(["press", "click"]);
+  Object.assign(f.backends.input, { buttonHeld: true });
+  const pending = f.enqueue(ready("five", "move", {x: 20, y: 60}));
+  f.notify({kind: "pointer", at: 102});
+  await pending;
+  expect(f.actions).toHaveLength(2);
+  expect(f.reports.at(-1)?.code).toBe("stale_context");
+});
+
+test("monitor recovery discards in-flight frames and commands accepted while paused", async () => {
+  const f = await fixture(true);
+  const stamp = ntpNow();
+  await f.frame();
+  const captured = Promise.withResolvers<void>();
+  f.backends.capture.capture = async () => {
+    await captured.promise;
+    return {id: 1, nalus: [Buffer.of(1)], capturedAt: stamp, monotonic: 99};
+  };
+  let sent = 0;
+  const old = f.desktop.frame(() => sent++);
+  f.notify({ kind: "lost", at: 100 });
+  const stale = f.enqueue(ready("one", "press", {key: "k"}));
+  f.notify({ kind: "restored", at: 101 });
+  captured.resolve();
+  await Promise.all([old, stale]);
+  expect(sent).toBe(0);
+  expect(f.actions).toEqual([]);
+  expect(f.releases()).toBeGreaterThan(0);
+  expect(f.desktop.policy.level).toBe(2);
+  // A cached PipeWire frame can be returned again even on a new request.
+  await f.desktop.frame(() => sent++);
+  expect(sent).toBe(0);
+  const next = ntpNow() + 100;
+  f.desktop.frames.sent(f.desktop.frames.generation, next, next, performance.now(), {id: 2, monotonic: 102});
+  await f.enqueue({ ...ready("two", "press", {key: "a"}), input_video_capture_ntp_ms: next });
+  expect(f.actions).toHaveLength(1);
+});
 
 test("desktop backend capabilities and picture-to-logical scaling", async () => {
   const f = await fixture();
@@ -427,7 +488,8 @@ test("a 32-scalar label can fill all 128 UTF-8 bytes of the Wayland confirmation
   const f = await fixture();
   await f.frame();
   const lines: string[] = [];
-  f.backends.overlay = Object.assign(niriBackends().overlay, {
+  f.backends.overlay = new ProcessOverlay("wayland");
+  Object.assign(f.backends.overlay, {
     drawing: true,
     async request(_key: string, line: string) { lines.push(line); return "ui_confirm_ok"; },
   });
@@ -484,24 +546,23 @@ test("a cancelled review or a late UI approval cannot replace the last cursor", 
   }
 });
 
-test("the Wayland fallback cursor tracks only completed reviews", async () => {
-  let reply = "ui_confirm_ok";
-  // Stub the UI exchange without starting the overlay or any input process.
-  const overlay = Object.assign(niriBackends().overlay, { async request() { return reply; }, cursor: { x: 1, y: 2 } });
+test("the overlay distinguishes a completed review from cancellation, timeout and late approval", async () => {
+  const overlay: OverlayBackend = new ProcessOverlay("wayland");
+  let reply: string | undefined;
+  Object.assign(overlay, { async request() { return reply; } });
   const controller = new AbortController();
-  const confirm = (x: number) => overlay.confirm(x, 8, 5000, "Review", controller.signal);
-  await confirm(10);
-  expect(overlay.cursor).toEqual({ x: 10, y: 8 });
+  const confirm = () => overlay.confirm(10, 8, 5000, "Review", controller.signal);
+  reply = "ui_confirm_ok";
+  expect(await confirm()).toBe("continued");
   reply = "ui_confirm_elapsed";
-  await confirm(20);
-  expect(overlay.cursor).toEqual({ x: 20, y: 8 });
+  expect(await confirm()).toBe("elapsed");
   reply = "ui_confirm_cancel";
-  await confirm(30);
-  expect(overlay.cursor).toEqual({ x: 20, y: 8 });
+  expect(await confirm()).toBe("cancelled");
+  reply = undefined;
+  expect(await confirm()).toBe("cancelled");
   reply = "ui_confirm_ok";
   controller.abort();
-  await expect(confirm(40)).rejects.toThrow();
-  expect(overlay.cursor).toEqual({ x: 20, y: 8 });
+  await expect(confirm()).rejects.toThrow();
 });
 
 test("confirm.cancel bypasses the blocked review and never approves its next click", async () => {

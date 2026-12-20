@@ -1,12 +1,14 @@
 #define _GNU_SOURCE
-#include "../overlay/pointer_sprite.h"
+#include "pointer_sprite.h"
 #include "commands.h"
 
 #include <cairo.h>
+#include <glib/gi18n.h>
 #include <pango/pangocairo.h>
 
 #include <errno.h>
 #include <fcntl.h>
+#include <locale.h>
 #include <math.h>
 #include <poll.h>
 #include <stdint.h>
@@ -18,6 +20,20 @@
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+
+static void init_translations(void) {
+    // Keep LC_NUMERIC at "C" for the overlay command protocol.
+    setlocale(LC_MESSAGES, "");
+    const char *domain = "skydive-niri";
+    g_autofree char *exe = g_file_read_link("/proc/self/exe", NULL);
+    if (exe) {
+        g_autofree char *dir = g_path_get_dirname(exe);
+        g_autofree char *locales = g_canonicalize_filename("../../locale", dir);
+        bindtextdomain(domain, locales);
+    }
+    bind_textdomain_codeset(domain, "UTF-8");
+    textdomain(domain);
+}
 
 /* Strictly sequential Wayland object IDs */
 #define ID_DISPLAY       1
@@ -31,17 +47,18 @@
 #define ID_KEYBOARD      9
 #define ID_SURFACE       10
 #define ID_REGION        11
-#define ID_LAYER_SURFACE 12
-#define ID_SHM_POOL      13
-#define ID_BUFFER_0      14
-#define ID_BUFFER_1      15
-#define ID_BUFFER_2      16
 
 static int wl_fd = -1;
+static int x11_mode;
+static uint32_t target_output, target_seat;
+static void x11_regions(void);
 static uint32_t g_compositor = 0, g_shm = 0, g_layer_shell = 0, g_seat = 0;
-static uint32_t g_bg_effect_mgr = 0, g_vkb_mgr = 0;
-static uint32_t g_bg_effect_mgr_id = 0, g_bg_effect_surf_id = 0, g_vkb_mgr_id = 0;
-static uint32_t g_next_id = 17;
+static uint32_t g_bg_effect_mgr = 0;
+static uint32_t g_bg_effect_mgr_id = 0, g_bg_effect_surf_id = 0;
+/* Allocate IDs in wire order, including the optional wl_output. */
+static uint32_t g_next_id = ID_REGION + 1;
+static uint32_t g_layer_surface, g_first_buffer;
+static int g_registry_done;
 static int g_width = 1920, g_height = 1200;
 static int g_configured = 0;
 static int g_running = 1;
@@ -52,13 +69,7 @@ static int g_cur_buf = 0;
 static int g_buf_busy[3] = {0, 0, 0};
 static uint32_t g_frame_cb = 0;
 static int g_frame_ready = 1;
-static uint32_t g_sync_wait_id = 0;
-static int g_sync_done = 0;
 static size_t g_buf_size = 0;
-
-/* Real cursor probe (get_pos) */
-static int g_probe_active = 0;
-static int g_real_x = 0, g_real_y = 0;
 
 /* Pointer & keyboard interaction state */
 static double g_mouse_x = -1, g_mouse_y = -1;
@@ -144,6 +155,7 @@ static double g_aclick_x = 0.0, g_aclick_y = 0.0;
 
 /* Animations */
 static double g_confirm_anim = 0.0;
+static int g_confirm_painted;
 
 static int pt_in(double x, double y, Rect r) {
     return r.w > 0 && r.h > 0 && x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
@@ -246,7 +258,7 @@ static void add_rounded_rect_to_region(uint32_t reg_id, Rect r, double radius) {
 }
 
 static void update_regions(void) {
-    if (g_probe_active) return;
+    if (x11_mode) return x11_regions();
     /* 1. Interactive pointer input region (pills only; rest of screen click-through) */
     uint32_t ir = g_next_id++;
     wl_req(ID_COMPOSITOR, 1, &ir, 1, -1);
@@ -296,6 +308,56 @@ static char evdev_to_ascii(uint32_t code) {
 
 static void trigger_phase(UiPhase p);
 
+static void handle_ui_key(uint32_t key) {
+    if (key == 1) { /* ESC */
+        if (g_phase == STATE_CONFIRM) {
+            g_phase = STATE_LISTENING;
+            if (g_live_mode) { printf("ui_confirm_cancel\n"); fflush(stdout); }
+        } else {
+            if (g_live_mode) { printf("ui_close\n"); fflush(stdout); }
+            else g_running = 0;
+        }
+    } else if (key == 15 && g_phase == STATE_CONFIRM && g_confirm_painted) { /* TAB */
+        g_phase = STATE_LISTENING;
+        if (g_live_mode) {
+            printf("ui_confirm_ok\n");
+            fflush(stdout);
+        } else {
+            ink_begin_card();
+            char msg[192];
+            snprintf(msg, sizeof(msg), _("Continued “%s”"), g_confirm_action);
+            ink_add_line(msg);
+            g_ink_card_open = 0;
+            trigger_phase(STATE_INK);
+        }
+    } else if (key == 14) { /* Backspace */
+        if (g_input_len > 0) g_input_buf[--g_input_len] = '\0';
+    } else if (key == 28) { /* Enter */
+        if (g_input_len > 0) {
+            if (g_live_mode) {
+                print_hex_line("ui_text", g_input_buf);
+                snprintf(g_task_title, sizeof(g_task_title), "%.200s", g_input_buf);
+            } else {
+                snprintf(g_task_title, sizeof(g_task_title), _("Running “%.180s”…"), g_input_buf);
+                ink_begin_card();
+                char msg[240];
+                snprintf(msg, sizeof(msg), _("Skydive received “%.160s”"), g_input_buf);
+                ink_add_line(msg);
+                g_ink_card_open = 0;
+                trigger_phase(STATE_WORKING);
+            }
+            g_input_len = 0;
+            g_input_buf[0] = '\0';
+        }
+    } else {
+        char c = evdev_to_ascii(key);
+        if (c && g_input_len + 1 < sizeof(g_input_buf)) {
+            g_input_buf[g_input_len++] = c;
+            g_input_buf[g_input_len] = '\0';
+        }
+    }
+}
+
 static void wl_process_events(void) {
     static unsigned char buf[8192];
     static size_t used = 0;
@@ -313,46 +375,43 @@ static void wl_process_events(void) {
         if (obj == ID_DISPLAY && op == 0 && sz >= 16) {
             fprintf(stderr, "wl_display.error obj=%u code=%u msg=%s\n",
                     args[0], args[1], (const char *)(buf + off + 20));
+            g_running = 0;
+        } else if (obj == ID_CALLBACK && op == 0 && sz >= 12) {
+            g_registry_done = 1;
         } else if (obj == ID_REGISTRY && op == 0 && sz >= 20) {
             uint32_t name = args[0];
             uint32_t slen = args[1];
             const char *iface = (const char *)(buf + off + 16);
-            if (slen > 0 && slen < 128) {
-                if (strcmp(iface, "wl_compositor") == 0) g_compositor = name;
+            if (slen > 0 && slen < 128 && 20 + ((slen + 3) & ~3u) <= sz) {
+                uint32_t version = args[2 + (slen + 3) / 4];
+                if (strcmp(iface, "wl_compositor") == 0 && version >= 4) g_compositor = name;
                 else if (strcmp(iface, "wl_shm") == 0) g_shm = name;
-                else if (strcmp(iface, "zwlr_layer_shell_v1") == 0) g_layer_shell = name;
-                else if (strcmp(iface, "wl_seat") == 0 && !g_seat) g_seat = name;
+                else if (strcmp(iface, "zwlr_layer_shell_v1") == 0 && version >= 4) g_layer_shell = name;
+                else if (strcmp(iface, "wl_seat") == 0 && !g_seat && (!target_seat || target_seat == name)) g_seat = name;
                 else if (strcmp(iface, "ext_background_effect_manager_v1") == 0 && !g_bg_effect_mgr) g_bg_effect_mgr = name;
-                else if (strcmp(iface, "zwp_virtual_keyboard_manager_v1") == 0 && !g_vkb_mgr) g_vkb_mgr = name;
             }
-        } else if (g_sync_wait_id && obj == g_sync_wait_id && op == 0) {
-            g_sync_done = 1;
         } else if (g_frame_cb && obj == g_frame_cb && op == 0) {
             g_frame_cb = 0;
             g_frame_ready = 1;
-        } else if ((obj == ID_BUFFER_0 || obj == ID_BUFFER_1 || obj == ID_BUFFER_2) && op == 0) {
-            g_buf_busy[obj - ID_BUFFER_0] = 0;
-        } else if (obj == ID_LAYER_SURFACE && op == 0 && sz >= 20) {
+        } else if (g_first_buffer && obj >= g_first_buffer && obj < g_first_buffer + 3 && op == 0) {
+            g_buf_busy[obj - g_first_buffer] = 0;
+        } else if (obj == g_layer_surface && op == 0 && sz >= 20) {
             uint32_t serial = args[0];
+            if ((g_live_mode || g_configured) &&
+                ((args[1] && args[1] != (uint32_t)g_width) ||
+                 (args[2] && args[2] != (uint32_t)g_height))) exit(1);
             if (args[1] > 0) g_width = (int)args[1];
             if (args[2] > 0) g_height = (int)args[2];
-            wl_req(ID_LAYER_SURFACE, 6, &serial, 1, -1);
+            wl_req(g_layer_surface, 6, &serial, 1, -1);
             g_configured = 1;
+        } else if (obj == g_layer_surface && op == 1) {
+            g_running = 0;
         } else if (obj == ID_POINTER) {
             if ((op == 0 && sz >= 24) || (op == 2 && sz >= 20)) {
                 int32_t fx = (op == 0) ? (int32_t)args[2] : (int32_t)args[1];
                 int32_t fy = (op == 0) ? (int32_t)args[3] : (int32_t)args[2];
                 g_mouse_x = fx / 256.0;
                 g_mouse_y = fy / 256.0;
-                g_real_x = fx >> 8;
-                g_real_y = fy >> 8;
-                if (g_probe_active) {
-                    g_probe_active = 0;
-                    update_regions();
-                    wl_req(ID_SURFACE, 6, NULL, 0, -1);
-                    printf("pos %d %d\n", g_real_x, g_real_y);
-                    fflush(stdout);
-                }
             } else if (op == 1) {
                 g_mouse_x = -1; g_mouse_y = -1;
             } else if (op == 3 && sz >= 24) {
@@ -370,55 +429,7 @@ static void wl_process_events(void) {
             }
         } else if (obj == ID_KEYBOARD && op == 3 && sz >= 24) {
             uint32_t key = args[2], state = args[3];
-            if (state == 1) {
-                if (key == 1) { /* ESC */
-                    if (g_phase == STATE_CONFIRM) {
-                        g_phase = STATE_LISTENING;
-                        if (g_live_mode) { printf("ui_confirm_cancel\n"); fflush(stdout); }
-                    } else {
-                        if (g_live_mode) { printf("ui_close\n"); fflush(stdout); }
-                        else g_running = 0;
-                    }
-                } else if (key == 15 && g_phase == STATE_CONFIRM) { /* TAB */
-                    g_phase = STATE_LISTENING;
-                    if (g_live_mode) {
-                        printf("ui_confirm_ok\n");
-                        fflush(stdout);
-                    } else {
-                        ink_begin_card();
-                        char msg[192];
-                        snprintf(msg, sizeof(msg), "「%s」を続行しました", g_confirm_action);
-                        ink_add_line(msg);
-                        g_ink_card_open = 0;
-                        trigger_phase(STATE_INK);
-                    }
-                } else if (key == 14) { /* Backspace */
-                    if (g_input_len > 0) g_input_buf[--g_input_len] = '\0';
-                } else if (key == 28) { /* Enter */
-                    if (g_input_len > 0) {
-                        if (g_live_mode) {
-                            print_hex_line("ui_text", g_input_buf);
-                            snprintf(g_task_title, sizeof(g_task_title), "%.200s", g_input_buf);
-                        } else {
-                            snprintf(g_task_title, sizeof(g_task_title), "「%.180s」を実行中...", g_input_buf);
-                            ink_begin_card();
-                            char msg[240];
-                            snprintf(msg, sizeof(msg), "Skydive: 「%.160s」を確認しました", g_input_buf);
-                            ink_add_line(msg);
-                            g_ink_card_open = 0;
-                            trigger_phase(STATE_WORKING);
-                        }
-                        g_input_len = 0;
-                        g_input_buf[0] = '\0';
-                    }
-                } else {
-                    char c = evdev_to_ascii(key);
-                    if (c && g_input_len + 1 < sizeof(g_input_buf)) {
-                        g_input_buf[g_input_len++] = c;
-                        g_input_buf[g_input_len] = '\0';
-                    }
-                }
-            }
+            if (state == 1) handle_ui_key(key);
         }
         off += sz;
     }
@@ -426,130 +437,6 @@ static void wl_process_events(void) {
         memmove(buf, buf + off, used - off);
         used -= off;
     }
-}
-
-/* ---------- Wayland Virtual Keyboard (zwp_virtual_keyboard_v1) ---------- */
-
-static uint32_t now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint32_t)(ts.tv_sec * 1000u + ts.tv_nsec / 1000000u);
-}
-
-static void wl_roundtrip_sync(void) {
-    uint32_t cb = g_next_id++;
-    g_sync_wait_id = cb;
-    g_sync_done = 0;
-    wl_req(ID_DISPLAY, 0, &cb, 1, -1);
-    for (int i = 0; i < 40 && !g_sync_done; i++) {
-        struct pollfd p = { .fd = wl_fd, .events = POLLIN };
-        if (poll(&p, 1, 10) > 0 && (p.revents & POLLIN)) {
-            wl_process_events();
-        }
-    }
-    g_sync_wait_id = 0;
-}
-
-static int wl_type_utf8(const unsigned char *s, size_t len) {
-    if (!g_vkb_mgr_id || !g_seat) return -1;
-    uint32_t cps[2048];
-    size_t ncp = 0, i = 0;
-    while (i < len && ncp < 2048) {
-        unsigned char c = s[i];
-        uint32_t cp = 0;
-        if (c < 0x80) { cp = c; i += 1; }
-        else if ((c & 0xE0) == 0xC0 && i + 1 < len) {
-            cp = ((uint32_t)(c & 0x1F) << 6) | (s[i + 1] & 0x3F); i += 2;
-        } else if ((c & 0xF0) == 0xE0 && i + 2 < len) {
-            cp = ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)(s[i + 1] & 0x3F) << 6) | (s[i + 2] & 0x3F); i += 3;
-        } else if ((c & 0xF8) == 0xF0 && i + 3 < len) {
-            cp = ((uint32_t)(c & 0x07) << 18) | ((uint32_t)(s[i + 1] & 0x3F) << 12) |
-                 ((uint32_t)(s[i + 2] & 0x3F) << 6) | (s[i + 3] & 0x3F); i += 4;
-        } else { i += 1; continue; }
-        if (cp == '\n' || cp == '\r' || cp == '\t' || cp == 0x08 || cp >= 0x20) cps[ncp++] = cp;
-    }
-    if (ncp == 0) return 0;
-
-    static const uint32_t SAFE_EVDEV[47] = {
-        2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
-        16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
-        30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41,
-        43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53
-    };
-
-    size_t pos = 0;
-    while (pos < ncp) {
-        uint32_t uniq[47];
-        size_t nuniq = 0, batch_end = pos;
-        while (batch_end < ncp) {
-            uint32_t cp = cps[batch_end];
-            int found = 0;
-            for (size_t u = 0; u < nuniq; u++) if (uniq[u] == cp) { found = 1; break; }
-            if (!found) {
-                if (nuniq >= 47) break;
-                uniq[nuniq++] = cp;
-            }
-            batch_end++;
-        }
-
-        char km[8192];
-        size_t klen = 0;
-        klen += (size_t)snprintf(km + klen, sizeof(km) - klen,
-            "xkb_keymap {\nxkb_keycodes \"(unnamed)\" {\n  minimum = 8;\n  maximum = 255;\n");
-        for (size_t u = 0; u < nuniq; u++)
-            klen += (size_t)snprintf(km + klen, sizeof(km) - klen, "  <K%zu> = %u;\n", u + 1, SAFE_EVDEV[u] + 8u);
-        klen += (size_t)snprintf(km + klen, sizeof(km) - klen,
-            "};\nxkb_types \"(unnamed)\" { include \"complete\" };\n"
-            "xkb_compatibility \"(unnamed)\" { include \"complete\" };\nxkb_symbols \"(unnamed)\" {\n");
-        for (size_t u = 0; u < nuniq; u++) {
-            uint32_t cp = uniq[u];
-            if (cp == '\n' || cp == '\r')
-                klen += (size_t)snprintf(km + klen, sizeof(km) - klen, "  key <K%zu> { [ Return ] };\n", u + 1);
-            else if (cp == '\t')
-                klen += (size_t)snprintf(km + klen, sizeof(km) - klen, "  key <K%zu> { [ Tab ] };\n", u + 1);
-            else if (cp == ' ')
-                klen += (size_t)snprintf(km + klen, sizeof(km) - klen, "  key <K%zu> { [ space ] };\n", u + 1);
-            else if (cp == 0x08)
-                klen += (size_t)snprintf(km + klen, sizeof(km) - klen, "  key <K%zu> { [ BackSpace ] };\n", u + 1);
-            else
-                klen += (size_t)snprintf(km + klen, sizeof(km) - klen, "  key <K%zu> { [ U%04X ] };\n", u + 1, cp);
-        }
-        klen += (size_t)snprintf(km + klen, sizeof(km) - klen, "};\n};\n");
-        size_t km_total = klen + 1;
-
-        int kmfd = memfd_create("skydive-keymap", MFD_CLOEXEC);
-        if (kmfd < 0) return -1;
-        if (write(kmfd, km, km_total) != (ssize_t)km_total) { close(kmfd); return -1; }
-        lseek(kmfd, 0, SEEK_SET);
-
-        uint32_t vkb_id = g_next_id++;
-        uint32_t create_args[] = { ID_SEAT, vkb_id };
-        wl_req(g_vkb_mgr_id, 0, create_args, 2, -1);
-        uint32_t km_args[] = { 1, (uint32_t)km_total };
-        wl_req(vkb_id, 0, km_args, 2, kmfd);
-        close(kmfd);
-        uint32_t mod_args[] = { 0, 0, 0, 0 };
-        wl_req(vkb_id, 2, mod_args, 4, -1);
-        wl_roundtrip_sync();
-        usleep(3000);
-
-        for (size_t j = pos; j < batch_end; j++) {
-            uint32_t cp = cps[j], kc = SAFE_EVDEV[0];
-            for (size_t u = 0; u < nuniq; u++) if (uniq[u] == cp) { kc = SAFE_EVDEV[u]; break; }
-            uint32_t down_args[] = { now_ms(), kc, 1 };
-            wl_req(vkb_id, 1, down_args, 3, -1);
-            usleep(2000);
-            uint32_t up_args[] = { now_ms(), kc, 0 };
-            wl_req(vkb_id, 1, up_args, 3, -1);
-            usleep(2000);
-        }
-
-        wl_roundtrip_sync();
-        usleep(3000);
-        wl_req(vkb_id, 3, NULL, 0, -1);
-        pos = batch_end;
-    }
-    return 0;
 }
 
 /* ---------- Spring Physics (nakasyou/wayluse) ---------- */
@@ -789,7 +676,7 @@ static void render_frame(double t) {
         }
     }
 
-    /* 3. computer.confirm: Target countdown ring + sleek [Tab] で続行 pill */
+    /* 3. computer.confirm: Target countdown ring and keyboard hint */
     if (g_confirm_anim > 0.01) {
         double a = g_confirm_anim;
         double frac = g_confirm_total > 0.0 ? (g_confirm_rem / g_confirm_total) : 0.0;
@@ -809,11 +696,15 @@ static void render_frame(double t) {
         cairo_stroke(cr);
 
         char time_txt[32];
-        snprintf(time_txt, sizeof(time_txt), "%.1fs", g_confirm_rem);
+        // Translators: Time remaining in seconds.
+        snprintf(time_txt, sizeof(time_txt), _("%.1fs"), g_confirm_rem);
+        const char *key = _("Tab");
+        // Translators: Follows the Tab keycap in the confirmation prompt.
+        const char *hint = _("to continue");
         int lw = 0, lh = 0, kw = 0, kh = 0, hw = 0, hh = 0, tw2 = 0, th2 = 0;
         measure_text(cr, g_confirm_action, "Noto Sans CJK JP Medium 11", &lw, &lh);
-        measure_text(cr, "Tab", "Noto Sans CJK JP Medium 9", &kw, &kh);
-        measure_text(cr, "で続行", "Noto Sans CJK JP Regular 10", &hw, &hh);
+        measure_text(cr, key, "Noto Sans CJK JP Medium 9", &kw, &kh);
+        measure_text(cr, hint, "Noto Sans CJK JP Regular 10", &hw, &hh);
         measure_text(cr, time_txt, "Noto Sans CJK JP Medium 10", &tw2, &th2);
 
         double keycap_w = kw + 14.0;
@@ -839,11 +730,11 @@ static void render_frame(double t) {
         cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.30 * a);
         cairo_set_line_width(cr, 1.0);
         cairo_stroke(cr);
-        draw_text(cr, "Tab", "Noto Sans CJK JP Medium 9",
+        draw_text(cr, key, "Noto Sans CJK JP Medium 9",
                   cur_x + 7.0, py + (ph - kh) * 0.5 - 0.5, 1.0, 1.0, 1.0, 0.92 * a, NULL, NULL);
         cur_x += keycap_w + 6.0;
 
-        draw_text(cr, "で続行", "Noto Sans CJK JP Regular 10",
+        draw_text(cr, hint, "Noto Sans CJK JP Regular 10",
                   cur_x, py + (ph - hh) * 0.5 - 0.5, 0.78, 0.84, 0.94, 0.85 * a, NULL, NULL);
         cur_x += hw + 12.0;
 
@@ -884,7 +775,7 @@ static void render_frame(double t) {
         } else {
             const char *ph_str = g_task_title[0]
                 ? g_task_title
-                : (g_mic_on ? "話しかけるか入力..." : "Skydive に入力...");
+                : (g_mic_on ? _("Speak or type…") : _("Ask Skydive"));
             int tw = 0, th = 0;
             measure_text(cr, ph_str, "Noto Sans CJK JP Regular 11", &tw, &th);
             draw_text(cr, ph_str, "Noto Sans CJK JP Regular 11",
@@ -938,7 +829,7 @@ static int acquire_free_buffer(void) {
 }
 
 static void commit_frame(void) {
-    uint32_t buf_id = (uint32_t)(ID_BUFFER_0 + g_cur_buf);
+    uint32_t buf_id = g_first_buffer + g_cur_buf;
     g_buf_busy[g_cur_buf] = 1;
     uint32_t attach[] = { buf_id, 0, 0 };
     uint32_t damage[] = { 0, 0, (uint32_t)g_width, (uint32_t)g_height };
@@ -999,38 +890,20 @@ static void handle_stdin_line(const char *line) {
     } else if (parse_confirm_hex(line, &nx, &ny, &ms, g_confirm_action)) {
         g_confirm_x = nx;
         g_confirm_y = ny;
+        g_confirm_painted = 0;
         g_confirm_total = ms > 0 ? ms / 1000.0 : 5.0;
         g_confirm_rem = g_confirm_total;
         trigger_phase(STATE_CONFIRM);
     } else if (strcmp(line, "confirm_cancel") == 0) {
         if (g_phase == STATE_CONFIRM) g_phase = STATE_LISTENING;
-    } else if (strncmp(line, "type_hex ", 9) == 0) {
-        unsigned char dec[4096];
-        size_t n = decode_hex(line + 9, dec, sizeof(dec));
-        int rc = wl_type_utf8(dec, n);
-        printf("typed %s\n", rc == 0 ? "ok" : "err");
-        fflush(stdout);
-    } else if (strcmp(line, "get_pos") == 0) {
-        if (g_seat) {
-            uint32_t null_reg = 0;
-            g_probe_active = 1;
-            wl_req(ID_SURFACE, 5, &null_reg, 1, -1);
-            wl_req(ID_SURFACE, 6, NULL, 0, -1);
-        } else {
-            printf("pos -1 -1\n");
-            fflush(stdout);
-        }
     } else if (strcmp(line, "quit") == 0) {
         g_running = 0;
     }
 }
 
-int main(int argc, char **argv) {
-    for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--live") == 0) g_live_mode = 1;
-        else if (i == 1 && atoi(argv[i]) > 0) g_width = atoi(argv[i]);
-        else if (i == 2 && atoi(argv[i]) > 0) g_height = atoi(argv[i]);
-    }
+#include "x11.h"
+
+static int setup_wayland(void) {
     wl_fd = wl_connect();
     if (wl_fd < 0) {
         fprintf(stderr, "skydive-ui: failed to connect to Wayland\n");
@@ -1042,26 +915,25 @@ int main(int argc, char **argv) {
     uint32_t cb_id = ID_CALLBACK;
     wl_req(ID_DISPLAY, 0, &cb_id, 1, -1);
 
-    for (int i = 0; i < 40 && (!g_compositor || !g_shm || !g_layer_shell || !g_seat); i++) {
+    for (int i = 0; i < 40 && g_running && !g_registry_done; i++) {
         struct pollfd p = { .fd = wl_fd, .events = POLLIN };
         poll(&p, 1, 25);
         wl_process_events();
     }
-    if (!g_compositor || !g_shm || !g_layer_shell) {
+    if (!g_running || !g_registry_done || !g_compositor || !g_shm || !g_layer_shell || !g_seat ||
+        (g_live_mode && (!target_output || !target_seat))) {
         fprintf(stderr, "skydive-ui: missing Wayland globals\n");
         return 1;
     }
 
     wl_bind(g_compositor, "wl_compositor", 4, ID_COMPOSITOR);
     wl_bind(g_shm, "wl_shm", 1, ID_SHM);
-    wl_bind(g_layer_shell, "zwlr_layer_shell_v1", 1, ID_LAYER_SHELL);
-    if (g_seat) {
-        wl_bind(g_seat, "wl_seat", 1, ID_SEAT);
-        uint32_t ptr_id = ID_POINTER;
-        wl_req(ID_SEAT, 0, &ptr_id, 1, -1);
-        uint32_t kbd_id = ID_KEYBOARD;
-        wl_req(ID_SEAT, 1, &kbd_id, 1, -1);
-    }
+    wl_bind(g_layer_shell, "zwlr_layer_shell_v1", 4, ID_LAYER_SHELL);
+    wl_bind(g_seat, "wl_seat", 1, ID_SEAT);
+    uint32_t ptr_id = ID_POINTER;
+    wl_req(ID_SEAT, 0, &ptr_id, 1, -1);
+    uint32_t kbd_id = ID_KEYBOARD;
+    wl_req(ID_SEAT, 1, &kbd_id, 1, -1);
 
     uint32_t surf_id = ID_SURFACE;
     wl_req(ID_COMPOSITOR, 0, &surf_id, 1, -1);
@@ -1070,6 +942,9 @@ int main(int argc, char **argv) {
     wl_req(ID_SURFACE, 5, &regn_id, 1, -1);
     wl_req(ID_REGION, 0, NULL, 0, -1);
 
+    uint32_t out = target_output ? g_next_id++ : 0;
+    if (out) wl_bind(target_output, "wl_output", 1, out);
+    g_layer_surface = g_next_id++;
     {
         const char *ns = "skydive-ui";
         uint32_t nlen = (uint32_t)strlen(ns) + 1;
@@ -1077,10 +952,10 @@ int main(int argc, char **argv) {
         unsigned char req[64] = {0};
         uint32_t total = 8 + 4 + 4 + 4 + 4 + 4 + npad;
         uint32_t obj = ID_LAYER_SHELL, hdr = (total << 16) | 0;
-        uint32_t ls_id = ID_LAYER_SURFACE, sf = ID_SURFACE, out = 0, layer = 3;
+        uint32_t sf = ID_SURFACE, layer = 3;
         memcpy(req + 0, &obj, 4);
         memcpy(req + 4, &hdr, 4);
-        memcpy(req + 8, &ls_id, 4);
+        memcpy(req + 8, &g_layer_surface, 4);
         memcpy(req + 12, &sf, 4);
         memcpy(req + 16, &out, 4);
         memcpy(req + 20, &layer, 4);
@@ -1089,38 +964,46 @@ int main(int argc, char **argv) {
         wl_send(req, total, -1);
     }
     uint32_t size_args[] = { (uint32_t)g_width, (uint32_t)g_height };
-    wl_req(ID_LAYER_SURFACE, 0, size_args, 2, -1);
+    wl_req(g_layer_surface, 0, size_args, 2, -1);
     uint32_t anchor = 1 | 2 | 4 | 8;
-    wl_req(ID_LAYER_SURFACE, 1, &anchor, 1, -1);
+    wl_req(g_layer_surface, 1, &anchor, 1, -1);
     int32_t excl = -1;
-    wl_req(ID_LAYER_SURFACE, 2, (uint32_t *)&excl, 1, -1);
+    wl_req(g_layer_surface, 2, (uint32_t *)&excl, 1, -1);
     uint32_t kbd_mode = 2; /* ON_DEMAND */
-    wl_req(ID_LAYER_SURFACE, 4, &kbd_mode, 1, -1);
+    wl_req(g_layer_surface, 4, &kbd_mode, 1, -1);
     wl_req(ID_SURFACE, 6, NULL, 0, -1);
 
-    for (int i = 0; i < 40 && !g_configured; i++) {
+    for (int i = 0; i < 40 && g_running && !g_configured; i++) {
         struct pollfd p = { .fd = wl_fd, .events = POLLIN };
         poll(&p, 1, 25);
         wl_process_events();
     }
 
+    if (!g_configured || !g_running || g_width <= 0 || g_height <= 0 ||
+        g_width > 16384 || g_height > 16384) return 1;
     g_buf_size = (size_t)g_width * (size_t)g_height * 4;
     size_t pool_size = g_buf_size * 3;
+    if (pool_size > INT32_MAX) {
+        fprintf(stderr, "skydive-ui: Wayland SHM pool exceeds the protocol size limit\n");
+        return 1;
+    }
     int mfd = memfd_create("skydive-ui", MFD_CLOEXEC);
     if (mfd < 0 || ftruncate(mfd, (off_t)pool_size) < 0) return 1;
     g_pixels_all = mmap(NULL, pool_size, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
     if (g_pixels_all == MAP_FAILED) return 1;
     g_pixels = g_pixels_all;
 
-    uint32_t pool_args[] = { ID_SHM_POOL, (uint32_t)pool_size };
+    uint32_t pool_id = g_next_id++;
+    uint32_t pool_args[] = { pool_id, (uint32_t)pool_size };
     wl_req(ID_SHM, 0, pool_args, 2, mfd);
     close(mfd);
+    g_first_buffer = g_next_id;
     for (int i = 0; i < 3; i++) {
         uint32_t b_args[] = {
-            (uint32_t)(ID_BUFFER_0 + i), (uint32_t)(g_buf_size * (size_t)i),
+            g_next_id++, (uint32_t)(g_buf_size * (size_t)i),
             (uint32_t)g_width, (uint32_t)g_height, (uint32_t)(g_width * 4), 0
         };
-        wl_req(ID_SHM_POOL, 0, b_args, 6, -1);
+        wl_req(pool_id, 0, b_args, 6, -1);
     }
 
     if (g_bg_effect_mgr) {
@@ -1130,14 +1013,33 @@ int main(int argc, char **argv) {
         uint32_t ge_args[] = { g_bg_effect_surf_id, ID_SURFACE };
         wl_req(g_bg_effect_mgr_id, 1, ge_args, 2, -1);
     }
-    if (g_vkb_mgr && g_seat) {
-        g_vkb_mgr_id = g_next_id++;
-        wl_bind(g_vkb_mgr, "zwp_virtual_keyboard_manager_v1", 1, g_vkb_mgr_id);
-    }
 
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    init_translations();
+    int x = 0, y = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--live") == 0) g_live_mode = 1;
+        else if (strcmp(argv[i], "--native") == 0 && i + 2 < argc) {
+            target_output = strtoul(argv[++i], NULL, 10);
+            target_seat = strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--x11") == 0 && i + 2 < argc) {
+            x11_mode = 1;
+            x = atoi(argv[++i]);
+            y = atoi(argv[++i]);
+        }
+        else if (i == 1 && atoi(argv[i]) > 0) g_width = atoi(argv[i]);
+        else if (i == 2 && atoi(argv[i]) > 0) g_height = atoi(argv[i]);
+    }
+    if (g_width > 16384 || g_height > 16384) return 1;
+    if (x11_mode) {
+        if (x11_start(x, y)) return 1;
+    } else if (setup_wayland()) return 1;
     if (g_live_mode) fcntl(STDIN_FILENO, F_SETFL, O_NONBLOCK);
     static char linebuf[1024 * 1024 + 64];
-    if (g_live_mode) { printf("ui_ready 1 %d\n", g_vkb_mgr_id != 0); fflush(stdout); }
+    if (g_live_mode) { puts("ui_ready 1"); fflush(stdout); }
     size_t linelen = 0;
 
     struct timespec start_ts, last_ts;
@@ -1153,7 +1055,7 @@ int main(int argc, char **argv) {
         };
         int nfds = g_live_mode ? 2 : 1;
         if (poll(pfds, nfds, 16) > 0) {
-            if (pfds[0].revents & POLLIN) wl_process_events();
+            if (!x11_mode && (pfds[0].revents & POLLIN)) wl_process_events();
             if (pfds[0].revents & (POLLERR | POLLHUP)) break;
             if (g_live_mode && (pfds[1].revents & POLLIN)) {
                 char tmp[16384];
@@ -1174,6 +1076,7 @@ int main(int argc, char **argv) {
             if (g_live_mode && (pfds[1].revents & POLLHUP)) break;
         }
 
+        if (x11_mode) x11_events();
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
         double t = (now.tv_sec - start_ts.tv_sec) + (now.tv_nsec - start_ts.tv_nsec) / 1e9;
@@ -1189,7 +1092,7 @@ int main(int argc, char **argv) {
             } else if (pt_in(g_click_x, g_click_y, g_btn_mic)) {
                 g_mic_on = !g_mic_on;
                 if (g_live_mode) { printf("ui_mic %d\n", g_mic_on); fflush(stdout); }
-            } else if (g_confirm_anim > 0.5 && pt_in(g_click_x, g_click_y, g_confirm_rect)) {
+            } else if (g_phase == STATE_CONFIRM && g_confirm_anim > 0.5 && pt_in(g_click_x, g_click_y, g_confirm_rect)) {
                 g_phase = STATE_LISTENING;
                 if (g_live_mode) { printf("ui_confirm_ok\n"); fflush(stdout); }
             }
@@ -1200,7 +1103,7 @@ int main(int argc, char **argv) {
             /* Standalone mock demo loop */
             if (g_phase == STATE_LISTENING && g_phase_t > 2.0) {
                 demo_step = 0;
-                snprintf(g_task_title, sizeof(g_task_title), "明日の東京の天気を調べています...");
+                g_strlcpy(g_task_title, _("Checking tomorrow’s weather in Tokyo…"), sizeof(g_task_title));
                 ink_clear_all();
                 trigger_phase(STATE_WORKING);
             } else if (g_phase == STATE_WORKING) {
@@ -1210,8 +1113,8 @@ int main(int argc, char **argv) {
                     move_agent_cursor(g_width * 0.48, g_height * 0.44, 1); demo_step = 2;
                 } else if (g_phase_t > 3.5) {
                     ink_begin_card();
-                    ink_add_line("12月21日 東京：朝に雨、その後晴れ〜時々曇り");
-                    ink_add_line("最高 6℃・最低 3℃（降水確率 40% → 0%）");
+                    ink_add_line(_("Tokyo, Dec 21 — Morning rain, then partly sunny"));
+                    ink_add_line(_("High 6°C · Low 3°C · Chance of rain 40% → 0%"));
                     g_ink_card_open = 0;
                     g_task_title[0] = '\0';
                     trigger_phase(STATE_INK);
@@ -1220,8 +1123,8 @@ int main(int argc, char **argv) {
                 ink_clear_all();
                 g_confirm_x = g_width * 0.62; g_confirm_y = g_height * 0.38;
                 g_confirm_total = 5.0;
-                snprintf(g_confirm_action, sizeof(g_confirm_action), "ツイート投稿");
-                snprintf(g_task_title, sizeof(g_task_title), "確認待ち: ツイート投稿");
+                g_strlcpy(g_confirm_action, _("Post a tweet"), sizeof(g_confirm_action));
+                g_strlcpy(g_task_title, _("Waiting for confirmation to post a tweet"), sizeof(g_task_title));
                 trigger_phase(STATE_CONFIRM);
             } else if (g_phase == STATE_CONFIRM) {
                 g_confirm_rem -= dt;
@@ -1231,7 +1134,7 @@ int main(int argc, char **argv) {
                     trigger_phase(STATE_LISTENING);
                 }
             }
-        } else if (g_phase == STATE_CONFIRM) {
+        } else if (g_phase == STATE_CONFIRM && g_confirm_painted) {
             g_confirm_rem -= dt;
             if (g_confirm_rem <= 0.0) {
                 g_confirm_rem = 0.0;
@@ -1265,7 +1168,9 @@ int main(int argc, char **argv) {
                 update_regions();
                 prev_region_key = key;
             }
-            commit_frame();
+            if (x11_mode) x11_draw();
+            else commit_frame();
+            if (g_phase == STATE_CONFIRM && g_confirm_anim > 0.25) g_confirm_painted = 1;
         }
     }
 

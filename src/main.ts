@@ -5,8 +5,9 @@ import { spawnSync, spawn, type ChildProcess } from "node:child_process";
 import { createSocket, type Socket } from "node:dgram";
 import * as readline from "node:readline/promises";
 import { Database } from "bun:sqlite";
-import { CommandQueue, Desktop, commandType, controlLevel, ntpNow, type CommandResult } from "./desktop";
-import { niriBackends } from "./niri";
+import { CommandQueue, Desktop, commandType, controlLevel, ntpNow, type CommandResult } from "./desktop/desktop";
+import { backendFactory, checkOptions } from "./desktop/native";
+import { BackendError, parseBackends } from "./desktop/selector";
 import { HistorySync, RestoreRejected, retryRestore, type RestoreMode, type Frame } from "./history-sync";
 import { check, decode, encode, event, identifier, object, offerBody, openChannel, requestClose, selectedDot, SessionState,
   type Fields, type Message } from "./protocol";
@@ -589,8 +590,16 @@ export class SkydiveSession {
   private async open(enableMic: boolean, state: SessionState, signal: AbortSignal, mode: RestoreMode) {
     const { accessToken, accountId } = loadCodexAuth();
     const sync = new HistorySync(this.history.db, accountId || crypto.randomUUID(), this.newHistory, mode);
-    const display = await this.desktop.open(signal, () => {
-      if (this.state === state) this.interrupt();
+    const display = await this.desktop.open(signal, event => {
+      if (this.state !== state) return;
+      if (event?.kind === "revoked") {
+        console.error("[desktop]", event.reason ?? "Access revoked");
+        void this.close("Desktop unavailable");
+        return;
+      }
+      if (event?.kind === "lost" || event?.kind === "restored") console.warn("[desktop]", event.kind, event.reason ?? "");
+      this.commands?.interrupt(event);
+      if (this.connected && !this.desktop.policy.paused) this.scheduleFrame(0);
     });
     signal.throwIfAborted();
     console.log(`[desktop] ${display.name} (${display.logical.width}x${display.logical.height}), Level ${controlLevel(this.desktop.backends)}`);
@@ -759,7 +768,7 @@ export class SkydiveSession {
       this.audioPayloadType = audio?.mimeType.toLowerCase() === "audio/opus" ? audio.payloadType : undefined;
       await ready.promise;
       signal.throwIfAborted();
-      void this.sendCurrentFrame();
+      await this.sendCurrentFrame(true);
       this.frameTimer = setInterval(() => void this.sendCurrentFrame(), 1000);
       if (enableMic) this.toggleMic(true);
     } finally { clearTimeout(timer); }
@@ -1013,7 +1022,7 @@ export class SkydiveSession {
     }, delayMs);
   }
 
-  async sendCurrentFrame() {
+  async sendCurrentFrame(initial = false) {
     if (!this.connected || !this.rtpSender) return;
     if (this.frameInFlight) {
       this.frameRequested = true;
@@ -1026,7 +1035,8 @@ export class SkydiveSession {
         if (this.rtpSender === sender && this.connected) sender.sendNalus(nalus, monotonic);
       });
     } catch (e) {
-      if (this.rtpSender === sender) {
+      if (initial) throw new BackendError("First frame unavailable: " + String(e));
+      if (this.rtpSender === sender && !this.desktop.policy.paused) {
         console.error("[capture] frame error:", e);
         void this.close("Capture lost");
       }
@@ -1095,9 +1105,13 @@ export class SkydiveSession {
     this.opening?.abort();
     this.onTurnEnd?.(reason);
     this.stopMedia();
-    this.desktop.stop();
     const shutdown = async () => {
-      try { await commands?.drain(); } catch (error) { console.warn("[keys]", error); }
+      // A completed hangup already awaited release in the serialized queue.
+      // It is still reporting from inside that queue when close() runs.
+      if (reason !== "computer.hangup") {
+        try { await commands?.drain(); } catch (error) { console.warn("[keys]", error); }
+      }
+      await this.desktop.stop();
       if (!pc) return;
       try {
         if (notify && closeEvent && dc?.readyState === "open") {
@@ -1116,8 +1130,7 @@ export class SkydiveSession {
 }
 
 async function main() {
-  const args = process.argv.slice(2);
-  let mouseScale = 0.5;
+  const { rest: args, options } = parseBackends(process.argv.slice(2));
   let timeoutSec = 25;
   let enableMic = false;
   let fresh = false;
@@ -1127,6 +1140,7 @@ async function main() {
   const filtered: string[] = [];
 
   for (let i = 0; i < args.length; i++) {
+    if (args[i] === "--") { filtered.push(...args.slice(i + 1)); break; }
     if (args[i] === "--timeout" && args[i + 1]) {
       timeoutSec = Number(args[++i]) || 25;
     } else if (args[i] === "--new") {
@@ -1140,15 +1154,14 @@ async function main() {
       audioFile = args[++i];
     } else if (args[i] === "--effort" && args[i + 1]) {
       effort = args[++i]!;
-    } else if (args[i] === "--mouse-scale" && args[i + 1]) {
-      mouseScale = Number(args[++i]);
-      check(Number.isFinite(mouseScale) && mouseScale > 0, "Invalid mouse scale");
     } else {
+      if (args[i]!.startsWith("--") && args[i] !== "--repl") throw new BackendError("Unknown option " + args[i]);
       filtered.push(args[i]!);
     }
   }
 
-  const session = new SkydiveSession(new Desktop(niriBackends(mouseScale)));
+  if (Object.keys(options).length) await checkOptions(options);
+  const session = new SkydiveSession(new Desktop(backendFactory(options)));
   session.reasoningEffort = effort;
   session.micTarget = micTarget;
   if (fresh) await session.startFresh();
@@ -1174,7 +1187,7 @@ async function main() {
     output: process.stdout,
   });
   console.log(
-    "Skydive Niri REPL (/mic、/frame、/tasks、/history、/sync、/effort、/new、/disconnect、exit)"
+    "Skydive REPL (/mic、/frame、/tasks、/history、/sync、/effort、/new、/disconnect、exit)"
   );
   try {
     while (true) {
@@ -1246,6 +1259,7 @@ async function main() {
         }
         session.sendText(line);
       } catch (err) {
+        if (err instanceof BackendError) throw err;
         console.error("Error:", err);
       }
     }
