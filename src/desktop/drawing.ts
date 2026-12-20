@@ -1,5 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { check, identifier, object, type Fields } from "../protocol";
+import { check, identifier, MiB, object, type Fields } from "../protocol";
 
 export type Point = { x: number; y: number };
 export type Size = { width: number; height: number };
@@ -9,7 +9,12 @@ type Shape = {
   text?: string; size?: number; radius?: number; start?: number; end?: number;
   id?: string; canvas?: string; ink?: string; selected?: boolean;
 };
-export type Scene = Size & { shapes: Shape[]; canvases: Canvas[]; textBackground?: string; cursors?: Record<string, Point>; selection?: { canvas?: string; path: Point[] } };
+export type Scene = Size & { shapes: Shape[]; canvases: Canvas[] };
+type DrawingState = Scene & {
+  textBackground?: string;
+  cursors?: Record<string, Point>;
+  selection?: { canvas?: string; path: Point[] };
+};
 export interface Renderer {
   readonly drawing: boolean;
   render(scene: Scene): Promise<void>;
@@ -90,15 +95,18 @@ function extent(cmd: Fields) {
 
 function shape(kind: string, cmd: Fields): Shape {
   const style = object(cmd.style ?? {});
+  const platterText = kind === "platter" && cmd.size == null && cmd.to == null;
   const base = color(style.color ?? cmd.color ?? (kind === "platter" ? "white" : "red"));
-  const fill = kind === "fill" ? base : kind === "platter" ? style.color ?? "#151827dc" : "none";
+  const fill = color(style.fill ?? (kind === "fill" ? base : kind === "platter" ? style.color ?? "#151827dc" : "none"));
+  const stroke = platterText ? cmd.color ?? (fill.startsWith("#ffffff") ? "black" : "white")
+    : kind === "fill" ? "none" : base;
   const s: Shape = {
     kind, points: [], width: number(style.width ?? 3, 0.01, 256),
-    stroke: color(style.stroke ?? (kind === "fill" ? "none" : base)), fill: color(style.fill ?? fill),
+    stroke: color(style.stroke ?? stroke), fill,
     id: cmd.drawing_id == null ? undefined : name(cmd.drawing_id),
     canvas: cmd.canvas_id == null ? undefined : name(cmd.canvas_id),
   };
-  if (kind === "label" || (kind === "platter" && cmd.size == null && cmd.to == null)) {
+  if (kind === "label" || platterText) {
     s.points = [point(cmd.at ?? cmd.origin ?? cmd)];
     s.text = text(cmd.text ?? cmd.title);
     s.size = number(sizes[String(style.text_style ?? "body")] ?? 17, 1, 160);
@@ -118,7 +126,7 @@ function shape(kind: string, cmd: Fields): Shape {
   return s;
 }
 
-function ink(scene: Scene, cmd: Fields, clipboard: Shape[]): Shape[] {
+function ink(scene: DrawingState, cmd: Fields, clipboard: Shape[]): Shape[] {
   const tool = String(cmd.tool ?? (cmd.text != null ? "text1" : "pen"));
   const gesture = String(cmd.gesture ?? "stroke");
   const target = cmd.canvas_id == null ? undefined : name(cmd.canvas_id);
@@ -218,23 +226,25 @@ function ink(scene: Scene, cmd: Fields, clipboard: Shape[]): Shape[] {
 // scenes so replacing a preview cannot accumulate strokes or erase old content.
 export class Drawings {
   private closed = new Set<string>();
-  private scene: Scene;
+  private scene: DrawingState;
   private clipboard: Shape[] = [];
   private preview?: { id: string; command: Fields };
   constructor(private renderer: Renderer, size: Size) {
     this.scene = { ...size, canvases: [], shapes: [] };
   }
-  private async paint(scene: Scene) {
+  private async paint({ width, height, canvases, shapes, selection }: DrawingState) {
     check(this.renderer.drawing, "Drawing UI unavailable");
-    check(scene.shapes.length <= 1024 && Buffer.byteLength(JSON.stringify(scene)) <= 1024 * 1024,
-      "Drawing capacity exceeded");
-    if (scene.selection) {
-      const guide: Shape = { kind: "polyline", points: scene.selection.path, canvas: scene.selection.canvas,
+    const scene: Scene = { width, height, canvases, shapes };
+    if (selection) {
+      const guide: Shape = { kind: "polyline", points: selection.path, canvas: selection.canvas,
         width: 2, stroke: "#64d2ff", fill: "#64d2ff20" };
-      await this.renderer.render({ ...scene, shapes: [...scene.shapes, guide] });
-    } else await this.renderer.render(scene);
+      scene.shapes = [...shapes, guide];
+    }
+    check(scene.shapes.length <= 1024 && Buffer.byteLength(JSON.stringify(scene)) <= MiB,
+      "Drawing capacity exceeded");
+    await this.renderer.render(scene);
   }
-  private async animateInk(scene: Scene, speed: number, signal: AbortSignal) {
+  private async animateInk(scene: DrawingState, speed: number, signal: AbortSignal) {
     const mark = scene.shapes.at(-1);
     if (!mark || mark.text || mark.points.length < 2) return;
     const points = mark.points;
@@ -286,11 +296,17 @@ export class Drawings {
       check(prior.length + u.append.length <= 8192, "Ink preview too long");
       cmd.points = [...prior, ...u.append];
     }
-    if (cmd.type === "label" && !cmd.text || cmd.type === "ink" && !(Array.isArray(cmd.points) && cmd.points.length) && !cmd.text) return;
+    const draft = this.previewScene();
+    if (draft !== this.scene) await this.paint(draft);
+  }
+  private previewScene(): DrawingState {
+    const cmd = this.preview?.command;
+    if (!cmd || (!cmd.text && !(cmd.type === "ink" && Array.isArray(cmd.points) && cmd.points.length)))
+      return this.scene;
     const draft = { ...this.scene, shapes: [...this.scene.shapes] };
     if (cmd.type === "label") draft.shapes.push(shape("label", cmd));
     else ink(draft, cmd, this.clipboard);
-    await this.paint(draft);
+    return draft;
   }
   async execute(kind: string, cmd: Fields, signal: AbortSignal) {
     check(this.renderer.drawing, "Drawing UI unavailable");
@@ -319,7 +335,6 @@ export class Drawings {
       next.textBackground = undefined;
       next.cursors = {};
       next.selection = undefined;
-      this.preview = undefined;
       next.canvases = [];
       clipboard = [];
     } else {
@@ -346,10 +361,12 @@ export class Drawings {
       await this.paint(next);
       signal.throwIfAborted();
     } catch (error) {
-      if ((animate || signal.aborted) && this.renderer.drawing) await this.paint(this.scene);
+      if ((animate || signal.aborted) && this.renderer.drawing)
+        await this.paint(kind === "annotations.clear" ? this.previewScene() : this.scene);
       throw error;
     }
     if (kind === "annotations.clear") {
+      this.preview = undefined;
       for (const canvas of this.scene.canvases) this.closed.add(canvas.id);
       // Keep one list's worth of recently closed canvases after a clear.
       while (this.closed.size > MAX_CANVAS_RESULTS) this.closed.delete(this.closed.values().next().value!);

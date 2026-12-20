@@ -28,7 +28,10 @@ static int parse_confirm_hex(const char *line, int *x, int *y, int *ms,
     if (strncmp(line, "confirm_hex ", 12) != 0) return 0;
     const char *args = line + 12;
     if (sscanf(args, "%d %d %d %n", x, y, ms, &offset) != 3 || !args[offset]) return 0;
-    size_t n = decode_hex(args + offset, (unsigned char *)action, MAX_CONFIRMATION_BYTES);
+    unsigned char decoded[MAX_CONFIRMATION_BYTES];
+    size_t n = decode_hex(args + offset, decoded, sizeof(decoded));
+    if (!n || args[offset + 2 * n] || memchr(decoded, '\0', n)) return 0;
+    memcpy(action, decoded, n);
     action[n] = '\0';
     return 1;
 }

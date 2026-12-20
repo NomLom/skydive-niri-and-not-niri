@@ -3,7 +3,7 @@ import type { Activity } from "./control";
 import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import { CommandQueue, Desktop, FrameContext, controlLevel, ntpNow,
   type Action, type Backends, type CommandResult, type OverlayBackend } from "./desktop";
-import type { Scene } from "./drawing";
+import { Drawings, type Scene } from "./drawing";
 import { ProcessOverlay } from "./overlay";
 import { SessionState, type Fields } from "../protocol";
 
@@ -141,6 +141,37 @@ test("stale, future and invalidated contexts never reach input", async () => {
   await f.frame();
   await f.enqueue({ ...ready("d", "press", { key: "d" }), input_video_capture_ntp_ms: ntpNow() });
   expect(f.actions).toHaveLength(1);
+});
+
+test("split commands keep their first frame reference across back-to-back batches after interruption", async () => {
+  const f = await fixture();
+  const frames = f.desktop.frames;
+  frames.sent(frames.generation, 1000, 1000);
+  void f.enqueue({ op: "begin", command_id: "old", input_video_capture_ntp_ms: 1000 });
+  f.queue.interrupt();
+  frames.sent(frames.generation, 2000, 2000);
+  void f.enqueue({ op: "begin", command_id: "a", input_video_capture_ntp_ms: 2000 },
+    { op: "begin", command_id: "b" }, { op: "begin", command_id: "c", input_video_capture_ntp_ms: 1000 });
+  void f.enqueue({ op: "delta", command_id: "b", input_video_capture_ntp_ms: 2000 });
+  await f.enqueue(ready("a", "click"), ready("b", "click"));
+  await f.enqueue({ ...ready("c", "click"), input_video_capture_ntp_ms: 2000 });
+  await f.enqueue(ready("old", "click"));
+  expect(f.actions).toHaveLength(2);
+  expect(f.reports.map(r => [r.id, r.code])).toEqual([
+    ["a", undefined], ["b", undefined], ["c", "stale_context"], ["old", "stale_context"],
+  ]);
+});
+
+test("a later ready stamp cannot authorize an earlier unstamped preview", async () => {
+  const f = await fixture();
+  const frames = f.desktop.frames;
+  frames.sent(frames.generation, 1000, 1000);
+  f.queue.interrupt();
+  frames.sent(frames.generation, 2000, 2000);
+  void f.enqueue({ op: "begin", command_id: "a", command_type: "computer.label",
+    preview: { at: [1, 1], text: "draft" } });
+  await f.enqueue({ ...ready("a", "label", { at: [1, 1], text: "final" }), input_video_capture_ntp_ms: 2000 });
+  expect(f.scenes.map(s => s.shapes[0]?.text)).toEqual(["final"]);
 });
 
 test("in-flight capture cannot revoke a user interruption", async () => {
@@ -585,6 +616,18 @@ test("all drawing kinds, scoped replacement, canvas list and clear", async () =>
   expect(reports.at(-1)?.output?.canvases).toEqual([{ canvas_id: "panel", status: "closed" }]);
 });
 
+test("platter text has a separate foreground when style.color sets the background", async () => {
+  const f = await fixture();
+  await f.frame();
+  for (const [i, style] of [{ color: "#038" }, { color: "white" }, { color: "blue", stroke: "yellow" }].entries())
+    await f.enqueue(ready(String(i), "platter", { at: [10, 10], text: "Hi", style }));
+  expect(f.scenes.at(-1)?.shapes).toMatchObject([
+    { fill: "#003388", stroke: "#ffffff" },
+    { fill: "#ffffff", stroke: "#000000" },
+    { fill: "#0a84ff", stroke: "#ffd60a" },
+  ]);
+});
+
 test("preview changes are reversible and final commands render once", async () => {
   const f = await fixture();
   await f.frame();
@@ -599,6 +642,62 @@ test("preview changes are reversible and final commands render once", async () =
   await f.enqueue(ready("b", "computer.ink", { tool: "pen7", points: ["5,8", "9,3"] }));
   expect(f.scenes.at(-1)?.shapes).toHaveLength(1);
   expect(f.scenes.at(-1)?.shapes[0]?.points.at(-1)).toEqual({ x: 9, y: 3 });
+});
+
+test("only a committed clear discards the drawing preview", async () => {
+  for (const failure of ["before", "during", "renderer"]) {
+    const controller = new AbortController();
+    const scenes: Scene[] = [];
+    let failClear = true;
+    const drawings = new Drawings({ drawing: true, async render(scene) {
+      if (failClear && !scene.shapes.length) {
+        if (failure === "renderer") throw new Error("clear rejected");
+        controller.abort();
+      }
+      scenes.push(scene);
+    } }, { width: 100, height: 100 });
+    await drawings.update("draft", { op: "begin", preview: { at: [2, 3], text: "one" } });
+    if (failure === "before") controller.abort();
+    await expect(drawings.execute("annotations.clear", {}, controller.signal)).rejects.toThrow();
+    expect(scenes.at(-1)?.shapes[0]?.text).toBe("one");
+    await drawings.update("draft", { op: "delta", append: " two" });
+    expect(scenes.at(-1)?.shapes[0]?.text).toBe("one two");
+    failClear = false;
+    await drawings.execute("annotations.clear", {}, new AbortController().signal);
+    await drawings.update("draft", { op: "delta", append: " three" });
+    expect(scenes.at(-1)?.shapes).toEqual([]);
+  }
+});
+
+test("the renderer receives one selection path and no editing state within the scene byte limit", async () => {
+  const scenes: Scene[] = [];
+  const drawings = new Drawings({ drawing: true, async render(scene) { scenes.push(scene); } },
+    { width: 100, height: 100 });
+  const signal = new AbortController().signal;
+  const points = Array(8192).fill([1.2345678901234567, 2.345678901234567]);
+  const select = () => drawings.execute("ink", { tool: "selection", gesture: "hold", points }, signal);
+  await drawings.execute("ink", { tool: "pen", points }, signal);
+  await select();
+  const scene = scenes.at(-1)!;
+  expect(Buffer.byteLength(JSON.stringify(scene))).toBeLessThanOrEqual(1024 * 1024);
+  expect(scene).not.toHaveProperty("selection");
+  expect(scene).not.toHaveProperty("cursors");
+  expect(scene.shapes.at(-1)?.points).toHaveLength(8192);
+  await drawings.execute("ink", { tool: "selection", gesture: "lift" }, signal);
+  await drawings.execute("ink", { tool: "pen2", points }, signal);
+  await expect(select()).rejects.toThrow("Drawing capacity exceeded");
+  expect(scenes).toHaveLength(4);
+});
+
+test("selection guides count toward the renderer's 1024 shape limit", async () => {
+  let count = 0;
+  const drawings = new Drawings({ drawing: true, async render(scene) { count = scene.shapes.length; } },
+    { width: 100, height: 100 });
+  const signal = new AbortController().signal;
+  for (let i = 0; i < 1024; i++) await drawings.execute("label", { at: [1, 1], text: "a" }, signal);
+  await expect(drawings.execute("ink", { tool: "selection", gesture: "hold", points: ["0,0"] }, signal))
+    .rejects.toThrow("Drawing capacity exceeded");
+  expect(count).toBe(1024);
 });
 
 test("ink hold and lift, text background, selection, eraser and malformed points", async () => {

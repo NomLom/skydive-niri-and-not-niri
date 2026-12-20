@@ -86,6 +86,7 @@ static int scene_shape(cairo_t *cr, json_object *s) {
         cairo_stroke(cr);
     }
     if (json_object_get_boolean(field(s, "selected"))) {
+        cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
         source_hex(cr, "#009fff");
         cairo_arc(cr, x, y, 5, 0, 2 * M_PI);
         cairo_fill(cr);

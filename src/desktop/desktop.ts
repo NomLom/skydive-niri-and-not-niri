@@ -323,7 +323,6 @@ async function waitForSafety(signal: AbortSignal, gate: Promise<boolean>) {
 // command tracks safety from its first update and timing from its ready batch.
 export class CommandQueue {
   private queue = Promise.resolve();
-  private stamps = new Map<string, unknown>();
   constructor(private state: SessionState, private desktop: Desktop,
     private batchReporter: () => (id: string, cmd: Fields, result: CommandResult) => void,
     private failed: (error: unknown) => void) {}
@@ -331,31 +330,24 @@ export class CommandQueue {
   enqueue(message: Fields, incomplete = false) {
     const updates = this.state.batch(message, incomplete);
     const waiting = this.state.awaitingContext;
-    const blocked = new Set(updates.filter(u => u.op === "ready" && !this.desktop.allows(
-      commandType(object(u.command)), u.input_video_capture_ntp_ms ?? message.input_video_capture_ntp_ms ??
-        this.stamps.get(identifier(u.command_id)))).map(u => u.command_id));
+    const blocked = new Set(updates.filter(({ update, capture }) => update.op === "ready" &&
+      !this.desktop.allows(commandType(object(update.command)), capture)).map(({ id }) => id));
     const received = performance.now();
     const report = this.batchReporter();
     this.queue = this.queue.then(async () => {
       let skipReason: string | undefined;
-      for (const u of updates) {
+      for (const { id, update: u, capture } of updates) {
         if (!this.state.ready) break;
-        const id = identifier(u.command_id);
         const signal = this.state.signal(id);
         if (u.op === "cancelled") {
-          this.stamps.delete(id);
           await this.desktop.preview(id);
           await this.desktop.input.release();
           continue;
         }
         if (!signal) continue;
-        const stamp = u.input_video_capture_ntp_ms ?? message.input_video_capture_ntp_ms;
-        if (stamp != null && !this.stamps.has(id)) this.stamps.set(id, stamp);
-        const capture = this.stamps.get(id);
         const cmd = u.op === "ready" ? object(u.command) : undefined;
         if (cmd) {
           if (!this.state.claim(id)) continue;
-          this.stamps.delete(id);
           await this.desktop.preview(id);
         } else if (this.state.previewBlocked(id)) continue;
         const skip = skipReason && (!cmd || !cleanupCommands.has(commandType(cmd)));
@@ -418,7 +410,6 @@ export class CommandQueue {
     this.state.interrupt("stale_context");
     this.queue = this.queue.then(async () => {
       await this.desktop.discardPreview();
-      this.stamps.clear();
       await this.desktop.input.release();
     }).catch(this.failed);
   }
