@@ -26,8 +26,7 @@ export function retryRestore(error: Fields, mode: RestoreMode, offer: Fields) {
       mode !== "paged" && object(offer.history).last_item_sequence != null)
     return new RestoreRejected("paged", error.message);
 }
-const collections = ["tasks", "files", "items"] as const;
-type Collection = typeof collections[number];
+type Collection = "tasks" | "files" | "items";
 type Snapshot = Record<Collection, Fields[]> & {
   version: number;
   revision: number;
@@ -62,9 +61,12 @@ function updateDigest(update: Fields) {
 }
 
 function list(value: unknown): unknown[] {
-  if (value === undefined) return [];
   check(Array.isArray(value), "Expected a list");
   return value;
+}
+
+function optionalList(value: unknown) {
+  return list(value ?? []);
 }
 
 function key(id: unknown) {
@@ -80,8 +82,24 @@ function itemId(value: unknown) {
   return id;
 }
 
-// The native item decoder (0x100b4d460) validates new records. Older snapshots
-// can lack these fields, so do not revalidate unchanged rows during restore.
+// Only validate upserts. Older snapshots can lack fields required on the wire.
+function validateTask(task: Fields) {
+  check(typeof task.title === "string" && typeof task.request === "string", "Invalid task text");
+  check(task.source === "typed" || task.source === "spoken_summary", "Invalid task source");
+  check(task.state === "active" || task.state === "queued" || task.state === "done", "Invalid task state");
+  check(typeof task.hidden === "boolean" && Number.isFinite(task.created), "Invalid task metadata");
+  for (const field of ["changed", "activated", "deactivated", "last_accessed"])
+    check(task[field] == null || Number.isFinite(task[field]), "Invalid task date");
+  for (const field of ["reason", "submission_id", "origin_item_id"])
+    check(task[field] == null || typeof task[field] === "string", "Invalid task metadata");
+}
+
+function validateFile(file: Fields) {
+  check(typeof file.ciphertext === "string" && file.ciphertext.length > 0, "Expected a sealed file");
+  check(Array.isArray(file.referenced_task_ids), "Missing file task references");
+}
+
+// Native item decoder 0x100b4d460.
 function validateItem(item: Fields) {
   const { created, expires_at, task_ids, kind, text, ciphertext } = item;
   check(typeof created === "number" && Number.isFinite(created) &&
@@ -105,7 +123,7 @@ function validateItem(item: Fields) {
     default:
       throw new Error("Unknown history item kind");
   }
-  const manifests = list(item.attachments);
+  const manifests = optionalList(item.attachments);
   check(manifests.length <= 2 && (!manifests.length || kind === "observation"), "Invalid history attachments");
   const media = new Set<string>();
   for (const value of manifests) {
@@ -122,7 +140,7 @@ function matchesManifest(bytes: Uint8Array, manifest: Attachment) {
   return bytes.length === manifest.size && createHash("sha256").update(bytes).digest("hex") === manifest.id;
 }
 
-function merge(collection: Collection, previous: Fields[], update: Fields) {
+function merge(collection: Collection, previous: Fields[], upserts: unknown[], deletions: unknown[]) {
   const rows = new Map(previous.map(row => [key(row.id), row]));
   const changed = new Set<string>();
   const distinct = (value: unknown) => {
@@ -132,18 +150,22 @@ function merge(collection: Collection, previous: Fields[], update: Fields) {
     changed.add(id);
     return id;
   };
-  for (const id of list(update[`delete_${collection.slice(0, -1)}_ids`])) rows.delete(distinct(id));
-  for (const value of list(update[`upsert_${collection}`])) {
+  for (const id of deletions) rows.delete(distinct(id));
+  for (const value of upserts) {
     const row = object(value);
     const id = distinct(row.id);
     const old = rows.get(id);
     check(Buffer.byteLength(JSON.stringify(row)) <= MAX_ATTACHMENT - 3,
       "Archive record too large");
-    if (collection !== "tasks") {
+    if (collection === "tasks") {
+      validateTask(row);
+    } else {
       if (old && (row.revision == null || integer(row.revision) <= integer(old.revision ?? 0)))
         throw new Conflict("Record revision did not advance");
       integer(row.revision, 1);
-      if (collection === "items") {
+      if (collection === "files") {
+        validateFile(row);
+      } else {
         if (old && (old.kind !== row.kind || old.created !== row.created))
           throw new Conflict("History item identity changed");
         validateItem(row);
@@ -155,7 +177,7 @@ function merge(collection: Collection, previous: Fields[], update: Fields) {
 }
 
 function citedItems(snapshot: Snapshot) {
-  return new Set(snapshot.files.flatMap(file => list(file.referenced_item_ids).map(identifier)));
+  return new Set(snapshot.files.flatMap(file => optionalList(file.referenced_item_ids).map(identifier)));
 }
 
 function requiresCitation({ kind }: Fields) {
@@ -168,8 +190,9 @@ function validateRelations(snapshot: Snapshot) {
   for (const id of tasks) if (id >= snapshot.next_task_id) throw new Conflict("Invalid next_task_id");
   for (const file of snapshot.files) {
     if (file.owner_task_id != null) check(tasks.has(integer(file.owner_task_id, 1)), "Unknown file owner");
-    const taskRefs = list(file.referenced_task_ids).map(id => integer(id, 1));
-    const itemRefs = list(file.referenced_item_ids).map(itemId);
+    // Legacy files can lack task references. validateFile requires them on new rows.
+    const taskRefs = optionalList(file.referenced_task_ids).map(id => integer(id, 1));
+    const itemRefs = optionalList(file.referenced_item_ids).map(itemId);
     check(new Set(taskRefs).size === taskRefs.length && taskRefs.every(id => tasks.has(id)), "Invalid task reference");
     check(new Set(itemRefs).size === itemRefs.length && itemRefs.every(id => items.has(id)), "Invalid item reference");
   }
@@ -183,7 +206,7 @@ function prune(snapshot: Snapshot, now: number, days: number) {
     const text = item.kind === "user_text" || item.kind === "assistant_text";
     if (!requiresCitation(item) && !(typeof item.expires_at === "number" && item.expires_at <= now) &&
         !(text && typeof item.created === "number" && item.created <= now - days * 86400)) return true;
-    for (const a of list(item.attachments)) expired.add(identifier(object(a).id));
+    for (const a of optionalList(item.attachments)) expired.add(identifier(object(a).id));
     return false;
   });
   return expired;
@@ -192,7 +215,7 @@ function prune(snapshot: Snapshot, now: number, days: number) {
 function attachments(snapshot: Snapshot) {
   const result = new Map<string, Attachment>();
   for (const item of snapshot.items) {
-    for (const value of list(item.attachments)) {
+    for (const value of optionalList(item.attachments)) {
       const manifest = object(value);
       const id = identifier(manifest.id);
       const size = integer(manifest.byte_count, 1);
@@ -533,14 +556,22 @@ export class HistorySync {
     if (id === this.snapshot.last_update_id)
       return this.reply(id, updateDigest(update) === this.lastDigest ? undefined : "revision_conflict");
     if (integer(update.base_revision) !== this.revision) return this.reply(id, "revision_conflict");
+    // Of the six mutation arrays only item edits use decodeIfPresent (0x100b7ca34).
+    check(update.origin_event_id == null || typeof update.origin_event_id === "string", "Invalid origin event");
+    const deleteTasks = list(update.delete_task_ids);
+    const upsertFiles = list(update.upsert_files);
+    const deleteFiles = list(update.delete_file_ids);
+    const upsertItems = optionalList(update.upsert_items);
     const next: Snapshot = {
       ...this.snapshot, revision: integer(this.revision + 1), last_update_id: id,
-      next_task_id: integer(update.next_task_id ?? this.snapshot.next_task_id, 1),
+      next_task_id: integer(update.next_task_id, 1),
+      tasks: merge("tasks", this.snapshot.tasks, list(update.upsert_tasks), deleteTasks),
+      files: merge("files", this.snapshot.files, upsertFiles, deleteFiles),
+      items: merge("items", this.snapshot.items, upsertItems, optionalList(update.delete_item_ids)),
     };
-    for (const name of collections) next[name] = merge(name, this.snapshot[name], update);
     if (next.next_task_id < this.snapshot.next_task_id) throw new Conflict("Task counter went backwards");
-    const deleted = new Set(list(update.delete_task_ids));
-    const changed = new Set(list(update.upsert_files).map(file => object(file).id));
+    const deleted = new Set(deleteTasks);
+    const changed = new Set(upsertFiles.map(file => object(file).id));
     next.files = next.files.filter(file => !deleted.has(file.owner_task_id) || changed.has(file.id));
     validateRelations(next);
     // 0x10046885c counts tasks and files inside the empty-items snapshot.
@@ -549,11 +580,11 @@ export class HistorySync {
     const cited = citedItems(next);
     // Check upserts against the final file references before collecting older
     // orphans (0x100457f48, 0x10045a094). commit() retires their blobs atomically.
-    for (const value of list(update.upsert_items)) {
+    for (const value of upsertItems) {
       const item = object(value);
       check(!requiresCitation(item) || cited.has(identifier(item.id)), "Reference-only history has no citing file");
     }
-    if (changed.size || deleted.size || list(update.delete_file_ids).length)
+    if (changed.size || deleted.size || deleteFiles.length)
       next.items = next.items.filter(item => !requiresCitation(item) || cited.has(identifier(item.id)));
     const known = attachments(this.snapshot);
     const missing: Attachment[] = [];

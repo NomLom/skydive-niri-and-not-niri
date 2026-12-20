@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import type { RTCDataChannel } from "werift";
 import { Desktop, ntpNow, type Action } from "./desktop";
 import { HistorySync, RestoreRejected } from "./history-sync";
+import { emptyUpdate } from "./history-sync.fixtures";
 import { decode, encode, type Fields, type Message } from "./protocol";
 import { SkydiveSession } from "./skydive-niri";
 
@@ -152,9 +153,10 @@ test("an incomplete edit is visible to the immediately following command", async
   f.frame();
   const chunk = (index: number, data: string) => f.receive({ type: "memory.update",
     chunk: { update_id: "edit", index, count: 2, data: Buffer.from(data).toString("base64") } });
-  chunk(0, '{"update_id":"edit",');
+  const edit = JSON.stringify({ ...emptyUpdate, update_id: "edit" });
+  chunk(0, edit.slice(0, 20));
   const pending = f.commands({ type: "computer.click" });
-  chunk(1, '"base_revision":0}');
+  chunk(1, edit.slice(20));
   await pending;
   expect(f.sync.revision).toBe(1);
   expect(String(f.errors[0])).toContain("incomplete");
@@ -184,8 +186,8 @@ async function taskFixture() {
   };
   const update = (fields: Fields) => {
     const base_revision = f.sync.revision;
-    f.receive({ type: "memory.update", update: { base_revision, update_id: "u" + base_revision, next_task_id: 100,
-      upsert_tasks: [], delete_task_ids: [], upsert_files: [], delete_file_ids: [], ...fields } });
+    const update = { ...emptyUpdate, base_revision, update_id: "u" + base_revision, next_task_id: 100, ...fields };
+    f.receive({ type: "memory.update", update });
     expect(f.sync.revision).toBe(base_revision + 1);
   };
   const first = submit(52, "one", "queued"), second = submit(37, "two", "active");
@@ -258,7 +260,7 @@ test("a partial session.created cannot confirm a fresh replacement", async () =>
   const id = f.sync.history.id;
   const item = { id: "session1/window0/item000001", kind: "command", revision: 1,
     created: 1, expires_at: 4_000_000_000, task_ids: [], ciphertext: "opaque" };
-  Array.from(f.sync.handle({ type: "memory.update", update: { update_id: "u", base_revision: 0, upsert_items: [item] } }));
+  Array.from(f.sync.handle({ type: "memory.update", update: { ...emptyUpdate, upsert_items: [item] } }));
   f.bind(new HistorySync(f.db, "local", true));
   f.receive({ type: "session.created", session: { id: "s" } });
   expect(f.errors).toHaveLength(1);
@@ -273,7 +275,7 @@ test("pre-ready protocol errors preserve the requested restore downgrade", async
   f.sync.confirm();
   const item = { id: "session1/window0/item000002", kind: "command", revision: 1,
     created: 1, expires_at: 4_000_000_000, task_ids: [], ciphertext: "opaque" };
-  Array.from(f.sync.handle({ type: "memory.update", update: { update_id: "u", base_revision: 0, upsert_items: [item] } }));
+  Array.from(f.sync.handle({ type: "memory.update", update: { ...emptyUpdate, upsert_items: [item] } }));
   f.bind(new HistorySync(f.db, "local"));
   f.receive({ type: "error", error: { code: "invalid_session", message: "Unsupported field in session.history." } });
   expect(f.errors[0]).toBeInstanceOf(RestoreRejected);

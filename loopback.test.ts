@@ -3,6 +3,7 @@ import { Database } from "bun:sqlite";
 import { MediaStreamTrack, RTCPeerConnection, RTCRtpCodecParameters } from "werift";
 import { gunzipSync } from "node:zlib";
 import { HistorySync } from "./history-sync";
+import { emptyUpdate } from "./history-sync.fixtures";
 import { decode, encode, object, openChannel, requestClose, SessionState } from "./protocol";
 
 // Both endpoints are local. No external signaling, STUN, account or desktop is used.
@@ -27,7 +28,7 @@ test("negotiated WebRTC channel carries text, binary history and close", async (
   initial.confirm();
   const deferred = { id: "session1/window0/item000001", kind: "command", created: 1, revision: 1,
     expires_at: 4_000_000_000, task_ids: [], ciphertext: "x".repeat(7 * 1024 * 1024) };
-  const update = { update_id: "seed", base_revision: 0, upsert_items: [deferred] };
+  const update = { ...emptyUpdate, update_id: "seed", upsert_items: [deferred] };
   expect(decode([...initial.handle({ type: "memory.update", update })][0]!).outcome).toBe("committed");
   const sync = new HistorySync(db, "local");
   const state = new SessionState();
@@ -72,7 +73,7 @@ test("negotiated WebRTC channel carries text, binary history and close", async (
         if (message.type === "input.text.append") {
           received.send(encode({ type: "input.accepted", client_event_id: message.event_id,
             submission_id: message.submission_id, delivery: "inference_transport" }));
-          received.send(Buffer.from(encode({ type: "memory.update", update: { update_id: "u", base_revision: 1 } })));
+          received.send(Buffer.from(encode({ type: "memory.update", update: { ...emptyUpdate, base_revision: 1 } })));
         } else if (message.type === "memory.updated") {
           expect(message.outcome).toBe("committed");
           received.send(encode({ type: "memory.history.request", page_index: 0,

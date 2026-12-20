@@ -6,6 +6,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HistorySync, archivePages, historyPage, retryRestore } from "./history-sync";
+import { emptyUpdate } from "./history-sync.fixtures";
 import { decode, KiB, MiB, type Fields } from "./protocol";
 
 let db: Database;
@@ -22,27 +23,89 @@ function replies(ev: Fields, from = sync) {
   return [...from.handle(ev)].map(decode);
 }
 function apply(change: Fields, from = sync) {
-  return replies({ type: "memory.update", update: { base_revision: from.revision, update_id: "u1", ...change } }, from)[0]!;
+  const update = { ...emptyUpdate, base_revision: from.revision, next_task_id: 2, ...change };
+  return replies({ type: "memory.update", update }, from)[0]!;
 }
 function chunk(id: string, data: Buffer, index: number, count = 2) {
   return replies({ type: "memory.update", chunk: { update_id: id, index, count, data: data.toString("base64") } });
 }
-const task = { id: 1, request: "first", source: "typed", state: "active" };
+const task = { id: 1, title: "First", request: "first", source: "typed", state: "active", hidden: false, created: 1 };
 const itemFields = { id: "session1/window0/item000001", revision: 1, created: Math.floor(Date.now() / 1000),
   expires_at: 4_000_000_000, task_ids: [] };
 const item = { ...itemFields, kind: "user_text", text: "hello" };
-const file = { id: "f", revision: 1, owner_task_id: 1, ciphertext: "opaque" };
-const mutation = { base_revision: 0, update_id: "u1", upsert_tasks: [task], upsert_files: [file],
-  upsert_items: [item], next_task_id: 2 };
+const file = { id: "f", revision: 1, owner_task_id: 1, ciphertext: "opaque", referenced_task_ids: [] };
+const mutation = { ...emptyUpdate, upsert_tasks: [task], upsert_files: [file], upsert_items: [item], next_task_id: 2 };
 const blobId = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"; // SHA-256("abc")
 const readBlob = { type: "memory.attachment.request", transfer_id: "read", attachment_id: blobId };
 function withAttachment(size: number, attachmentId = blobId, id = item.id) {
-  return { upsert_files: [{ id: "cite", revision: 1, ciphertext: "opaque", referenced_item_ids: [id] }],
+  return { upsert_files: [{ ...file, id: "cite", owner_task_id: null, referenced_item_ids: [id] }],
     upsert_items: [{ ...itemFields, id, kind: "observation",
       attachments: [{ id: attachmentId, media_type: "image/jpeg", byte_count: size }] }] };
 }
 
 describe("revisioned memory", () => {
+  function rejectDirectAndChunked(update: Fields) {
+    const rejected = { outcome: "rejected", revision: 0, reason: "storage_failure" };
+    expect(replies({ type: "memory.update", update })[0]).toMatchObject(rejected);
+    const raw = Buffer.from(JSON.stringify(update));
+    expect(chunk("u1", raw.subarray(0, 20), 0)).toEqual([]);
+    expect(chunk("u1", raw.subarray(20), 1)[0]).toMatchObject(rejected);
+    expect(sync.incomplete).toBeFalse();
+  }
+
+  test("task and file operations and the task counter are required even for empty edits", () => {
+    rejectDirectAndChunked({ update_id: "u1", base_revision: 0 });
+    for (const name of ["upsert_tasks", "delete_task_ids", "upsert_files", "delete_file_ids", "next_task_id"]) {
+      for (const missing of [undefined, null]) rejectDirectAndChunked({ ...emptyUpdate, [name]: missing });
+    }
+    for (const name of ["upsert_items", "delete_item_ids", "origin_event_id"])
+      rejectDirectAndChunked({ ...emptyUpdate, [name]: 1 });
+    expect(apply({ upsert_items: null, delete_item_ids: null, origin_event_id: null }).outcome).toBe("committed");
+    expect(apply({ update_id: "u2", origin_event_id: "event" }).outcome).toBe("committed");
+  });
+
+  test("task upserts validate required fields, enums and optional metadata", () => {
+    rejectDirectAndChunked({ ...mutation, upsert_tasks: [{ id: 1 }] });
+    const write = (fields: Fields) => apply({ upsert_tasks: [{ ...task, ...fields }] });
+    for (const field of Object.keys(task))
+      expect(write({ [field]: undefined })).toMatchObject({ outcome: "rejected", revision: 0 });
+    for (const fields of [
+      { id: 1.5 }, { title: null }, { request: true }, { source: "spoken" }, { state: "dismissed" },
+      { hidden: 0 }, { created: Infinity }, { changed: "1" }, { activated: NaN }, { deactivated: -Infinity },
+      { last_accessed: false }, { reason: {} }, { submission_id: 0 }, { origin_item_id: [] },
+    ]) expect(write(fields)).toMatchObject({ outcome: "rejected", revision: 0 });
+    expect(sync.tasks).toEqual([]);
+    expect(write({ source: "spoken_summary", state: "queued", hidden: true, created: 1.25, changed: 2,
+      activated: null, deactivated: null, last_accessed: 2, reason: null, submission_id: "s", origin_item_id: item.id })
+      .outcome).toBe("committed");
+    expect(apply({ update_id: "u2", upsert_tasks: [{ ...task, state: "done" }] }).outcome).toBe("committed");
+  });
+
+  test("malformed files in direct and chunked edits never change tasks or request blobs", () => {
+    const media = withAttachment(3);
+    for (const fields of [
+      { id: "" }, { revision: 0 }, { ciphertext: undefined }, { ciphertext: "" }, { ciphertext: true },
+      { referenced_task_ids: undefined }, { referenced_task_ids: null }, { referenced_item_ids: "invalid" },
+      { owner_task_id: "1" },
+    ]) {
+      rejectDirectAndChunked({ ...mutation, ...media, upsert_files: [{ ...media.upsert_files[0], ...fields }] });
+    }
+    expect(sync.tasks).toEqual([]);
+    expect(storedState()).toMatchObject({ revision: 0, tasks: [], files: [], items: [] });
+    expect(apply({ ...mutation, upsert_files: [{ ...file, referenced_item_ids: null }],
+      upsert_items: [{ ...item, attachments: null }] }).outcome).toBe("committed");
+    expect(new HistorySync(db, "account").revision).toBe(1);
+  });
+
+  test("unmodified task and file rows from older snapshots can still be restored and retained", () => {
+    const legacy = { ...storedState(), next_task_id: 2, tasks: [{ id: 1 }], files: [{ id: "f", revision: 1 }] };
+    db.run("UPDATE sync_state SET snapshot=?", [JSON.stringify(legacy)]);
+    const resumed = new HistorySync(db, "account");
+    resumed.confirm();
+    expect(apply({ upsert_items: [item] }, resumed).outcome).toBe("committed");
+    expect(storedState()).toMatchObject({ tasks: legacy.tasks, files: legacy.files, items: [item] });
+  });
+
   test("item dates, task IDs and signed 64-bit namespaces are checked on upsert", () => {
     for (const fields of [
       { created: undefined }, { created: NaN }, { created: -Infinity }, { expires_at: undefined },
@@ -133,7 +196,7 @@ describe("revisioned memory", () => {
     const reordered = { nested: [{ b: 2, a: 1 }, { c: 3 }], constructor: 2, ["__proto__"]: "first" };
     const retry = (fields: Fields) => replies({ type: "memory.update", update: {
       next_task_id: 2, upsert_items: [item], upsert_files: [file], upsert_tasks: [{ metadata: fields, ...task }],
-      update_id: "u1", base_revision: 0,
+      delete_file_ids: [], delete_task_ids: [], update_id: "u1", base_revision: 0,
     } }, resumed)[0]!;
     expect(retry(reordered)).toMatchObject({ outcome: "committed", revision: 1 });
     expect(retry({ ...reordered, ["__proto__"]: "second" }).reason).toBe("revision_conflict");
@@ -141,7 +204,7 @@ describe("revisioned memory", () => {
   });
 
   test("confirmation migrates a legacy receipt and prunes expired text without losing replay detection", () => {
-    const update = { base_revision: 0, update_id: "legacy",
+    const update = { ...emptyUpdate, update_id: "legacy",
       upsert_items: [{ ...item, text: "expired plaintext", expires_at: item.created }] };
     expect(apply(update).outcome).toBe("committed");
     db.exec("ALTER TABLE sync_state DROP COLUMN last_digest");
@@ -552,7 +615,7 @@ test("removing the final citation retires the item and blob atomically for froze
   saveBlob();
   const resumed = new HistorySync(db, "account");
   resumed.confirm();
-  const edit = { update_id: "u2", upsert_files: [{ id: "cite", revision: 2, ciphertext: "new" }] };
+  const edit = { update_id: "u2", upsert_files: [{ ...file, id: "cite", owner_task_id: null, revision: 2, ciphertext: "new" }] };
   db.exec("CREATE TRIGGER broken BEFORE DELETE ON sync_attachments BEGIN SELECT RAISE(ABORT,'test'); END;");
   expect(apply(edit, resumed)).toMatchObject({ outcome: "rejected", revision: 1 });
   expect(storedState().items).toHaveLength(1);
