@@ -244,13 +244,17 @@ test("hangup stops capture, closing the session before another command can run",
   expect(f.errors).toEqual([]);
 });
 
-async function taskFixture() {
+async function taskFixture(activeSource: "typed" | "spoken_summary" = "typed") {
   const f = await fixture();
-  const submit = (id: number, title: string, state: string) => {
-    f.session.sendText(title);
-    const m = f.sent.at(-1)!;
-    f.accept(m);
-    return { id, title, state, request: title, source: "typed", hidden: false, created: 1, submission_id: m.submission_id };
+  const submit = (id: number, title: string, state: string, source = "typed") => {
+    let submission_id;
+    if (source === "typed") {
+      f.session.sendText(title);
+      const m = f.sent.at(-1)!;
+      f.accept(m);
+      submission_id = m.submission_id;
+    }
+    return { id, title, state, request: title, source, hidden: false, created: 1, submission_id };
   };
   const update = (fields: Fields) => {
     const base_revision = f.sync.revision;
@@ -258,7 +262,7 @@ async function taskFixture() {
     f.receive({ type: "memory.update", update });
     expect(f.sync.revision).toBe(base_revision + 1);
   };
-  const first = submit(52, "one", "queued"), second = submit(37, "two", "active");
+  const first = submit(52, "one", "queued"), second = submit(37, "two", "active", activeSource);
   update({ upsert_tasks: [first, second] });
   const addItem = () => update({ upsert_items: [{ id: "session1/window0/item000001", kind: "command",
     revision: 1, created: 1, expires_at: 4_000_000_000, task_ids: [], ciphertext: "opaque" }] });
@@ -314,6 +318,20 @@ test("queued activation and stop share a selection without replacing a newer act
   expect(f.title()).toBe("new selection");
   await f.commands({ type: "computer.finish" });
   expect(await turn).toBe("finish");
+  expect(f.errors).toEqual([]);
+});
+
+test("an omitted submission ID becoming null keeps the queued activation across a spoken task rename", async () => {
+  const f = await taskFixture("spoken_summary");
+  expect(f.sync.tasks[1]).not.toHaveProperty("submission_id");
+  const activate = f.commands({ type: "computer.task.activate", task_id: f.first.id });
+  f.update({ upsert_tasks: [{ ...f.second, title: "renamed", submission_id: null }] });
+  expect(f.sync.tasks[1]?.submission_id).toBeNull();
+  expect(f.title()).toBe("renamed");
+  await activate;
+  expect(f.title()).toBe("one");
+  await f.commands({ type: "computer.stop" });
+  expect(f.tasks()).toEqual([["one", "done"]]);
   expect(f.errors).toEqual([]);
 });
 

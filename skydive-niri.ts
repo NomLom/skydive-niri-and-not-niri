@@ -863,14 +863,16 @@ export class SkydiveSession {
       const old = this.tasks.get(row.id);
       // Title edits keep the mapping. Reusing an ID after deletion, a state
       // change or reassignment must not revive an earlier activation.
-      const same = old && old.row.state === row.state && old.row.submission_id === row.submission_id;
+      const same = old && old.row.state === row.state &&
+        (old.row.submission_id ?? null) === (row.submission_id ?? null);
       tasks.set(row.id, old?.row === row ? old : { row, sinceRevision: same ? old.sinceRevision : revision });
     }
     this.tasks = tasks;
-    const active = rows.find(task => task.state === "active");
+    const activeRow = rows.find(task => task.state === "active");
+    const active = activeRow && tasks.get(activeRow.id);
     const prior = previous?.find(task => task.state === "active");
-    if (!previous || (active && (active.id !== prior?.id || active.submission_id !== prior?.submission_id))) {
-      this.selectTask(active && tasks.get(active.id));
+    if (!previous || (active && (active.row.id !== prior?.id || active.sinceRevision === revision))) {
+      this.selectTask(active);
     } else if (shown !== this.selection.remote?.row) {
       this.refreshTask();
     }
