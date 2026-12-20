@@ -1,7 +1,23 @@
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
+#include "commands.h"
 #include "drawing.h"
+
+static void test_confirmation(void) {
+    char line[300] = "confirm_hex 48 18 5000 ";
+    char expected[129] = "";
+    for (int i = 0; i < 32; ++i) {
+        strcat(line, "f0909080");
+        strcat(expected, "𐐀");
+    }
+    char action[MAX_CONFIRMATION_BYTES + 1];
+    int x, y, ms;
+    assert(parse_confirm_hex(line, &x, &y, &ms, action));
+    assert(x == 48 && y == 18 && ms == 5000);
+    assert(strcmp(action, expected) == 0);
+    assert(!parse_confirm_hex("confirm_hex 48 18 5000 ", &x, &y, &ms, action));
+}
 
 static uint32_t pixel(int x, int y) {
     cairo_surface_flush(drawing_layer);
@@ -10,6 +26,7 @@ static uint32_t pixel(int x, int y) {
 }
 
 int main(void) {
+    test_confirmation();
     assert(scene_render("{\"width\":100,\"height\":100,\"canvases\":[],\"shapes\":["
         "{\"kind\":\"fill\",\"points\":[{\"x\":10,\"y\":10},{\"x\":40,\"y\":40}],\"fill\":\"#ff0000\"},"
         "{\"kind\":\"eraser\",\"points\":[{\"x\":20,\"y\":15},{\"x\":20,\"y\":30}],\"width\":4},"
@@ -34,5 +51,5 @@ int main(void) {
     assert(scene_render("{\"width\":100,\"height\":100,\"shapes\":[],\"canvases\":[]}", 100, 100));
     assert(pixel(25, 25) == 0);
     cairo_surface_destroy(drawing_layer);
-    puts("Drawing pixels, scaling, eraser, text, canvas clipping and clear passed");
+    puts("Confirmation labels, drawing pixels, scaling, eraser, text, canvas clipping and clear passed");
 }

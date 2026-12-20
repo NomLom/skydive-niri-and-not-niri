@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "../overlay/pointer_sprite.h"
+#include "commands.h"
 
 #include <cairo.h>
 #include <pango/pangocairo.h>
@@ -128,7 +129,7 @@ static int g_mic_on = 1;
 static char g_input_buf[256] = "";
 static size_t g_input_len = 0;
 static char g_task_title[256] = "";
-static char g_confirm_action[32 * 4 + 1] = "";  /* Up to 32 Unicode scalars in UTF-8, plus NUL */
+static char g_confirm_action[MAX_CONFIRMATION_BYTES + 1] = "";
 static double g_confirm_x = 1260.0, g_confirm_y = 420.0;
 static double g_confirm_rem = 0.0;
 static double g_confirm_total = 5.0;
@@ -146,23 +147,6 @@ static double g_confirm_anim = 0.0;
 
 static int pt_in(double x, double y, Rect r) {
     return r.w > 0 && r.h > 0 && x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
-}
-
-static int hex_val(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
-static size_t decode_hex(const char *hex, unsigned char *out, size_t max_out) {
-    size_t hlen = strlen(hex), dlen = 0;
-    for (size_t i = 0; i + 1 < hlen && dlen < max_out; i += 2) {
-        int a = hex_val(hex[i]), b = hex_val(hex[i + 1]);
-        if (a < 0 || b < 0) break;
-        out[dlen++] = (unsigned char)((a << 4) | b);
-    }
-    return dlen;
 }
 
 static void print_hex_line(const char *prefix, const char *s) {
@@ -1012,17 +996,12 @@ static void handle_stdin_line(const char *line) {
         }
     } else if (strcmp(line, "ink_clear") == 0) {
         ink_clear_all();
-    } else if (strncmp(line, "confirm_hex ", 12) == 0) {
-        char hex[257];
-        if (sscanf(line + 12, "%d %d %d %256s", &nx, &ny, &ms, hex) == 4) {
-            size_t n = decode_hex(hex, (unsigned char *)g_confirm_action, sizeof(g_confirm_action) - 1);
-            g_confirm_action[n] = '\0';
-            g_confirm_x = nx;
-            g_confirm_y = ny;
-            g_confirm_total = ms > 0 ? ms / 1000.0 : 5.0;
-            g_confirm_rem = g_confirm_total;
-            trigger_phase(STATE_CONFIRM);
-        }
+    } else if (parse_confirm_hex(line, &nx, &ny, &ms, g_confirm_action)) {
+        g_confirm_x = nx;
+        g_confirm_y = ny;
+        g_confirm_total = ms > 0 ? ms / 1000.0 : 5.0;
+        g_confirm_rem = g_confirm_total;
+        trigger_phase(STATE_CONFIRM);
     } else if (strcmp(line, "confirm_cancel") == 0) {
         if (g_phase == STATE_CONFIRM) g_phase = STATE_LISTENING;
     } else if (strncmp(line, "type_hex ", 9) == 0) {

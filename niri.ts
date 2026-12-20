@@ -3,7 +3,8 @@ import { userInfo } from "node:os";
 import { join } from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
-import { type Action, type Backends, type Display, type InputBackend, type OverlayBackend, type CaptureBackend, ntpNow } from "./desktop";
+import { type Action, type Backends, type Display, type InputBackend, type OverlayBackend, type CaptureBackend,
+  MAX_CONFIRMATION_SCALARS, ntpNow } from "./desktop";
 import { type Point, type Scene } from "./drawing";
 import { check } from "./protocol";
 
@@ -208,7 +209,7 @@ class WaylandOverlay implements OverlayBackend {
   }
   async confirm(x: number, y: number, ms: number, action: string, signal: AbortSignal) {
     const hex = Buffer.from(action).toString("hex");
-    check(hex.length <= 32 * 4 * 2, "Confirmation too long for UI");
+    check(hex.length <= MAX_CONFIRMATION_SCALARS * 4 * 2, "Confirmation too long for UI");
     const duration = Math.max(1, Math.round(ms));
     const reply = await this.request("confirm", `confirm_hex ${x} ${y} ${duration} ${hex}`, duration + 1000, signal);
     if (reply === "ui_confirm_ok" || reply === "ui_confirm_elapsed") {
