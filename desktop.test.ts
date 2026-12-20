@@ -172,6 +172,24 @@ test("an overlapping denial skips the waiting click and leaves the other check p
   expect(f.reports[1]).toMatchObject({ id: "second", status: "succeeded" });
 });
 
+const safetyResult = (outcome: string) =>
+  outcome === "allowed" ? { status: "succeeded" } : { status: "skipped", code: "safety_blocked" };
+
+test.each(["begin", "delta"])("a split click keeps the safety decision between %s and ready", async op => {
+  for (const outcome of ["allowed", "blocked"]) {
+    const f = await fixture();
+    await f.frame();
+    f.state.safety({ type: "computer.safety.started", check_id: "a" });
+    void f.enqueue({ op, command_id: "split", command_type: "computer.click" });
+    f.state.safety({ type: "computer.safety.finished", check_id: "a", outcome });
+    await f.enqueue(ready("split", "click"));
+    expect(f.reports).toMatchObject([{ id: "split", ...safetyResult(outcome) }]);
+    expect(f.actions).toHaveLength(outcome === "allowed" ? 1 : 0);
+    await f.enqueue(ready("next", "click"));
+    expect(f.reports[1]).toMatchObject({ id: "next", status: "succeeded" });
+  }
+});
+
 async function queueBehindRelease() {
   const f = await fixture();
   await f.frame();
@@ -210,6 +228,12 @@ test("a denial during queue wait suppresses the queued preview and click but not
   }
 });
 
+function expectCanvasResults(f: Awaited<ReturnType<typeof fixture>>, start: number, outcome: string) {
+  const expected = safetyResult(outcome);
+  expect(f.reports.slice(start)).toMatchObject([{ id: "list", ...expected }, { id: "clear", ...expected }]);
+  expect(f.scenes).toHaveLength(outcome === "allowed" ? 1 : 0);
+}
+
 test("a safety-blocked review stops dependent clicks but later canvas commands wait for their own checks", async () => {
   for (const outcome of ["allowed", "blocked"]) {
     const f = await queueBehindRelease();
@@ -234,9 +258,7 @@ test("a safety-blocked review stops dependent clicks but later canvas commands w
     ]);
     f.state.safety({ type: "computer.safety.finished", check_id: "a", outcome });
     await clear;
-    const expected = outcome === "allowed" ? { status: "succeeded" } : { status: "skipped", code: "safety_blocked" };
-    expect(f.reports.slice(4)).toMatchObject([{ id: "list", ...expected }, { id: "clear", ...expected }]);
-    expect(f.scenes).toHaveLength(outcome === "allowed" ? 1 : 0);
+    expectCanvasResults(f, 4, outcome);
   }
 });
 
@@ -248,24 +270,27 @@ async function splitAcrossBlockedReview(...updates: Fields[]) {
   f.state.safety({ type: "computer.safety.finished", check_id: "b", outcome: "blocked" });
   void f.enqueue(...updates);
   await review;
+  expect(f.reports).toMatchObject([{ id: "review", status: "skipped", code: "safety_blocked" }]);
   return f;
 }
 
-test("split canvas commands wait for the remaining check after a blocked review", async () => {
+test.each(["before", "after"])("split canvas commands honor a check that finishes %s ready", async when => {
   for (const outcome of ["allowed", "blocked"]) {
     const f = await splitAcrossBlockedReview(
       { op: "begin", command_id: "list", command_type: "computer.canvas.list" },
       { op: "begin", command_id: "clear", preview: { at: [1, 2], text: "draft" } },
       { op: "delta", command_id: "clear", append: "!" });
+    const finish = () => f.state.safety({ type: "computer.safety.finished", check_id: "a", outcome });
+    if (when === "before") finish();
     void f.enqueue(ready("list", "canvas.list"));
     const clear = f.enqueue(ready("clear", "annotations.clear"));
-    await nextTurn();
-    expect(f.reports).toMatchObject([{ id: "review", status: "skipped", code: "safety_blocked" }]);
-    f.state.safety({ type: "computer.safety.finished", check_id: "a", outcome });
+    if (when === "after") {
+      await nextTurn();
+      expect(f.reports).toHaveLength(1);
+      finish();
+    }
     await clear;
-    const expected = outcome === "allowed" ? { status: "succeeded" } : { status: "skipped", code: "safety_blocked" };
-    expect(f.reports.slice(1)).toMatchObject([{ id: "list", ...expected }, { id: "clear", ...expected }]);
-    expect(f.scenes).toHaveLength(outcome === "allowed" ? 1 : 0);
+    expectCanvasResults(f, 1, outcome);
   }
 });
 

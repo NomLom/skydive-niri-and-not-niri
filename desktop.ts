@@ -288,8 +288,8 @@ async function waitForSafety(signal: AbortSignal, gate: Promise<boolean>) {
   } finally { signal.removeEventListener("abort", abort); }
 }
 
-// All effects are serialized, but cancellation bypasses the queue. Each batch
-// retains the safety checks and elapsed-time credit it had on receipt.
+// All effects are serialized, but cancellation bypasses the queue. Each
+// command tracks safety from its first update and timing from its ready batch.
 export class CommandQueue {
   private queue = Promise.resolve();
   private stamps = new Map<string, unknown>();
@@ -301,7 +301,6 @@ export class CommandQueue {
     const updates = this.state.batch(message, incomplete);
     const waiting = this.state.awaitingContext;
     const received = performance.now();
-    const denials = this.state.safetyDenials;
     const report = this.batchReporter();
     this.queue = this.queue.then(async () => {
       let skipReason: string | undefined;
@@ -328,9 +327,9 @@ export class CommandQueue {
         const skip = skipReason && (!cmd || !cleanupCommands.has(commandType(cmd)));
         // A check can start and finish entirely behind another command, or
         // a new one can start before the queue resumes from the last gate.
-        let allowed = denials === this.state.safetyDenials;
+        let allowed = !this.state.safetyDenied(id);
         while (!skip && !signal.aborted && allowed && this.state.safetyPending) {
-          allowed = await waitForSafety(signal, this.state.permission()) && denials === this.state.safetyDenials;
+          allowed = await waitForSafety(signal, this.state.permission()) && !this.state.safetyDenied(id);
         }
         if (!cmd) {
           if (!skip && allowed && !signal.aborted) {

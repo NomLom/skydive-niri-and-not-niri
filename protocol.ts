@@ -91,6 +91,7 @@ type PendingCommand = {
   controller: AbortController;
   type: string;
   turn: number;
+  denialsAtStart: number;
   readyOrder?: number;
   blockedByReview?: boolean;
 };
@@ -230,7 +231,7 @@ export class SessionState {
       if (pending?.readyOrder != null || this.terminal.has(id) || !this.active(id)) continue;
       const command = u.op === "ready" ? object(u.command) : undefined;
       const type = String(command?.type ?? u.command_type ?? "").replace(/^computer\./, "");
-      const entry = pending ?? { controller: new AbortController(), type, turn: this.turn };
+      const entry = pending ?? { controller: new AbortController(), type, turn: this.turn, denialsAtStart: this.denials };
       if (type) entry.type = type;
       if (command) {
         entry.readyOrder = this.nextReady++;
@@ -250,7 +251,7 @@ export class SessionState {
   finish(id: string) { this.pending.delete(id); }
   interrupt(reason: string, fromReady = 0) {
     // A safety denial prevented the prompt from opening. Independent ready
-    // commands still check for denials since their own batch arrived.
+    // commands still check for denials since their first update arrived.
     const exempt = reason === "safety_blocked" ? contextIndependentCommands : cleanupCommands;
     for (const entry of this.pending.values()) {
       if (entry.readyOrder != null && entry.readyOrder < fromReady) continue;
@@ -265,7 +266,7 @@ export class SessionState {
     }
   }
 
-  get safetyDenials() { return this.denials; }
+  safetyDenied(id: string) { return this.pending.get(id)?.denialsAtStart !== this.denials; }
   get safetyPending() { return this.safetyChecks.size > 0; }
 
   safety(message: Message) {
