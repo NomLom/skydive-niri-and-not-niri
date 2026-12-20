@@ -1,0 +1,179 @@
+import { afterEach, expect, test } from "bun:test";
+import type { RTCDataChannel } from "werift";
+import { Desktop, ntpNow, type Action } from "./desktop";
+import { HistorySync, RestoreRejected } from "./history-sync";
+import { decode, encode, type Fields, type Message } from "./protocol";
+import { SkydiveSession } from "./skydive-niri";
+
+const sessions: SkydiveSession[] = [];
+afterEach(async () => {
+  for (const session of sessions.splice(0)) {
+    await session.close();
+    session.history.db.close();
+  }
+});
+
+// Exercise the client's actual channel callbacks without signaling or real I/O.
+async function fixture(start = true) {
+  const sent: Message[] = [], errors: unknown[] = [], actions: Action[] = [];
+  let listener: (data: string) => void;
+  let stopped = false, title: string | null = null;
+  const dc = {
+    readyState: "open", bufferedAmount: 0,
+    onMessage: { subscribe(fn: typeof listener) { listener = fn; } },
+    send(data: string) { sent.push(decode(data)); },
+  } as unknown as RTCDataChannel;
+  const size = { width: 320, height: 240 };
+  const desktop = new Desktop({
+    input: { isolated: false, heldModifiers: [], async perform(a) { actions.push(a); }, async release() {} },
+    capture: { async open() { return { name: "test", picture: size, logical: size }; },
+      async capture() { throw Error("unexpected capture"); }, close() { stopped = true; } },
+    overlay: { drawing: true, confirmation: true, angle() {}, async start() {}, stop() {}, setMicState() {},
+      setTask(t) { title = t; }, async render() {}, async confirm() { return "continued"; } },
+  });
+  await desktop.open(new AbortController().signal, () => {});
+  const session = new SkydiveSession(desktop, ":memory:");
+  sessions.push(session);
+  const state = session["state"];
+  const db = session.history.db;
+  const sync = new HistorySync(db, "local");
+  const ready = Promise.withResolvers<void>();
+  session["dc"] = dc;
+  const bind = (s: HistorySync) => session["bindChannel"](dc, state, s, "pagedTasks", ready, e => errors.push(e));
+  bind(sync);
+  state.answer({ session: { id: "s" }, transport: { type: "webrtc", sdp: "test" } });
+  const receive = (message: Fields) => listener(encode(message));
+  if (start) {
+    receive({ type: "session.created", session: { id: "s", history: sync.bootstrap().history, state_revision: 0 } });
+    await ready.promise;
+  }
+  let seq = 0;
+  const batch = (stamp: number | undefined, ...commands: Fields[]) => {
+    const queue = session["commands"]!;
+    receive({ type: "computer.commands", batch_seq: ++seq, input_video_capture_ntp_ms: stamp,
+      updates: commands.map((command, i) => ({ op: "ready", command, command_id: seq + "-" + i })) });
+    return queue.drain();
+  };
+  const commands = (...commands: Fields[]) => batch(undefined, ...commands);
+  const accept = (message: Message) => receive({ type: "input.accepted", client_event_id: message.event_id,
+    submission_id: message.submission_id, delivery: "inference_transport" });
+  const frame = (stamp = ntpNow()) => {
+    desktop.frames.sent(desktop.frames.generation, stamp, stamp);
+    return stamp;
+  };
+  return { session, state, sync, db, sent, receive, commands, batch, frame, accept, actions, errors, bind,
+    title: () => title, stopped: () => stopped };
+}
+
+test("output and review receipts keep the session open and release only reviewed actions", async () => {
+  const f = await fixture();
+  f.frame();
+  await f.commands({ type: "computer.canvas.list" });
+  f.accept(f.sent.at(-1)!);
+  await f.commands({ type: "computer.confirm", action: "Continue?" }, { type: "computer.click" });
+  const [review, skipped] = f.sent.slice(-2);
+  expect(review?.results).toMatchObject([{ status: "succeeded", output: { review: "continued" } }]);
+  expect(skipped?.results).toMatchObject([{ status: "skipped", code: "stale_context" }]);
+  f.accept(skipped!);
+  expect(f.state.awaitingContext).toBeTrue();
+  f.accept(review!);
+  await f.commands({ type: "computer.click" });
+  expect(f.actions).toHaveLength(1);
+  expect(f.state.ready).toBeTrue();
+  expect(f.errors).toEqual([]);
+});
+
+test("user receipt invalidates frames sent between submit and acknowledgment", async () => {
+  const f = await fixture();
+  f.session.sendText("test");
+  const message = f.sent[0]!;
+  const stamp = f.frame();
+  const click = { type: "computer.click" };
+  await f.batch(stamp, click);
+  expect(f.actions).toEqual([]);
+  f.accept(message);
+  await f.batch(stamp, click);
+  expect(f.actions).toEqual([]);
+  expect(f.state.awaitingContext).toBeFalse();
+  await f.batch(f.frame(stamp + 100), click);
+  expect(f.actions).toHaveLength(1);
+  expect(f.errors).toEqual([]);
+});
+
+test("an incomplete edit is visible to the immediately following command", async () => {
+  const f = await fixture();
+  f.frame();
+  const chunk = (index: number, data: string) => f.receive({ type: "memory.update",
+    chunk: { update_id: "edit", index, count: 2, data: Buffer.from(data).toString("base64") } });
+  chunk(0, '{"update_id":"edit",');
+  const pending = f.commands({ type: "computer.click" });
+  chunk(1, '"base_revision":0}');
+  await pending;
+  expect(f.sync.revision).toBe(1);
+  expect(String(f.errors[0])).toContain("incomplete");
+  expect(f.actions).toEqual([]);
+});
+
+test("hangup stops capture, closing the session before another command can run", async () => {
+  const f = await fixture();
+  await f.commands({ type: "computer.hangup" });
+  expect(f.sent.at(-1)?.results).toMatchObject([{ status: "skipped", code: "stale_context" }]);
+  f.frame();
+  await f.commands({ type: "computer.hangup" }, { type: "computer.click" });
+  expect(f.sent.at(-1)?.results).toMatchObject([{ status: "succeeded" }]);
+  expect(f.stopped()).toBeTrue();
+  expect(f.session.connected).toBeFalse();
+  expect(f.actions).toEqual([]);
+  expect(f.errors).toEqual([]);
+});
+
+test("remote task commands follow submission IDs even after acceptance", async () => {
+  const f = await fixture();
+  const submit = (title: string) => {
+    f.session.sendText(title);
+    const m = f.sent.at(-1)!;
+    f.accept(m);
+    return m.submission_id;
+  };
+  const first = submit("one"), second = submit("two");
+  const tasks = () => f.session.history.listTasks().map(row => [row.request, row.state]);
+  await f.commands({ type: "computer.task.finish", task_id: 731 });
+  expect(tasks()).toEqual([["two", "active"], ["one", "active"]]);
+  f.receive({ type: "memory.update", update: { base_revision: 0, update_id: "u1", next_task_id: 100,
+    upsert_tasks: [{ id: 52, title: "one", submission_id: first, state: "queued" },
+      { id: 37, title: "two", submission_id: second, state: "active" }] } });
+  await f.commands({ type: "computer.task.activate", task_id: 52 });
+  expect(f.title()).toBe("one");
+  await f.commands({ type: "computer.task.dismiss", task_id: 37 });
+  expect(f.title()).toBe("one");
+  await f.commands({ type: "computer.task.finish", task_id: 52 });
+  expect(f.title()).toBeNull();
+  expect(tasks()).toEqual([["two", "dismissed"], ["one", "done"]]);
+  expect(f.errors).toEqual([]);
+});
+
+test("a partial session.created cannot confirm a fresh replacement", async () => {
+  const f = await fixture(false);
+  f.sync.confirm();
+  const id = f.sync.history.id;
+  const item = { id: "session1/window0/item000001", kind: "command", revision: 1 };
+  Array.from(f.sync.handle({ type: "memory.update", update: { update_id: "u", base_revision: 0, upsert_items: [item] } }));
+  f.bind(new HistorySync(f.db, "local", true));
+  f.receive({ type: "session.created", session: { id: "s" } });
+  expect(f.errors).toHaveLength(1);
+  expect(f.state.ready).toBeFalse();
+  const persisted = new HistorySync(f.db, "local");
+  expect(persisted.history.id).toBe(id);
+  expect(persisted.revision).toBe(1);
+});
+
+test("pre-ready protocol errors preserve the requested restore downgrade", async () => {
+  const f = await fixture(false);
+  f.sync.confirm();
+  const item = { id: "session1/window0/item000002", kind: "command", revision: 1 };
+  Array.from(f.sync.handle({ type: "memory.update", update: { update_id: "u", base_revision: 0, upsert_items: [item] } }));
+  f.bind(new HistorySync(f.db, "local"));
+  f.receive({ type: "error", error: { code: "invalid_session", message: "Unsupported field in session.history." } });
+  expect(f.errors[0]).toBeInstanceOf(RestoreRejected);
+  expect(f.errors[0]).toMatchObject({ mode: "paged" });
+});

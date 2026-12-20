@@ -45,16 +45,20 @@ The client opens a negotiated, ordered DataChannel with ID 0. It checks the answ
 `session.created` before starting desktop capture. Disconnecting cancels queued work,
 stops media and gives the peer up to one second to acknowledge `session.close`.
 
-The client resumes the last confirmed history for the current account ID. When the
-ID is unavailable, it starts a separate history for each connection. Use `/new`
-or `--new` to recover if the server no longer recognizes a history. A new history
-replaces the previous synchronized snapshot and attachments for that account
-only when startup succeeds. The existing `/tasks` and `/history` logs remain separate.
+The client resumes the last confirmed history for the current account ID. After
+eight idle hours it starts a new session ID and retains synchronized data. The
+first connection after upgrading a database without an activity timestamp resumes
+the saved session. Without an account ID each connection has a separate history.
+Use `/new` or `--new` to recover if the server no longer recognizes a history.
+A new history replaces the previous synchronized snapshot and attachments for that
+account only after the server confirms the offered revision and history.
 
 The local SQLite file also stores the synchronized task, file and item records,
 and any attachment bytes the server supplies. Treat it as private data. During
 restore the client can send these records and attachments back to the service.
-The client does not include the legacy REPL logs in these transfers.
+Only attachments cited by files in the restore snapshot are available for retrieval.
+On successful startup, the client prunes unreferenced expired items, including
+conversation text at least 30 days old. The legacy REPL logs stay local.
 
 A `memory.updated` success requires a committed SQLite transaction. Missing attachment
 chunks block the update until received, rejected, or inactive for 30 seconds.
@@ -62,7 +66,9 @@ The client rejects conflicting revisions and keeps a frozen restore view while n
 updates commit. A 7 MiB budget limits the inline snapshot. Larger histories can
 defer task rows, file folders and history items. History pages normally fit in
 256 KiB. An indivisible record or folder may occupy a larger page. A request for
-page zero with `gzip-binary-v1` starts a sequence of compressed pages.
+page zero with `gzip-binary-v1` streams the deferred pages. Fully inline restores
+have no page zero. The client can retry recognized unsupported-field errors with
+a reduced offer and use a checkpoint when task metadata exceeds the budget.
 
 ## Desktop control
 
@@ -85,7 +91,7 @@ interoperability details.
 ```bash
 bun run typecheck
 bun run test:ui
-bun test protocol.test.ts desktop.test.ts history-sync.test.ts
+bun test protocol.test.ts desktop.test.ts history-sync.test.ts session.test.ts
 bun test loopback.test.ts
 ```
 

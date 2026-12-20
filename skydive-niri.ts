@@ -7,7 +7,7 @@ import * as readline from "node:readline/promises";
 import { Database } from "bun:sqlite";
 import { CommandQueue, Desktop, commandType, controlLevel, ntpNow, type CommandResult } from "./desktop";
 import { niriBackends } from "./niri";
-import { HistorySync, type Frame } from "./history-sync";
+import { HistorySync, RestoreRejected, retryRestore, type RestoreMode, type Frame } from "./history-sync";
 import { check, decode, encode, event, identifier, object, offerBody, openChannel, requestClose, selectedDot, SessionState,
   type Fields, type Message } from "./protocol";
 import {
@@ -40,9 +40,13 @@ class HistoryStore {
         state TEXT NOT NULL,
         created REAL NOT NULL,
         activated REAL,
-        deactivated REAL
+        deactivated REAL,
+        submission_id TEXT
       )
     `);
+    if (!this.db.query("SELECT 1 FROM pragma_table_info('tasks') WHERE name='submission_id'").get())
+      this.db.exec("ALTER TABLE tasks ADD COLUMN submission_id TEXT");
+    this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS local_submissions ON tasks(submission_id)");
     this.db.run(`
       CREATE TABLE IF NOT EXISTS history_items (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -55,14 +59,24 @@ class HistoryStore {
     `);
   }
 
-  createTask(sessionId: string, request: string, source: "text" | "spoken_summary" = "text"): number {
+  createTask(sessionId: string, request: string, submissionId: string): number {
     const now = Date.now() / 1000;
     const res = this.db
       .query(
-        "INSERT INTO tasks (session_id, request, source, state, created, activated) VALUES (?, ?, ?, 'active', ?, ?)"
+        "INSERT INTO tasks (session_id, request, submission_id, source, state, created, activated) VALUES (?, ?, ?, 'text', 'active', ?, ?)"
       )
-      .run(sessionId, request, source, now, now);
+      .run(sessionId, request, submissionId, now, now);
     return Number(res.lastInsertRowid);
+  }
+
+  localTask(submission: unknown) {
+    if (typeof submission !== "string") return null;
+    return this.db.query<{ id: number }, [string]>("SELECT id FROM tasks WHERE submission_id=?")
+      .get(submission)?.id ?? null;
+  }
+
+  activateTask(taskId: number) {
+    this.db.run("UPDATE tasks SET state='active',activated=?,deactivated=NULL WHERE id=?", [Date.now() / 1000, taskId]);
   }
 
   finishTask(taskId: number, state: "done" | "dismissed" = "done") {
@@ -493,7 +507,7 @@ class MicStreamer {
   }
 }
 
-class SkydiveSession {
+export class SkydiveSession {
   private pc: RTCPeerConnection | null = null;
   private dc: RTCDataChannel | null = null;
   private rtpSender: H264RtpSender | null = null;
@@ -501,17 +515,19 @@ class SkydiveSession {
   private audioSsrc = 0;
   private audioPlayer = new AudioPlayer();
   private micStreamer = new MicStreamer();
-  public history = new HistoryStore();
+  readonly history: HistoryStore;
   private sessionId = "unknown";
   private currentTaskId: number | null = null;
   private state = new SessionState();
   private opening?: AbortController;
   private closing?: Promise<void>;
   private audioPayloadType?: number;
-  private taskBySubmission = new Map<string, number>();
+  private activeRemoteId?: number;
   private newHistory = false;
   private commands?: CommandQueue;
-  constructor(private readonly desktop: Desktop) {}
+  constructor(private readonly desktop: Desktop, dbPath?: string) {
+    this.history = new HistoryStore(dbPath);
+  }
   private historyTimer?: ReturnType<typeof setTimeout>;
   private sync?: HistorySync;
 
@@ -538,22 +554,28 @@ class SkydiveSession {
     if (this.closing) await this.closing;
     if (this.connected) return;
     check(!this.opening, "Connection already in progress");
-    const controller = new AbortController();
-    this.opening = controller;
-    const state = this.state = new SessionState();
-    try {
-      await this.open(enableMic, state, controller.signal);
-    } catch (error) {
-      if (this.state === state) await this.close("connection failed");
-      throw error;
-    } finally {
-      if (this.opening === controller) this.opening = undefined;
+    let mode: RestoreMode = "pagedTasks";
+    for (;;) {
+      const controller = new AbortController();
+      this.opening = controller;
+      const state = this.state = new SessionState();
+      try {
+        await this.open(enableMic, state, controller.signal, mode);
+        return;
+      } catch (error) {
+        if (this.state === state) await this.close("connection failed", false);
+        if (!(error instanceof RestoreRejected)) throw error;
+        mode = error.mode;
+        console.warn(`[history] Retrying restore with ${mode}`);
+      } finally {
+        if (this.opening === controller) this.opening = undefined;
+      }
     }
   }
 
-  private async open(enableMic: boolean, state: SessionState, signal: AbortSignal) {
+  private async open(enableMic: boolean, state: SessionState, signal: AbortSignal, mode: RestoreMode) {
     const { accessToken, accountId } = loadCodexAuth();
-    const sync = new HistorySync(this.history.db, accountId || crypto.randomUUID(), this.newHistory);
+    const sync = new HistorySync(this.history.db, accountId || crypto.randomUUID(), this.newHistory, mode);
     const display = await this.desktop.open(signal, () => {
       if (this.state === state) this.interrupt();
     });
@@ -654,7 +676,8 @@ class SkydiveSession {
     const fail = (error: unknown) => {
       if (this.dc !== dc) return;
       const message = error instanceof Error ? error.message : String(error);
-      ready.reject(new Error(message));
+      ready.reject(error instanceof Error ? error : new Error(message));
+      if (error instanceof RestoreRejected) return; // connect closes the attempt before retrying
       console.error("[session]", message);
       void this.close(message, false);
     };
@@ -665,80 +688,7 @@ class SkydiveSession {
     pc.connectionStateChange.subscribe(status => {
       if (status === "failed" || status === "closed") fail(`WebRTC ${status}`);
     });
-    this.commands = new CommandQueue(state, this.desktop,
-      (id, command, result) => this.report(id, command, result), fail);
-    let historyQueue = Promise.resolve();
-    dc.onMessage.subscribe(data => {
-      if (this.dc !== dc) return;
-      try {
-        const message = decode(data);
-        if (message.type === "session.closed") {
-          const reason = `session.closed (${message.reason ?? "unknown"})`;
-          if (!state.ready) ready.reject(new Error(reason));
-          void this.close(reason, false);
-          return;
-        }
-        if (message.type === "error") {
-          const submission = state.rejectInput(message);
-          if (submission) {
-            const task = this.taskBySubmission.get(submission);
-            if (task != null) this.history.finishTask(task, "dismissed");
-            if (task === this.currentTaskId) this.currentTaskId = null;
-            this.taskBySubmission.delete(submission);
-          }
-          const reason = String(object(message.error).message ?? "Server error");
-          if (!state.ready) return fail(reason);
-          console.error("[server]", reason);
-          this.onTurnEnd?.("server error");
-          return;
-        }
-        if (message.type === "session.created") {
-          const session = object(message.session);
-          this.sessionId = state.created(session, sync.history, sync.revision);
-          sync.confirm();
-          this.sync = sync;
-          this.newHistory = false;
-          this.connected = true;
-          this.history.append(this.sessionId, "session.created", session);
-          console.log(`[session.created] revision=${sync.revision}, resume=${sync.history.resume}`);
-          this.updateTask(sync);
-          ready.resolve();
-          return;
-        }
-        check(state.ready, "Event before session.created");
-        if (message.type.startsWith("memory.")) {
-          historyQueue = historyQueue.then(async () => {
-            if (!state.ready) return;
-            const before = sync.revision;
-            for (const frame of sync.handle(message)) {
-              const deadline = Date.now() + 15_000;
-              while (state.ready && dc.bufferedAmount > 512 * 1024) {
-                check(Date.now() < deadline, "History send timed out");
-                await Bun.sleep(10);
-              }
-              if (!state.ready) return;
-              this.write(frame);
-            }
-            if (before !== sync.revision) this.updateTask(sync);
-            if (message.type === "memory.update" || message.type === "memory.attachment.chunk" ||
-                message.type === "memory.attachment.unavailable") {
-              clearTimeout(this.historyTimer);
-              if (sync.incomplete) {
-                this.historyTimer = setTimeout(() => {
-                  if (!state.ready) return;
-                  try {
-                    const rejected = sync.expire();
-                    if (rejected) this.write(rejected);
-                  } catch (e) { fail(e); }
-                }, 30_000);
-              }
-            }
-          }).catch(fail);
-          return;
-        }
-        this.receive(message, state, fail);
-      } catch (error) { fail(error); }
-    });
+    this.bindChannel(dc, state, sync, mode, ready, fail);
 
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
@@ -772,7 +722,17 @@ class SkydiveSession {
         },
       }, localSdp),
     });
-    if (!res.ok) throw new Error(`Session request failed: HTTP ${res.status}`);
+    if (!res.ok) {
+      const body = await res.json().catch(() => null);
+      if (body && typeof body === "object") {
+        const error = (body as Fields).error ?? body;
+        if (typeof error === "object") {
+          const retry = retryRestore(error as Fields, mode, sync.bootstrap());
+          if (retry) throw retry;
+        }
+      }
+      throw new Error(`Session request failed: HTTP ${res.status}`);
+    }
     const sdp = state.answer(await res.json());
     signal.throwIfAborted();
     const timer = setTimeout(() => fail("Timed out waiting for session.created"), 15_000);
@@ -792,6 +752,87 @@ class SkydiveSession {
     } finally { clearTimeout(timer); }
   }
 
+  private bindChannel(dc: RTCDataChannel, state: SessionState, sync: HistorySync, mode: RestoreMode,
+                      ready: PromiseWithResolvers<void>, fail: (error: unknown) => void) {
+    this.commands = new CommandQueue(state, this.desktop,
+      (id, command, result) => this.report(id, command, result), fail);
+    let historyQueue = Promise.resolve();
+    dc.onMessage.subscribe(data => {
+      if (this.dc !== dc) return;
+      try {
+        const message = decode(data);
+        if (message.type === "session.closed") {
+          const reason = `session.closed (${message.reason ?? "unknown"})`;
+          if (!state.ready) ready.reject(new Error(reason));
+          void this.close(reason, false);
+          return;
+        }
+        if (message.type === "error") {
+          const error = object(message.error);
+          const reason = String(error.message ?? "Server error");
+          if (!state.ready) return fail(retryRestore(error, mode, sync.bootstrap()) ?? reason);
+          const kind = state.rejectInput(message);
+          if (kind === "user") {
+            const task = this.history.localTask(message.client_event_id);
+            if (task != null) this.history.finishTask(task, "dismissed");
+            if (task === this.currentTaskId) this.currentTaskId = null;
+          }
+          if (kind === "user" || kind === "reviewResult") this.interrupt();
+          console.error("[server]", reason);
+          this.onTurnEnd?.("server error");
+          return;
+        }
+        if (message.type === "session.created") {
+          const session = object(message.session);
+          this.sessionId = state.created(session, object(sync.bootstrap().history), sync.revision);
+          sync.confirm();
+          this.sync = sync;
+          this.newHistory = false;
+          this.connected = true;
+          this.history.append(this.sessionId, "session.created", session);
+          console.log(`[session.created] revision=${sync.revision}, resume=${sync.history.resume}`);
+          this.updateTask(sync);
+          ready.resolve();
+          return;
+        }
+        check(state.ready, "Event before session.created");
+        if (message.type.startsWith("memory.")) {
+          // Advance edit state synchronously in receive order. Only writes and
+          // potentially large archive reads wait for DataChannel backpressure.
+          const edit = message.type === "memory.update" || message.type === "memory.attachment.chunk" ||
+            message.type === "memory.attachment.unavailable";
+          const before = sync.revision;
+          const frames = edit ? [...sync.handle(message)] : sync.handle(message);
+          if (before !== sync.revision) this.updateTask(sync);
+          if (edit) {
+            clearTimeout(this.historyTimer);
+            if (sync.incomplete) this.historyTimer = setTimeout(() => {
+              if (!state.ready) return;
+              try {
+                const rejected = sync.expire();
+                if (rejected) this.write(rejected);
+              } catch (e) { fail(e); }
+            }, 30_000);
+          }
+          historyQueue = historyQueue.then(async () => {
+            if (!state.ready) return;
+            for (const frame of frames) {
+              const deadline = Date.now() + 15_000;
+              while (state.ready && dc.bufferedAmount > 512 * 1024) {
+                check(Date.now() < deadline, "History send timed out");
+                await Bun.sleep(10);
+              }
+              if (!state.ready) return;
+              this.write(frame);
+            }
+          }).catch(fail);
+          return;
+        }
+        this.receive(message, state, fail);
+      } catch (error) { fail(error); }
+    });
+  }
+
   private write(data: Frame) {
     check(this.dc?.readyState === "open", "DataChannel unavailable");
     this.dc.send(data);
@@ -801,15 +842,23 @@ class SkydiveSession {
 
   private updateTask(sync: HistorySync) {
     const active = sync.tasks.find(task => task.state === "active");
+    if (active || this.activeRemoteId != null)
+      this.currentTaskId = this.history.localTask(active?.submission_id);
+    this.activeRemoteId = active?.id as number | undefined;
     this.desktop.overlay.setTask(active ? String(active.title ?? active.request ?? "") : null);
   }
 
   private receive(message: Message, state: SessionState, fail: (e: unknown) => void) {
     switch (message.type) {
       case "input.accepted": {
-        const submission_id = state.receipt(message);
-        this.history.append(this.sessionId, message.type, { submission_id }, this.taskBySubmission.get(submission_id));
-        this.taskBySubmission.delete(submission_id);
+        const kind = state.receipt(message);
+        const submission_id = message.submission_id;
+        if (kind === "user") {
+          this.interrupt();
+          this.sync?.touch();
+        }
+        this.history.append(this.sessionId, message.type, { kind, submission_id, client_event_id: message.client_event_id },
+          this.history.localTask(submission_id));
         break;
       }
       case "tool.call":
@@ -825,7 +874,7 @@ class SkydiveSession {
         void this.commands!.clear().catch(fail);
         break;
       case "computer.commands":
-        void this.commands!.enqueue(message).then(() => {
+        void this.commands!.enqueue(message, this.sync?.incomplete).then(() => {
           if (state.ready) this.scheduleFrame();
         }).catch(fail);
         break;
@@ -846,20 +895,36 @@ class SkydiveSession {
   }
 
   private report(id: string, command: Fields, result: CommandResult) {
-    const task = this.currentTaskId;
+    const type = commandType(command);
+    const targeted = ["task.activate", "task.dismiss", "task.finish"].includes(type);
+    const remote = targeted ? this.sync?.tasks.find(t => t.id === command.task_id) : undefined;
+    const task = targeted ? this.history.localTask(remote?.submission_id) : this.currentTaskId;
     this.history.append(this.sessionId, "command", command, task);
     this.history.append(this.sessionId, "command_result", { command_id: id, ...result }, task);
     if (result.status === "failed") this.send(event("client.error", {
       command_id: id, code: "command_failed", message: "Command did not complete",
       observed_at_ntp_ms: ntpNow(),
     }));
-    this.send(event("computer.command.results", {
-      results: [{ command_id: id, ...result }], held_modifiers: this.desktop.input.heldModifiers,
-    }));
-    if (result.status === "succeeded" && ["task.finish", "finish", "stop", "hangup"].includes(commandType(command))) {
-      if (task != null) this.history.finishTask(task, "done");
+    this.state.result(id, result, type === "confirm", this.desktop.input.heldModifiers, message => this.send(message));
+    if (result.status !== "succeeded") return;
+    if (type === "hangup") {
+      void this.close("computer.hangup");
+      return;
+    }
+    this.sync?.touch();
+    if (type === "task.activate") {
+      if (!remote) return;
+      if (task != null) this.history.activateTask(task);
+      this.currentTaskId = task;
+      this.activeRemoteId = command.task_id as number;
+      this.desktop.overlay.setTask(String(remote.title ?? remote.request ?? ""));
+    } else if (targeted || type === "finish" || type === "stop") {
+      if (task != null) this.history.finishTask(task, type === "task.dismiss" ? "dismissed" : "done");
+      if (targeted && command.task_id !== this.activeRemoteId && (task == null || task !== this.currentTaskId)) return;
       this.currentTaskId = null;
-      this.onTurnEnd?.("task.finish");
+      this.activeRemoteId = undefined;
+      this.desktop.overlay.setTask(null);
+      this.onTurnEnd?.(type);
     }
   }
 
@@ -928,8 +993,8 @@ class SkydiveSession {
     }
     const submission_id = this.state.submit(prompt, message => this.send(message));
     this.interrupt();
-    this.currentTaskId = this.history.createTask(this.sessionId, prompt, "text");
-    this.taskBySubmission.set(submission_id, this.currentTaskId);
+    this.activeRemoteId = undefined;
+    this.currentTaskId = this.history.createTask(this.sessionId, prompt, submission_id);
     this.history.append(this.sessionId, "input.text.append", { submission_id }, this.currentTaskId);
     console.log(`[send] input.text.append (task #${this.currentTaskId})`);
   }
@@ -977,7 +1042,7 @@ class SkydiveSession {
     this.currentTaskId = null;
     clearTimeout(this.historyTimer);
     this.sync = undefined;
-    this.taskBySubmission.clear();
+    this.activeRemoteId = undefined;
     this.opening?.abort();
     this.onTurnEnd?.(reason);
     this.stopMedia();

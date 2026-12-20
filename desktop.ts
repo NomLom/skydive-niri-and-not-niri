@@ -1,6 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { CanvasLimitError, Drawings, drawingTypes, number, point, type Point, type Renderer, type Size } from "./drawing";
-import { check, identifier, object, SessionState, type Fields } from "./protocol";
+import { check, identifier, integer, object, SessionState, type Fields } from "./protocol";
 
 export type Display = { name: string; logical: Size; picture: Size };
 export type VideoFrame = { nalus: Buffer[]; capturedAt: number; monotonic: number };
@@ -111,7 +111,11 @@ function asInput(type: string, cmd: Fields, display: Display, cursor?: Point): A
     case "move": case "click": case "left_click": case "right_click": case "double_click":
     case "drag": case "down": case "mouse_down": {
       const at = cmd.to ?? cmd.at ?? (cmd.x != null || cmd.y != null ? cmd : undefined);
-      if (type === "move" || type === "drag") check(at != null, "Missing pointer destination");
+      if (type === "drag" && at == null) {
+        check(cmd.from == null, "Incomplete drag");
+        return { type: "down", button: identifier(cmd.button) };
+      }
+      if (type === "move") check(at != null, "Missing pointer destination");
       return {
         type: type === "move" || type === "drag" ? type : type.endsWith("down") ? "down" : "click",
         at: at == null ? undefined : coords(at, display, type === "move" ? cursor : undefined),
@@ -210,14 +214,18 @@ export class Desktop {
         : received + number(cmd.ms ?? cmd.duration_ms ?? 500, 0, 60_000);
       check(target <= now + 60_000, "Invalid wait timestamp");
       if (target > now) await delay(target - now, undefined, { signal });
-    } else if (["stop", "hangup", "task.finish", "finish"].includes(type)) {
+    } else if (["task.activate", "task.dismiss", "task.finish"].includes(type)) {
+      integer(cmd.task_id, 1);
+      await this.input.release();
+    } else if (["stop", "hangup", "finish"].includes(type)) {
+      if (type === "hangup" && !this.frames.current(stamp)) return { status: "skipped", code: "stale_context" };
       await this.input.release();
     } else if (type === "angle") {
       this.overlay.angle(number(cmd.degrees, -360, 360));
     } else if (type === "confirm.cancel") {
       // SessionState already interrupted pending reviews on receipt.
     } else if (drawingTypes.has(type)) {
-      if (stamp != null && !["annotations.clear", "canvas.list"].includes(type) && !this.frames.current(stamp))
+      if (!["annotations.clear", "canvas.list"].includes(type) && !this.frames.current(stamp))
         return { status: "skipped", code: "stale_context" };
       output = await this.drawings.execute(type, cmd, signal);
     } else {
@@ -260,8 +268,9 @@ export class CommandQueue {
     private report: (id: string, cmd: Fields, result: CommandResult) => void,
     private failed: (error: unknown) => void) {}
 
-  enqueue(message: Fields) {
-    const updates = this.state.batch(message);
+  enqueue(message: Fields, incomplete = false) {
+    const updates = this.state.batch(message, incomplete);
+    const waiting = this.state.awaitingContext;
     const received = performance.now();
     const gate = this.state.permission();
     this.queue = this.queue.then(async () => {
@@ -282,7 +291,7 @@ export class CommandQueue {
         if (u.op !== "ready") {
           if (!skipReason && await permission(signal, [gate, this.state.permission()]) && !signal.aborted) {
             const reference = this.stamps.get(id);
-            if (reference != null && !this.desktop.frames.current(reference)) {
+            if (waiting || this.state.awaitingContext || !this.desktop.frames.current(reference)) {
               await this.desktop.preview(id);
               continue;
             }
@@ -304,9 +313,14 @@ export class CommandQueue {
           } else {
             const allowed = await permission(signal, [gate, this.state.permission()]);
             signal.throwIfAborted();
-            started = allowed;
-            result = allowed ? await this.desktop.execute(cmd, signal, capture, received)
-              : { status: "skipped", code: "safety_blocked" };
+            if (!allowed) result = { status: "skipped", code: "safety_blocked" };
+            else if ((waiting || this.state.awaitingContext) &&
+                     !["release", "confirm.cancel", "annotations.clear", "canvas.list"].includes(commandType(cmd)))
+              result = { status: "skipped", code: "stale_context" };
+            else {
+              started = true;
+              result = await this.desktop.execute(cmd, signal, capture, received);
+            }
           }
         } catch (error) {
           result = signal.aborted ? { status: started ? "interrupted" : "skipped", code: String(signal.reason) }

@@ -23,6 +23,11 @@ test("negotiated WebRTC channel carries text, binary history and close", async (
   const audio = client.addTransceiver(new MediaStreamTrack({ kind: "audio" }), { direction: "sendrecv" });
   const video = client.addTransceiver(new MediaStreamTrack({ kind: "video" }), { direction: "sendonly" });
   const db = new Database(":memory:");
+  const initial = new HistorySync(db, "local");
+  initial.confirm();
+  const deferred = { id: "session1/window0/item000001", kind: "command", created: 1, revision: 1, text: "x".repeat(7 * 1024 * 1024) };
+  const update = { update_id: "seed", base_revision: 0, upsert_items: [deferred] };
+  expect(decode([...initial.handle({ type: "memory.update", update })][0]!).outcome).toBe("committed");
   const sync = new HistorySync(db, "local");
   const state = new SessionState();
   const sent = openChannel(client);
@@ -34,13 +39,13 @@ test("negotiated WebRTC channel carries text, binary history and close", async (
   try {
     received.stateChanged.subscribe(status => {
       if (status === "open")
-        received.send(encode({ type: "session.created", session: { id: "local", state_revision: 0 } }));
+        received.send(encode({ type: "session.created", session: { id: "local", state_revision: 1, history: sync.bootstrap().history } }));
     });
     sent.onMessage.subscribe(data => {
       try {
         const message = decode(data);
         if (message.type === "session.created") {
-          state.created(object(message.session), sync.history, sync.revision);
+          state.created(object(message.session), object(sync.bootstrap().history), sync.revision);
           sync.confirm();
           state.submit("hello", request => sent.send(encode(request)));
         } else if (message.type === "input.accepted") {
@@ -56,7 +61,7 @@ test("negotiated WebRTC channel carries text, binary history and close", async (
     received.onMessage.subscribe(data => {
       try {
         if (Buffer.isBuffer(data)) {
-          expect(gunzipSync(data.subarray(24)).toString()).toBe("[]");
+          expect(JSON.parse(gunzipSync(data.subarray(24)).toString())[0].id).toBe(deferred.id);
           statuses.push("binary");
           closing = requestClose(sent, state.closing()!);
           return;
@@ -66,11 +71,11 @@ test("negotiated WebRTC channel carries text, binary history and close", async (
         if (message.type === "input.text.append") {
           received.send(encode({ type: "input.accepted", client_event_id: message.event_id,
             submission_id: message.submission_id, delivery: "inference_transport" }));
-          received.send(Buffer.from(encode({ type: "memory.update", update: { update_id: "u", base_revision: 0 } })));
+          received.send(Buffer.from(encode({ type: "memory.update", update: { update_id: "u", base_revision: 1 } })));
         } else if (message.type === "memory.updated") {
           expect(message.outcome).toBe("committed");
           received.send(encode({ type: "memory.history.request", page_index: 0,
-            origin_revision: 0, stream: "gzip-binary-v1" }));
+            origin_revision: 1, stream: "gzip-binary-v1" }));
         } else if (message.type === "session.close") {
           received.send(encode({ type: "session.closed", reason: "client_closed" }));
         }

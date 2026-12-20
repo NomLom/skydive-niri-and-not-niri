@@ -9,6 +9,23 @@ const MAX_ATTACHMENT = CHUNK * MAX_CHUNKS;
 const MAX_ATTACHMENTS = 32 * MiB;
 const PAGE = 256 * KiB; // 0x10044bb8c reserves two bytes for the JSON array delimiters.
 const SNAPSHOT = 7 * MiB;
+const RESUME_SECONDS = 8 * 3600;
+const unixTime = () => Math.floor(Date.now() / 1000);
+export type RestoreMode = "pagedTasks" | "pagedWithSequence" | "paged";
+export class RestoreRejected extends Error {
+  constructor(readonly mode: RestoreMode, message: string) { super(message); }
+}
+
+// Match only the startup errors handled at 0x100345854 and 0x100345bd4.
+export function retryRestore(error: Fields, mode: RestoreMode, offer: Fields) {
+  if (error.code !== "invalid_session") return;
+  if (error.message === "Unsupported field in session.state_snapshot." &&
+      mode === "pagedTasks" && offer.state_snapshot && object(offer.state_snapshot).deferred_tasks != null)
+    return new RestoreRejected("pagedWithSequence", error.message);
+  if (error.message === "Unsupported field in session.history." &&
+      mode !== "paged" && object(offer.history).last_item_sequence != null)
+    return new RestoreRejected("paged", error.message);
+}
 const collections = ["tasks", "files", "items"] as const;
 type Collection = typeof collections[number];
 type Snapshot = Record<Collection, Fields[]> & {
@@ -17,8 +34,8 @@ type Snapshot = Record<Collection, Fields[]> & {
   next_task_id: number;
   last_update_id?: string;
 };
-type Stored = { id: string; number: number; revision: number; snapshot: string; last_update: string | null };
-type Attachment = { id: string; media: string; size: number };
+type Stored = { id: string; number: number; revision: number; snapshot: string; last_update: string | null; last_activity: number | null };
+type Attachment = { id: string; item: string; media: string; size: number };
 type Download = { attachment: Attachment; transfer: string; chunks: Chunks };
 type Pending = {
   update: Fields;
@@ -39,11 +56,19 @@ function key(id: unknown) {
   return typeof id === "number" ? String(integer(id)) : identifier(id);
 }
 
+function itemId(value: unknown) {
+  const id = identifier(value);
+  check(/^session[1-9][0-9]{0,18}\/window(0|[1-9][0-9]{0,18})\/item[0-9]{6}$/.test(id) &&
+    !id.endsWith("/item000000"), "Invalid history item identity");
+  return id;
+}
+
 function merge(collection: Collection, previous: Fields[], update: Fields) {
   const rows = new Map(previous.map(row => [key(row.id), row]));
   const changed = new Set<string>();
   const distinct = (value: unknown) => {
-    const id = key(value);
+    const id = collection === "tasks" ? String(integer(value, 1)) :
+      collection === "items" ? itemId(value) : identifier(value);
     check(!changed.has(id), "Conflicting changes to the same record");
     changed.add(id);
     return id;
@@ -53,16 +78,49 @@ function merge(collection: Collection, previous: Fields[], update: Fields) {
     const row = object(value);
     const id = distinct(row.id);
     const old = rows.get(id);
-    if (collection === "tasks") integer(row.id, 1);
     check(Buffer.byteLength(JSON.stringify(row)) <= MAX_ATTACHMENT - 3,
       "Archive record too large");
-    if (row.revision != null) integer(row.revision);
-    if (old?.revision != null && (row.revision == null || integer(row.revision) < integer(old.revision) ||
-        (row.revision === old.revision && !isDeepStrictEqual(old, row))))
-      throw new Conflict("Stale or conflicting record revision");
+    if (collection !== "tasks") {
+      if (old && (row.revision == null || integer(row.revision) <= integer(old.revision ?? 0)))
+        throw new Conflict("Record revision did not advance");
+      integer(row.revision, 1);
+      if (collection === "items" && old && (old.kind !== row.kind || old.created !== row.created))
+        throw new Conflict("History item identity changed");
+    }
     rows.set(id, row);
   }
   return [...rows.values()];
+}
+
+function citedItems(snapshot: Snapshot) {
+  return new Set(snapshot.files.flatMap(file => list(file.referenced_item_ids).map(identifier)));
+}
+
+function validateRelations(snapshot: Snapshot) {
+  const tasks = new Set(snapshot.tasks.map(t => integer(t.id, 1)));
+  const items = new Set(snapshot.items.map(t => identifier(t.id)));
+  for (const id of tasks) if (id >= snapshot.next_task_id) throw new Conflict("Invalid next_task_id");
+  for (const file of snapshot.files) {
+    if (file.owner_task_id != null) check(tasks.has(integer(file.owner_task_id, 1)), "Unknown file owner");
+    const taskRefs = list(file.referenced_task_ids).map(id => integer(id, 1));
+    const itemRefs = list(file.referenced_item_ids).map(itemId);
+    check(new Set(taskRefs).size === taskRefs.length && taskRefs.every(id => tasks.has(id)), "Invalid task reference");
+    check(new Set(itemRefs).size === itemRefs.length && itemRefs.every(id => items.has(id)), "Invalid item reference");
+  }
+}
+
+function prune(snapshot: Snapshot, now: number, days: number) {
+  const cited = citedItems(snapshot);
+  const expired = new Set<string>();
+  snapshot.items = snapshot.items.filter(item => {
+    if (cited.has(identifier(item.id))) return true;
+    const text = item.kind === "user_text" || item.kind === "assistant_text";
+    if (!(typeof item.expires_at === "number" && item.expires_at <= now) &&
+        !(text && typeof item.created === "number" && item.created <= now - days * 86400)) return true;
+    for (const a of list(item.attachments)) expired.add(identifier(object(a).id));
+    return false;
+  });
+  return expired;
 }
 
 function attachments(snapshot: Snapshot) {
@@ -75,7 +133,7 @@ function attachments(snapshot: Snapshot) {
       const media = identifier(manifest.media_type);
       check(media === "image/jpeg" || media === "audio/wav", "Unsupported attachment media");
       check(size <= MAX_ATTACHMENT && !result.has(id), "Invalid or duplicate attachment");
-      result.set(id, { id, size, media });
+      result.set(id, { id, item: identifier(item.id), size, media });
     }
   }
   return result;
@@ -135,7 +193,7 @@ function byCreated(a: Fields, b: Fields) {
     Buffer.compare(Buffer.from(key(a.id)), Buffer.from(key(b.id)));
 }
 
-function archivePages(items: Fields[]) {
+export function archivePages(items: Fields[]) {
   const pages: Fields[][] = items.length ? [[]] : [];
   let size = 2;
   for (const item of items) {
@@ -154,7 +212,7 @@ const byteLength = (record: unknown) => Buffer.byteLength(JSON.stringify(record)
 
 // File folders are indivisible. Task rows precede folders and history items
 // (PrimaryTaskArchive.Cursor, 0x10044ba6c).
-function planRestore(origin: Snapshot, session: HistorySync["history"]) {
+function planRestore(origin: Snapshot, session: HistorySync["history"], mode: RestoreMode) {
   const sorted = [...origin.items].sort(byCreated);
   const base: Snapshot & Fields = { ...origin, items: [] };
   const history: Fields = { ...session, remaining_items: 0 };
@@ -165,7 +223,13 @@ function planRestore(origin: Snapshot, session: HistorySync["history"]) {
     if (id.startsWith(prefix) && /^\d{6}$/.test(id.slice(prefix.length)))
       sequence = Math.max(sequence, Number(id.slice(prefix.length)));
   }
-  if (sequence) history.last_item_sequence = sequence;
+  if (sequence && mode !== "paged") history.last_item_sequence = sequence;
+  const checkpoint = () => {
+    check(origin.revision > 0, "A history checkpoint requires stored state");
+    const { revision, last_update_id } = origin;
+    return { restore: { history: { ...history, remaining_items: sorted.length },
+      state_checkpoint: { revision, last_update_id } }, pages: archivePages(sorted) };
+  };
   const pages: Fields[][] = [];
   const folders: Fields[][] = [];
   if (byteLength(base) > SNAPSHOT) {
@@ -180,12 +244,12 @@ function planRestore(origin: Snapshot, session: HistorySync["history"]) {
     });
     const entries = [...grouped.entries()].sort(([a], [b]) => b - a);
     if (entries.length) base.deferred_files = entries.map(([task_id, files]) => ({
-      task_id, count: files.length, wire_bytes: byteLength(files),
+      task_id, count: files.length, wire_bytes: files.reduce((sum, row) => sum + byteLength(row), 0),
     }));
     let size = 2;
     for (const [, files] of entries) {
       const length = byteLength(files) - 2;
-      check(length + 2 <= MAX_ATTACHMENT, "Deferred file folder exceeds transfer limit");
+      if (length + 2 > MAX_ATTACHMENT) return checkpoint();
       if (!folders.length || size + 1 + length > PAGE) {
         folders.push([]);
         size = 2;
@@ -194,26 +258,21 @@ function planRestore(origin: Snapshot, session: HistorySync["history"]) {
       size += Number(page.length > 0) + length;
       page.push(...files);
     }
-    if (byteLength(base) > SNAPSHOT) {
+    if (mode === "pagedTasks" && byteLength(base) > SNAPSHOT) {
       base.tasks = origin.tasks.filter(t => t.state === "active");
       const deferred = origin.tasks.filter(t => t.state !== "active").sort((a, b) => Number(b.id) - Number(a.id));
       if (deferred.length) {
         base.deferred_tasks = {
           ids: deferred.map(t => t.id), visible_count: deferred.filter(t => !t.hidden).length,
           submission_ids: deferred.flatMap(t => t.submission_id ? [t.submission_id] : []),
-          wire_bytes: byteLength(deferred),
+          wire_bytes: deferred.reduce((sum, row) => sum + byteLength(row), 0),
         };
         pages.push(...archivePages(deferred));
       }
     }
   }
   let size = byteLength(base);
-  if (size > SNAPSHOT) {
-    check(session.resume, "A history checkpoint requires a resumed session");
-    const { revision, last_update_id } = origin;
-    return { restore: { history: { ...history, remaining_items: sorted.length },
-      state_checkpoint: { revision, last_update_id } }, pages: archivePages(sorted) };
-  }
+  if (size > SNAPSHOT) return checkpoint();
   for (const item of sorted) {
     size += byteLength(item) + Number(base.items.length > 0);
     if (size > SNAPSHOT) break;
@@ -222,7 +281,6 @@ function planRestore(origin: Snapshot, session: HistorySync["history"]) {
   const remaining = sorted.slice(base.items.length);
   history.remaining_items = remaining.length;
   pages.push(...folders, ...archivePages(remaining));
-  if (!pages.length) pages.push(...(sorted.length ? archivePages(sorted) : [[]]));
   return { restore: { history, state_snapshot: base }, pages };
 }
 
@@ -236,41 +294,55 @@ export class HistorySync {
   private readonly origin: Snapshot;
   private readonly pages: Fields[][];
   private readonly restore: Fields;
+  private nextPage = 0;
+  private readonly expired: Set<string>;
+  private readonly preserve: boolean;
+  private readonly pruned: boolean;
   private readonly retired = new Map<string, Buffer>();
   private readonly originalAttachments: Map<string, Attachment>;
   private assembling?: { id: string; chunks: Chunks };
   private pending?: Pending;
   private lastUpdate?: Fields;
 
-  constructor(private db: Database, private scope: string, fresh = false) {
+  constructor(private db: Database, private scope: string, fresh = false,
+              mode: RestoreMode = "pagedTasks", private now = unixTime) {
     db.exec(`
       CREATE TABLE IF NOT EXISTS sync_state (
         scope TEXT PRIMARY KEY, id TEXT NOT NULL UNIQUE, number INTEGER NOT NULL,
-        revision INTEGER NOT NULL, snapshot TEXT NOT NULL, last_update TEXT
+        revision INTEGER NOT NULL, snapshot TEXT NOT NULL, last_update TEXT, last_activity INTEGER
       );
       CREATE TABLE IF NOT EXISTS sync_attachments (
         history_id TEXT NOT NULL, id TEXT NOT NULL, media TEXT NOT NULL, bytes BLOB NOT NULL,
         PRIMARY KEY (history_id, id)
       );
     `);
+    if (!db.query("SELECT 1 FROM pragma_table_info('sync_state') WHERE name='last_activity'").get())
+      db.exec("ALTER TABLE sync_state ADD COLUMN last_activity INTEGER");
     const stored = db.query<Stored, [string]>(
-      "SELECT id, number, revision, snapshot, last_update FROM sync_state WHERE scope=?"
+      "SELECT id, number, revision, snapshot, last_update, last_activity FROM sync_state WHERE scope=?"
     ).get(scope);
-    const resume = !fresh && !!stored;
+    const retained = fresh ? null : stored;
+    this.preserve = !!retained;
+    const resume = !!retained && (retained.last_activity == null || now() - retained.last_activity < RESUME_SECONDS);
     this.history = {
-      id: resume ? stored.id : crypto.randomUUID(),
-      number: resume ? stored.number : (stored?.number ?? 0) + 1,
+      id: resume ? retained.id : crypto.randomUUID(),
+      number: resume ? retained.number : (stored?.number ?? 0) + 1,
       resume, retention_days: 30,
     };
-    this.snapshot = resume ? JSON.parse(stored.snapshot) :
+    this.snapshot = retained ? JSON.parse(retained.snapshot) :
       { version: 1, revision: 0, next_task_id: 1, tasks: [], files: [], items: [] };
-    if (resume && stored.last_update) this.lastUpdate = JSON.parse(stored.last_update);
+    if (retained?.last_update) this.lastUpdate = JSON.parse(retained.last_update);
+    const count = this.snapshot.items.length;
+    this.expired = prune(this.snapshot, now(), this.history.retention_days);
+    this.pruned = count !== this.snapshot.items.length;
     this.origin = this.snapshot;
-    const plan = planRestore(this.origin, this.history);
+    const plan = planRestore(this.origin, this.history, mode);
     this.restore = plan.restore;
     this.pages = plan.pages;
     this.originalAttachments = attachments(this.origin);
-    if (resume) check(this.snapshot.revision === stored.revision, "Inconsistent persisted revision");
+    const cited = citedItems(this.origin);
+    for (const [id, a] of this.originalAttachments) if (!cited.has(a.item)) this.originalAttachments.delete(id);
+    if (retained) check(this.snapshot.revision === retained.revision, "Inconsistent persisted revision");
     if (stored) this.previous = { id: stored.id, revision: stored.revision };
   }
 
@@ -294,11 +366,25 @@ export class HistorySync {
       const current = this.current();
       if (current?.id !== previous?.id || current?.revision !== previous?.revision)
         throw new Conflict("History changed during startup");
-      if (this.history.resume) return;
-      this.db.run("INSERT OR REPLACE INTO sync_state (scope,id,number,revision,snapshot) VALUES (?,?,?,?,?)",
-        [this.scope, this.history.id, this.history.number, 0, JSON.stringify(this.snapshot)]);
-      if (previous) this.db.run("DELETE FROM sync_attachments WHERE history_id=?", [previous.id]);
+      if (this.preserve && previous) {
+        for (const id of this.expired)
+          this.db.run("DELETE FROM sync_attachments WHERE history_id=? AND id=?", [previous.id, id]);
+        if (previous.id !== this.history.id)
+          this.db.run("UPDATE sync_attachments SET history_id=? WHERE history_id=?", [this.history.id, previous.id]);
+        this.db.run("UPDATE sync_state SET id=?,number=?,snapshot=coalesce(?,snapshot),last_activity=? WHERE scope=?",
+          [this.history.id, this.history.number, this.pruned ? JSON.stringify(this.snapshot) : null, this.now(), this.scope]);
+      } else {
+        this.db.run("INSERT OR REPLACE INTO sync_state (scope,id,number,revision,snapshot,last_activity) VALUES (?,?,?,?,?,?)",
+          [this.scope, this.history.id, this.history.number, 0, JSON.stringify(this.snapshot), this.now()]);
+        if (previous) this.db.run("DELETE FROM sync_attachments WHERE history_id=?", [previous.id]);
+      }
     }).immediate();
+  }
+
+  touch() {
+    const now = this.now();
+    this.db.run("UPDATE sync_state SET last_activity=? WHERE scope=? AND id=? AND last_activity IS NOT ?",
+      [now, this.scope, this.history.id, now]);
   }
 
   private reply(id: string, reason?: "storage_failure" | "revision_conflict") {
@@ -314,8 +400,8 @@ export class HistorySync {
     const retired = new Map<string, Buffer>();
     this.db.transaction(() => {
       const changed = this.db.run(
-        "UPDATE sync_state SET revision=?, snapshot=?, last_update=? WHERE scope=? AND id=? AND revision=?",
-        [next.revision, JSON.stringify(next), JSON.stringify(update), this.scope, this.history.id, this.revision]
+        "UPDATE sync_state SET revision=?, snapshot=?, last_update=?, last_activity=? WHERE scope=? AND id=? AND revision=?",
+        [next.revision, JSON.stringify(next), JSON.stringify(update), this.now(), this.scope, this.history.id, this.revision]
       );
       if (changed.changes !== 1) throw new Conflict("Stale history writer");
       for (const [blobId, data] of received) {
@@ -363,22 +449,21 @@ export class HistorySync {
     };
     for (const name of collections) next[name] = merge(name, this.snapshot[name], update);
     if (next.next_task_id < this.snapshot.next_task_id) throw new Conflict("Task counter went backwards");
-    for (const row of next.tasks) {
-      if (typeof row.id === "number") next.next_task_id = Math.max(next.next_task_id, integer(row.id + 1));
-    }
-    if (byteLength({ ...next, items: [] }) > SNAPSHOT) {
-      const plan = planRestore(next, { ...this.history, resume: true });
-      check("state_snapshot" in plan.restore, "Task and file snapshot exceeds bootstrap limit");
-    }
+    const deleted = new Set(list(update.delete_task_ids));
+    const changed = new Set(list(update.upsert_files).map(file => object(file).id));
+    next.files = next.files.filter(file => !deleted.has(file.owner_task_id) || changed.has(file.id));
+    validateRelations(next);
+    const cited = citedItems(next);
     const known = attachments(this.snapshot);
     const missing: Attachment[] = [];
     let size = 0;
     for (const a of attachments(next).values()) {
       const old = known.get(a.id);
       if (old) {
-        check(old.size === a.size && old.media === a.media, "Attachment identity changed");
+        check(old.item === a.item && old.size === a.size && old.media === a.media, "Attachment identity changed");
         continue;
       }
+      check(cited.has(a.item), "Cannot download uncited history media");
       check(!this.retired.has(a.id), "Attachment ID already used by the archive");
       size += a.size;
       check(size <= MAX_ATTACHMENTS, "Attachments exceed update limit");
@@ -410,7 +495,8 @@ export class HistorySync {
   private *provideAttachment(message: Fields) {
     const attachment_id = identifier(message.attachment_id);
     const transfer_id = identifier(message.transfer_id);
-    const ref = attachments(this.snapshot).get(attachment_id) ?? this.originalAttachments.get(attachment_id);
+    check(message.update_id == null, "Unexpected update_id on archive read");
+    const ref = this.originalAttachments.get(attachment_id);
     const saved = this.retired.get(attachment_id);
     const row = ref && (saved ? { bytes: saved } : this.readAttachment(attachment_id));
     if (!row || row.bytes.length !== ref?.size) {
@@ -453,14 +539,16 @@ export class HistorySync {
   *handle(message: Fields): Generator<Frame> {
     if (message.type === "memory.history.request") {
       const page = integer(message.page_index);
-      check(message.origin_revision === this.origin.revision && this.pages[page], "Unknown history page");
+      check(message.origin_revision === this.origin.revision && page <= this.nextPage && this.pages[page], "Unknown history page");
       check(message.stream == null || message.stream === "gzip-binary-v1", "Unsupported history stream");
       // Only page zero starts the stream. The native loop advances the page
       // index until the archive signals completion (0x10036fb78).
       const stream = page === 0 && message.stream === "gzip-binary-v1";
       const end = stream ? this.pages.length : page + 1;
-      for (let index = page; index < end; index++)
+      for (let index = page; index < end; index++) {
         yield* historyPage(this.pages[index]!, this.origin.revision, index, stream);
+        this.nextPage = Math.max(this.nextPage, index + 1);
+      }
       return;
     }
     if (message.type === "memory.attachment.request") {

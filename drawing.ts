@@ -212,6 +212,7 @@ function ink(scene: Scene, cmd: Fields, clipboard: Shape[]): Shape[] {
 // Keep previews separate from committed drawings. The renderer receives complete
 // scenes so replacing a preview cannot accumulate strokes or erase old content.
 export class Drawings {
+  private closed = new Set<string>();
   private scene: Scene;
   private clipboard: Shape[] = [];
   private preview?: { id: string; command: Fields };
@@ -288,9 +289,10 @@ export class Drawings {
   }
   async execute(kind: string, cmd: Fields, signal: AbortSignal) {
     check(this.renderer.drawing, "Drawing UI unavailable");
-    if (kind === "canvas.list") return { canvases: this.scene.canvases.map(c => ({
-      canvas_id: c.id, title: c.title, origin: [c.x, c.y], size: [c.width, c.height],
-    })) };
+    if (kind === "canvas.list") return { canvases: [
+      ...this.scene.canvases.map(c => ({ canvas_id: c.id, status: "open" })),
+      ...Array.from(this.closed, canvas_id => ({ canvas_id, status: "closed" })),
+    ] };
     const next = { ...this.scene, shapes: [...this.scene.shapes], canvases: [...this.scene.canvases] };
     let clipboard = this.clipboard;
     const id = cmd.drawing_id == null ? undefined : name(cmd.drawing_id);
@@ -341,6 +343,10 @@ export class Drawings {
       if ((animate || signal.aborted) && this.renderer.drawing) await this.paint(this.scene);
       throw error;
     }
+    if (kind === "annotations.clear")
+      for (const canvas of this.scene.canvases) this.closed.add(canvas.id);
+    if (kind === "canvas" && canvas) this.closed.delete(canvas);
+    while (this.closed.size + next.canvases.length > 32) this.closed.delete(this.closed.values().next().value!);
     this.scene = next;
     this.clipboard = clipboard;
     return result;

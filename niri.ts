@@ -310,16 +310,18 @@ class NiriInput implements InputBackend {
       }
       default: {
         const { width, height } = display.logical;
-        const move = async (p: Point) => {
-          // Preserve this adapter's existing relative-motion calibration.
-          await ydo("mousemove", "--", "5000", "5000");
-          await ydo("mousemove", "--", String(Math.round((p.x - width) * this.scale)),
-            String(Math.round((p.y - height) * this.scale)));
+        const move = async (p: Point, from?: Point) => {
+          // Recalibrating at the corner while a button is held would drag via that corner.
+          if (!from) await ydo("mousemove", "--", "5000", "5000");
+          const delta = (target: number, origin: number) =>
+            String(Math.round(target * this.scale) - Math.round(origin * this.scale));
+          await ydo("mousemove", "--", delta(p.x, from?.x ?? width), delta(p.y, from?.y ?? height));
         };
         const start = (action.type === "drag" ? action.from : action.at) ?? this.ui.cursor;
         if (action.type === "move") {
+          const previous = this.ui.cursor;
           this.ui.move(start);
-          if (this.button != null) await move(start);
+          if (this.button != null) await move(start, previous);
           return;
         }
         const button = ["left", "right", "middle"].indexOf(action.button === "double" ? "left" : action.button ?? "left");
@@ -334,7 +336,7 @@ class NiriInput implements InputBackend {
           if (action.type === "drag") {
             signal.throwIfAborted();
             this.ui.move(action.at!);
-            await move(action.at!);
+            await move(action.at!, start);
           }
           await ydo("click", `0x8${button}`);
           this.button = undefined;

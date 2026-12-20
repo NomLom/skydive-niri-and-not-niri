@@ -5,7 +5,7 @@ import { randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { HistorySync, historyPage } from "./history-sync";
+import { HistorySync, archivePages, historyPage, retryRestore } from "./history-sync";
 import { decode, KiB, MiB, type Fields } from "./protocol";
 
 let db: Database;
@@ -28,12 +28,14 @@ function chunk(id: string, data: Buffer, index: number, count = 2) {
   return replies({ type: "memory.update", chunk: { update_id: id, index, count, data: data.toString("base64") } });
 }
 const task = { id: 1, request: "first", source: "typed", state: "active" };
-const item = { id: "a", kind: "user_text", text: "hello" };
-const file = { id: "f", owner_task_id: 1, ciphertext: "opaque" };
+const item = { id: "session1/window0/item000001", revision: 1, created: Math.floor(Date.now() / 1000),
+  kind: "user_text", text: "hello" };
+const file = { id: "f", revision: 1, owner_task_id: 1, ciphertext: "opaque" };
 const mutation = { base_revision: 0, update_id: "u1", upsert_tasks: [task], upsert_files: [file],
   upsert_items: [item], next_task_id: 2 };
 function withAttachment(size: number) {
-  return { upsert_items: [{ ...item, attachments: [{ id: "blob", media_type: "image/jpeg", byte_count: size }] }] };
+  return { upsert_files: [{ id: "cite", revision: 1, ciphertext: "opaque", referenced_item_ids: [item.id] }],
+    upsert_items: [{ ...item, kind: "observation", attachments: [{ id: "blob", media_type: "image/jpeg", byte_count: size }] }] };
 }
 
 describe("revisioned memory", () => {
@@ -54,7 +56,7 @@ describe("revisioned memory", () => {
       });
       resumed.confirm();
       expect(apply(mutation, resumed)).toMatchObject({ outcome: "committed", revision: 1 });
-      expect(apply({ update_id: "u2", delete_file_ids: ["f"], delete_task_ids: [1], delete_item_ids: ["a"] }, resumed))
+      expect(apply({ update_id: "u2", delete_file_ids: ["f"], delete_task_ids: [1], delete_item_ids: [item.id] }, resumed))
         .toMatchObject({ revision: 2 });
       expect(new HistorySync(db2, "account").bootstrap().state_snapshot).toMatchObject({ tasks: [], files: [], items: [] });
       db2.close();
@@ -112,7 +114,7 @@ describe("revisioned memory", () => {
     expect(apply(withAttachment(8 * MiB + 1)).outcome).toBe("rejected");
     const attachments = Array.from({ length: 5 }, (_, i) =>
       ({ id: String(i), media_type: "audio/wav", byte_count: 8 * MiB }));
-    expect(apply({ upsert_items: [{ ...item, attachments }] }).outcome).toBe("rejected");
+    expect(apply({ ...withAttachment(1), upsert_items: [{ ...item, attachments }] }).outcome).toBe("rejected");
     expect(sync.revision).toBe(0);
   });
 });
@@ -136,7 +138,7 @@ describe("history transfers", () => {
     expect(chunks[1]).toMatchObject({ index: 1, count: 2, transfer_id: "t1", attachment_id: "blob" });
     expect(Buffer.concat(chunks.map(c => Buffer.from(String(c.data), "base64")))).toEqual(blob);
     expect(replies(request, new HistorySync(db, "other"))[0]!.type).toBe("memory.attachment.unavailable");
-    apply({ update_id: "u2", delete_item_ids: [item.id] });
+    expect(apply({ update_id: "u2", delete_file_ids: ["cite"], delete_item_ids: [item.id] }).outcome).toBe("committed");
     expect(replies(request)[0]!.type).toBe("memory.attachment.unavailable");
   });
 
@@ -159,15 +161,14 @@ describe("history transfers", () => {
     expect(sync.revision).toBe(0);
   });
 
-  test("page requests use the frozen bootstrap revision", () => {
+  test("empty and fully inline histories have no page zero", () => {
     apply(mutation);
     const resumed = new HistorySync(db, "account");
     resumed.confirm();
-    apply({ update_id: "u2", delete_item_ids: [item.id] }, resumed);
+    apply({ update_id: "u2", delete_file_ids: ["cite"], delete_item_ids: [item.id] }, resumed);
     const read = { type: "memory.history.request", origin_revision: 1, page_index: 0 };
-    const page = replies(read, resumed)[0]!;
-    expect(page).toMatchObject({ type: "memory.history.page", origin_revision: 1, page_index: 0, chunk_index: 0, chunk_count: 1 });
-    expect(JSON.parse(Buffer.from(String(page.data), "base64").toString())).toEqual([item]);
+    expect(() => replies({ ...read, origin_revision: 0 })).toThrow("Unknown history page");
+    expect(() => replies(read, resumed)).toThrow("Unknown history page");
     expect(() => replies({ ...read, origin_revision: 2 }, resumed)).toThrow();
     expect(() => replies({ ...read, page_index: 1 }, resumed)).toThrow();
     expect(() => replies({ ...read, stream: "other" }, resumed)).toThrow();
@@ -195,7 +196,7 @@ test("oversized restore sends a bounded snapshot then streams all remaining page
     version: 1, revision: 10, last_update_id: "prev", next_task_id: 2,
     tasks: [task], files: [],
     items: Array.from({ length: 32 }, (_, i) => ({
-      id: String(i), created: i, kind: "user_text", text: "A".repeat(256 * KiB),
+      id: "session1/window0/item" + String(i + 1).padStart(6, "0"), created: i, kind: "command", text: "A".repeat(256 * KiB),
     })),
   };
   db.run("UPDATE sync_state SET revision=?,snapshot=? WHERE scope=?", [10, JSON.stringify(snapshot), "account"]);
@@ -206,6 +207,9 @@ test("oversized restore sends a bounded snapshot then streams all remaining page
   expect(Buffer.byteLength(JSON.stringify(inline))).toBeLessThanOrEqual(7 * MiB);
   expect(boot.history).toMatchObject({ remaining_items: 5, resume: true });
   const request = { type: "memory.history.request", origin_revision: 10, page_index: 0, stream: "gzip-binary-v1" };
+  expect(() => replies({ ...request, page_index: 1 }, from)).toThrow("Unknown history page");
+  expect(() => replies({ ...request, stream: "other" }, from)).toThrow("Unsupported");
+  expect(apply({ update_id: "new", delete_item_ids: [snapshot.items[0]!.id] }, from).outcome).toBe("committed");
   const frames = [...from.handle(request)];
   expect(frames).toHaveLength(5);
   const paged = frames.flatMap((frame, page) => {
@@ -239,7 +243,10 @@ test("stale writer cannot acknowledge a replay after another writer advanced", (
 
 test("a rejected transfer keeps the preceding tasks and files intact", () => {
   apply(mutation);
-  const request = apply({ update_id: "u2", delete_task_ids: [1], delete_file_ids: ["f"], ...withAttachment(4) });
+  const attachment = withAttachment(4);
+  const request = apply({ update_id: "u2", delete_task_ids: [1], delete_file_ids: ["f"], ...attachment,
+    upsert_items: [{ ...attachment.upsert_items[0], kind: item.kind, revision: 2 }] });
+  expect(request.type).toBe("memory.attachment.request");
   const result = replies({ ...request, type: "memory.attachment.unavailable" });
   expect(result[0]).toMatchObject({ outcome: "rejected", revision: 1 });
   expect(new HistorySync(db, "account").bootstrap().state_snapshot).toMatchObject({
@@ -248,10 +255,13 @@ test("a rejected transfer keeps the preceding tasks and files intact", () => {
 });
 
 test("record revisions reject stale and conflicting writes atomically", () => {
-  expect(apply({ upsert_files: [{ ...file, revision: 8 }], upsert_items: [{ ...item, revision: 4 }] })
+  expect(apply({ upsert_tasks: [task], next_task_id: 2, upsert_files: [{ ...file, revision: 8 }], upsert_items: [{ ...item, revision: 4 }] })
     .outcome).toBe("committed");
   for (const change of [
     { upsert_files: [{ ...file, revision: 7 }] },
+    { upsert_files: [{ ...file, revision: 8 }] },
+    { upsert_items: [{ ...item, revision: 5, created: item.created + 1 }] },
+    { upsert_items: [{ ...item, revision: 5, kind: "command" }] },
     { upsert_items: [{ ...item, revision: 4, text: "conflict" }] },
     { upsert_items: [item] },
     { upsert_items: [{ ...item, revision: 3 }] },
@@ -265,7 +275,7 @@ test("record revisions reject stale and conflicting writes atomically", () => {
 
 test("resume derives the sequence only from this session's item namespace", () => {
   const items = ["session1/window0/item000104", "session1/window0/item000003",
-    "session2/window0/item999999", "session1/window0/itemfoo999"].map(id => ({ ...item, id }));
+    "session2/window0/item999999", "session1/window1/item000999"].map(id => ({ ...item, id }));
   expect(apply({ upsert_items: items }).outcome).toBe("committed");
   expect(new HistorySync(db, "account").bootstrap().history).toMatchObject({
     remaining_items: 0, last_item_sequence: 104,
@@ -278,7 +288,7 @@ test("a frozen archive keeps its own attachments during live deletion", () => {
     data: "YWJj", count: 1, index: 0 });
   const resumed = new HistorySync(db, "account");
   resumed.confirm();
-  expect(apply({ update_id: "u2", delete_item_ids: ["a"] }, resumed).outcome).toBe("committed");
+  expect(apply({ update_id: "u2", delete_file_ids: ["cite"], delete_item_ids: [item.id] }, resumed).outcome).toBe("committed");
   const request = { type: "memory.attachment.request", transfer_id: "test", attachment_id: "blob" };
   expect(replies(request, resumed)[0]?.data).toBe("YWJj");
   expect(replies(request, new HistorySync(db, "account"))[0]?.type).toBe("memory.attachment.unavailable");
@@ -295,8 +305,14 @@ test("oversized task metadata is paged before complete file folders", () => {
   const from = new HistorySync(db, "account");
   const boot = from.bootstrap().state_snapshot as Fields;
   expect(boot.tasks).toEqual([tasks[0]]);
-  expect(boot.deferred_tasks).toMatchObject({ visible_count: 31 });
-  expect(boot.deferred_files).toMatchObject([{ task_id: 1, count: 2 }]);
+  const wire = (rows: Fields[]) => rows.reduce((n, r) => n + Buffer.byteLength(JSON.stringify(r)), 0);
+  expect(boot.deferred_tasks).toMatchObject({ visible_count: 31, wire_bytes: wire(tasks.slice(1)) });
+  expect(boot.deferred_files).toMatchObject([{ task_id: 1, count: 2, wire_bytes: wire(files) }]);
+  const error = { code: "invalid_session", message: "Unsupported field in session.state_snapshot." };
+  expect(retryRestore(error, "pagedTasks", from.bootstrap())?.mode).toBe("pagedWithSequence");
+  const retry = new HistorySync(db, "account", false, "pagedWithSequence");
+  expect(retry.bootstrap()).toMatchObject({ state_checkpoint: { revision: 2, last_update_id: "u2" } });
+  expect(retryRestore(error, "pagedWithSequence", retry.bootstrap())).toBeUndefined();
   expect(boot.items).toEqual([item]);
   const request = { type: "memory.history.request", origin_revision: 2, page_index: 0, stream: "gzip-binary-v1" };
   const pages = [...from.handle(request)].map(frame => JSON.parse(gunzipSync(Buffer.from(frame).subarray(24)).toString()));
@@ -305,11 +321,114 @@ test("oversized task metadata is paged before complete file folders", () => {
 });
 
 test("page boundaries count UTF-8, commas and array delimiters", () => {
-  const a = { id: "a", text: "あ" }, b = { id: "b", text: "" }, c = { id: "c" };
+  const a = { ...item, text: "あ" }, b = { ...item, id: "session1/window0/item000002", text: "" };
+  const c = { ...item, id: "session1/window0/item000003" };
   b.text = "x".repeat(256 * KiB - Buffer.byteLength(JSON.stringify([a, b])));
-  expect(apply({ upsert_items: [c, a, b] }).outcome).toBe("committed");
-  const from = new HistorySync(db, "account");
-  const pages = [...from.handle({ type: "memory.history.request", origin_revision: 1, page_index: 0,
-    stream: "gzip-binary-v1" })].map(frame => JSON.parse(gunzipSync(Buffer.from(frame).subarray(24)).toString()));
-  expect(pages).toEqual([[a, b], [c]]);
+  expect(archivePages([a, b, c])).toEqual([[a, b], [c]]);
+  b.text += "x";
+  expect(archivePages([a, b, c])[0]).toEqual([a]);
+});
+
+test("invalid item IDs, missing owners, dangling references and task counter conflicts fail atomically", () => {
+  for (const id of ["a", "session0/window0/item000001", "session1/window0/item000000",
+                    "session1/window0/itemfoo999", "session1/window01/item000123"]) {
+    expect(apply({ upsert_items: [{ ...item, id }] }).outcome).toBe("rejected");
+  }
+  expect(apply({ upsert_files: [file] }).outcome).toBe("rejected");
+  expect(apply({ ...mutation, next_task_id: 1 }).reason).toBe("revision_conflict");
+  expect(apply({ ...mutation, upsert_files: [{ ...file, referenced_task_ids: [2] }] }).outcome).toBe("rejected");
+  expect(apply({ ...mutation, upsert_files: [{ ...file, referenced_item_ids: [item.id] }] }).outcome).toBe("committed");
+  expect(apply({ update_id: "u2", delete_item_ids: [item.id] }).outcome).toBe("rejected");
+  expect(apply({ update_id: "u2", delete_task_ids: [1] }).outcome).toBe("committed");
+  expect(new HistorySync(db, "account").bootstrap().state_snapshot).toMatchObject({ tasks: [], files: [], items: [item] });
+});
+
+function saveBlob() {
+  const transfer = apply(withAttachment(3));
+  expect(transfer.type).toBe("memory.attachment.request");
+  const reply = replies({ ...transfer, type: "memory.attachment.chunk", index: 0, count: 1, data: "YWJj" });
+  expect(reply[0]?.outcome).toBe("committed");
+}
+const readBlob = { type: "memory.attachment.request", transfer_id: "read", attachment_id: "blob" };
+
+test("media transfers require citations in the corresponding snapshot", () => {
+  expect(apply({ ...withAttachment(3), upsert_files: [] }).outcome).toBe("rejected");
+  saveBlob();
+  expect(replies(readBlob)[0]?.type).toBe("memory.attachment.unavailable");
+  const reader = new HistorySync(db, "account");
+  expect(() => replies({ ...readBlob, update_id: "u1" }, reader)).toThrow("update_id");
+  expect(replies(readBlob, reader)[0]?.data).toBe("YWJj");
+  expect(apply({ update_id: "u2", delete_file_ids: ["cite"] }).outcome).toBe("committed");
+  expect(replies(readBlob, new HistorySync(db, "account"))[0]?.type).toBe("memory.attachment.unavailable");
+});
+
+test("eight idle hours rotate only the session identity, including on legacy databases", () => {
+  saveBlob();
+  db.exec("ALTER TABLE sync_state DROP COLUMN last_activity");
+  let time = item.created;
+  const open = () => new HistorySync(db, "account", false, "pagedTasks", () => time);
+  const legacy = open();
+  expect(legacy.history.resume).toBeTrue();
+  legacy.confirm();
+  time += 28799;
+  expect(open().history.id).toBe(legacy.history.id);
+  legacy.touch();
+  time += 28799;
+  expect(open().history.id).toBe(legacy.history.id);
+  time++;
+  const next = open();
+  expect(next.history).toMatchObject({ resume: false, number: 2 });
+  expect(next.history.id).not.toBe(legacy.history.id);
+  expect(next.revision).toBe(1);
+  expect(replies(readBlob, legacy)[0]?.data).toBe("YWJj");
+  next.confirm();
+  const again = open();
+  expect(again.history).toMatchObject({ id: next.history.id, resume: true, number: 2 });
+  expect(replies(readBlob, again)[0]?.data).toBe("YWJj");
+  expect(apply(withAttachment(3), again)).toMatchObject({ outcome: "rejected" });
+  expect(apply({ ...withAttachment(3), base_revision: 0 }, again)).toMatchObject({ outcome: "committed", revision: 1 });
+});
+
+test("pruning respects file references and only persists after startup confirmation", () => {
+  const old = { ...item, created: item.created - 30 * 86400 };
+  const expired = { ...item, id: "session1/window0/item000002", kind: "command", expires_at: item.created };
+  const keep = { ...expired, id: "session1/window0/item000003" };
+  expect(apply({ upsert_items: [old, expired, keep], upsert_files: [
+    { ...file, owner_task_id: null, referenced_item_ids: [keep.id] },
+  ] }).outcome).toBe("committed");
+  const stored = () => (db.query("SELECT json_array_length(snapshot, '$.items') AS n FROM sync_state").get() as { n: number }).n;
+  const next = new HistorySync(db, "account");
+  expect(next.bootstrap().state_snapshot).toMatchObject({ items: [keep] });
+  expect(stored()).toBe(3);
+  next.confirm();
+  expect(stored()).toBe(1);
+});
+
+test("only a recognized startup failure can downgrade the history offer", () => {
+  apply(mutation);
+  const resume = new HistorySync(db, "account").bootstrap();
+  const error = { code: "invalid_session", message: "Unsupported field in session.history." };
+  expect(retryRestore(error, "pagedTasks", resume)?.mode).toBe("paged");
+  expect(retryRestore({ ...error, code: "other" }, "pagedTasks", resume)).toBeUndefined();
+  expect(retryRestore({ ...error, message: "Rejected" }, "pagedTasks", resume)).toBeUndefined();
+  const retry = new HistorySync(db, "account", false, "paged").bootstrap();
+  expect(retry.history).not.toHaveProperty("last_item_sequence");
+  expect(retryRestore(error, "paged", retry)).toBeUndefined();
+});
+
+test("oversized active state can be committed and resumed using a checkpoint", () => {
+  const large = { ...task, request: "x".repeat(7 * MiB) };
+  expect(apply({ upsert_tasks: [large], next_task_id: 2 }).outcome).toBe("committed");
+  const next = new HistorySync(db, "account").bootstrap();
+  expect(next).toMatchObject({ state_checkpoint: { revision: 1, last_update_id: "u1" } });
+  expect(next).not.toHaveProperty("state_snapshot");
+});
+
+test("a folder grown beyond the transfer limit cannot strand a committed history", () => {
+  const ciphertext = "x".repeat(4 * MiB);
+  expect(apply({ upsert_tasks: [task], next_task_id: 2, upsert_files: [{ ...file, ciphertext }] }).outcome).toBe("committed");
+  expect(apply({ update_id: "u2", upsert_files: [{ ...file, ciphertext, id: "f2" }] }).outcome).toBe("committed");
+  expect(new HistorySync(db, "account").bootstrap()).toMatchObject({
+    state_checkpoint: { revision: 2, last_update_id: "u2" },
+  });
 });

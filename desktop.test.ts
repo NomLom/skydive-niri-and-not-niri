@@ -6,17 +6,17 @@ import type { Scene } from "./drawing";
 import { SessionState, type Fields } from "./protocol";
 
 const ready = (id: string, type: string, fields: Fields = {}) =>
-  ({ op: "ready", command_id: id, command: { type, ...fields } });
+  ({ op: "ready", command_id: id, command: { type: type.startsWith("computer.") ? type : "computer." + type, ...fields } });
 const cancel = (id: string) => ({ op: "cancelled", command_id: id });
 
 async function fixture() {
   const state = new SessionState();
   state.answer({ session: { id: "local" }, transport: { type: "webrtc", sdp: "local" } });
-  state.created({ id: "local" }, undefined, 0);
+  state.created({ id: "local", state_revision: 0 }, undefined, 0);
   const reports: (CommandResult & { id: string })[] = [];
   const actions: Action[] = [], scenes: Scene[] = [];
   const display = { name: "fake", logical: { width: 1920, height: 1080 }, picture: { width: 1280, height: 720 } };
-  let releases = 0, seq = 0;
+  let releases = 0, seq = 1;
   const backends: Backends = {
     capture: {
       async open() { return display; }, close() {},
@@ -142,10 +142,11 @@ test("confirm.cancel bypasses the blocked review and never approves its next cli
 
 test("all drawing kinds, scoped replacement, canvas list and clear", async () => {
   const f = await fixture();
+  await f.frame();
   const { enqueue, scenes, reports } = f;
   await enqueue(ready("create", "computer.canvas", { origin: [10, 10], size: [500, 300], canvas_id: "panel" }));
   await enqueue(ready("list", "canvas.list"));
-  expect(reports.at(-1)?.output?.canvases).toHaveLength(1);
+  expect(reports.at(-1)?.output?.canvases).toEqual([{ canvas_id: "panel", status: "open" }]);
   for (const type of ["box", "fill", "rect", "platter", "line", "arc", "circle", "polyline", "label"]) {
     await enqueue(ready(type, "computer." + type, {
       canvas_id: "panel", drawing_id: type, from: [5, 8], to: [100, 80], at: [5, 12],
@@ -165,10 +166,13 @@ test("all drawing kinds, scoped replacement, canvas list and clear", async () =>
   expect(scenes.at(-1)?.shapes.at(-1)).toMatchObject({ text: "abc", size: 17 });
   await enqueue(ready("clear", "annotations.clear"));
   expect(scenes.at(-1)).toMatchObject({ shapes: [], canvases: [] });
+  await enqueue(ready("list2", "canvas.list"));
+  expect(reports.at(-1)?.output?.canvases).toEqual([{ canvas_id: "panel", status: "closed" }]);
 });
 
 test("preview changes are reversible and final commands render once", async () => {
   const f = await fixture();
+  await f.frame();
   await f.enqueue({ op: "begin", command_id: "a", command_type: "computer.label", preview: { at: [1, 2] } });
   await f.enqueue({ op: "delta", command_id: "a", append: "one" });
   expect(f.scenes.at(-1)?.shapes[0]?.text).toBe("one");
@@ -184,6 +188,7 @@ test("preview changes are reversible and final commands render once", async () =
 
 test("ink hold and lift, text background, selection, eraser and malformed points", async () => {
   const f = await fixture();
+  await f.frame();
   let id = 0;
   const ink = (tool: string, gesture: string, fields: Fields = {}) =>
     f.enqueue(ready(String(++id), "ink", { tool, gesture, ...fields }));
@@ -235,6 +240,7 @@ test("clock window rejects references to unsent frames and retired pictures", ()
 
 test("a failed draw does not mutate the scene and a stale preview never paints", async () => {
   const f = await fixture();
+  await f.frame();
   const draw = f.backends.overlay.render;
   f.backends.overlay.render = async () => { throw new Error("fake renderer gone"); };
   await f.enqueue(ready("a", "label", { at: [1, 2], text: "first" }));
@@ -262,6 +268,7 @@ test("relative pointer movement uses the last model cursor and rejects ambiguous
 
 test("a bad drawing or unsupported angle cannot alter the displayed scene", async () => {
   const f = await fixture();
+  await f.frame();
   await f.enqueue(ready("a", "line", { from: [10, 10], to: [10, 10] }));
   await f.enqueue(ready("b", "circle", { center: [10, 10], radius: -1 }));
   await f.enqueue(ready("c", "box", { from: [10, 10], to: [20, 2000] }));
@@ -272,6 +279,7 @@ test("a bad drawing or unsupported angle cannot alter the displayed scene", asyn
 
 test("the canvas limit produces the native error code", async () => {
   const f = await fixture();
+  await f.frame();
   for (let i = 0; i < 33; i++) {
     await f.enqueue(ready(String(i), "canvas", { origin: [1, 2], size: [300, 300] }));
   }
@@ -281,6 +289,7 @@ test("the canvas limit produces the native error code", async () => {
 
 test("cancellation restores the committed scene while an ink path is being drawn", async () => {
   const f = await fixture();
+  await f.frame();
   await f.enqueue(ready("label", "label", { at: [10, 20], text: "keep" }));
   const painted = Promise.withResolvers<void>();
   const draw = f.backends.overlay.render;
@@ -291,3 +300,58 @@ test("cancellation restores the committed scene while an ink path is being drawn
   expect(f.reports.at(-1)?.status).toBe("interrupted");
   expect(f.scenes.at(-1)?.shapes.map(s => s.text)).toEqual(["keep"]);
 }, 1000);
+
+test("cancelling a queued review also stops already queued later batches", async () => {
+  const f = await fixture();
+  await f.frame();
+  let reviews = 0;
+  f.backends.overlay.confirm = async () => { reviews++; return "continued"; };
+  void f.enqueue(ready("wait", "sleep", { ms: 20 }));
+  void f.enqueue(ready("a", "confirm", { action: "Review" }));
+  void f.enqueue(ready("b", "click"), ready("release", "release"));
+  await f.enqueue(cancel("a"));
+  expect(reviews).toBe(0);
+  expect(f.actions).toEqual([]);
+  expect(f.reports.map(r => [r.id, r.status])).toEqual([
+    ["wait", "succeeded"], ["b", "skipped"], ["release", "succeeded"],
+  ]);
+});
+
+test("unstamped drawings and previews cannot reuse an invalidated context", async () => {
+  const f = await fixture();
+  await f.frame();
+  f.queue.interrupt();
+  await f.frame();
+  await f.enqueue({ op: "begin", command_id: "a", command_type: "computer.label",
+    preview: { at: [1, 2], text: "draft" } });
+  await f.enqueue(ready("a", "label", { at: [1, 2], text: "final" }));
+  expect(f.scenes).toHaveLength(0);
+  expect(f.reports[0]?.code).toBe("stale_context");
+  await f.enqueue(ready("b", "canvas.list"));
+  expect(f.reports[1]?.status).toBe("succeeded");
+});
+
+test("button-only drag holds through moves until release", async () => {
+  const f = await fixture();
+  await f.frame();
+  await f.enqueue(ready("a", "drag", { button: "left" }),
+    ready("b", "move", { x: { absolute: 10 }, y: { absolute: 12 } }), ready("c", "release"));
+  expect(f.actions).toMatchObject([{ type: "down", button: "left" }, { type: "move", at: { x: 15, y: 18 } }]);
+  expect(f.releases()).toBe(1);
+  expect(f.reports.map(r => r.status)).toEqual(["succeeded", "succeeded", "succeeded"]);
+});
+
+test("actions enqueued before a user or review receipt remain stale", async () => {
+  const f = await fixture();
+  await f.frame();
+  for (const review of [false, true]) {
+    let id: unknown;
+    if (review) f.state.result("c", { status: "succeeded" }, true, [], m => { id = m.event_id; });
+    else id = f.state.submit("go", () => {});
+    const pending = f.enqueue(ready(String(id), "click"));
+    f.state.receipt({ client_event_id: id, submission_id: review ? undefined : id, delivery: "inference_transport" });
+    await pending;
+    expect(f.reports.at(-1)?.code).toBe("stale_context");
+  }
+  expect(f.actions).toHaveLength(0);
+});

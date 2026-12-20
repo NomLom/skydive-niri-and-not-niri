@@ -86,11 +86,14 @@ export async function requestClose(dc: RTCDataChannel, message: Message) {
   }
 }
 
+type InputKind = "user" | "commandResult" | "reviewResult";
+const historyKeys = ["id", "number", "resume", "retention_days", "remaining_items", "last_item_sequence"];
+
 export class SessionState {
   private answerId?: string;
   private phase: "opening" | "ready" | "closing" | "closed" = "opening";
-  private inputs = new Map<string, string>();
-  private nextBatch?: number;
+  private inputs = new Map<string, InputKind>();
+  private nextBatch = 1;
   private terminal = new Set<string>();
   private cancelled = new Set<string>();
   private pending = new Map<string, { controller: AbortController; type: string }>();
@@ -105,16 +108,16 @@ export class SessionState {
     return answer.sdp;
   }
 
-  created(session: Fields, expected: { id: string; number: number; resume: boolean } | undefined, revision: number) {
+  created(session: Fields, expected: Fields | undefined, revision: number) {
     check(this.phase === "opening" && this.answerId, "Unexpected session.created");
     check(session.id === this.answerId, "Session ID mismatch");
-    if (expected?.resume || session.state_revision != null)
-      check(session.state_revision === revision, "Restored state revision mismatch");
-    if (expected && (expected.resume || session.history != null)) {
+    check(session.state_revision === revision, "Restored state revision mismatch");
+    if (expected) {
       const history = object(session.history);
-      check(history.id === expected.id && (history.number == null || history.number === expected.number),
-        "Restored history mismatch");
-    }
+      check(historyKeys.every(k => k === "last_item_sequence"
+        ? (history[k] ?? null) === (expected[k] ?? null)
+        : expected[k] != null && history[k] === expected[k]), "Restored history mismatch");
+    } else check(session.history == null, "Unexpected history");
     this.phase = "ready";
     return this.answerId;
   }
@@ -123,51 +126,84 @@ export class SessionState {
     check(this.ready, "Session is not ready");
     const size = Buffer.byteLength(text);
     check(size >= 1 && size <= 8192, "Input must be 1–8192 UTF-8 bytes");
-    const submission_id = crypto.randomUUID();
-    const message = event("input.text.append", { text, source: "typed", submission_id });
+    const message = event("input.text.append", { text, source: "typed" });
     const id = identifier(message.event_id);
-    this.inputs.set(id, submission_id);
+    message.submission_id = id;
+    this.track(message, "user", send);
+    return id;
+  }
+
+  private track(message: Message, kind: InputKind, send: (message: Message) => void) {
+    const id = identifier(message.event_id);
+    this.inputs.set(id, kind);
     try { send(message); } catch (e) { this.inputs.delete(id); throw e; }
-    return submission_id;
+  }
+
+  result(id: string, result: { status: string; output?: Fields }, review: boolean,
+         heldModifiers: string[], send: (message: Message) => void) {
+    check(this.ready, "Session is not ready");
+    const message = event("computer.command.results", {
+      results: [{ command_id: id, ...result }], held_modifiers: heldModifiers,
+    });
+    if (review || result.status !== "succeeded" || result.output != null)
+      this.track(message, review ? "reviewResult" : "commandResult", send);
+    else send(message);
+  }
+
+  get awaitingContext() {
+    for (const kind of this.inputs.values()) if (kind !== "commandResult") return true;
+    return false;
   }
 
   receipt(message: Fields) {
     const id = identifier(message.client_event_id);
-    const submission = this.inputs.get(id);
-    check(this.ready && submission && message.delivery === "inference_transport" &&
-      (message.submission_id == null || message.submission_id === submission), "Invalid input receipt");
+    const kind = this.inputs.get(id);
+    check(this.ready && kind && message.delivery === "inference_transport" &&
+      (kind === "user" ? message.submission_id === id : message.submission_id == null), "Invalid input receipt");
     this.inputs.delete(id);
-    return submission;
+    return kind;
   }
 
   rejectInput(message: Fields) {
     if (typeof message.client_event_id !== "string") return;
-    const submission = this.inputs.get(message.client_event_id);
+    const kind = this.inputs.get(message.client_event_id);
     this.inputs.delete(message.client_event_id);
-    return submission;
+    return kind;
+  }
+
+  // A queued review can disappear before CommandQueue reaches it. Cancel its
+  // dependents here, preserving preceding commands and explicit releases.
+  private cancelReview(id: string) {
+    let after = false;
+    for (const [key, entry] of this.pending) {
+      if (key === id) after = true;
+      if (after && !["confirm.cancel", "release"].includes(entry.type))
+        entry.controller.abort("review_cancelled");
+    }
   }
 
   // Register cancellation on receipt, even while a previously queued batch is running.
-  batch(message: Fields) {
+  batch(message: Fields, incomplete = false) {
     check(this.ready && Array.isArray(message.updates), "Invalid command batch");
-    const seq = integer(message.batch_seq);
-    if (this.nextBatch !== undefined) {
-      if (seq < this.nextBatch) return [];
-      check(seq === this.nextBatch, "Command batch gap");
-    }
+    const seq = integer(message.batch_seq, 1);
+    check(seq === this.nextBatch, "Command batch gap or duplicate");
+    check(!incomplete, "Command inside an incomplete Skydive state edit");
     const updates = message.updates.map(object);
     if (message.input_video_capture_ntp_ms != null) integer(message.input_video_capture_ntp_ms);
     check(this.pending.size + updates.length <= 4096, "Desktop queue full");
     for (const u of updates) {
       check(["ready", "begin", "delta", "cancelled"].includes(String(u.op)), "Invalid command update");
       identifier(u.command_id);
-      if (u.op === "ready") object(u.command);
+      const type = u.op === "ready" ? object(u.command).type : u.command_type;
+      if (u.op === "ready" || type != null)
+        check(identifier(type).startsWith("computer."), "Invalid command prefix");
       if (u.input_video_capture_ntp_ms != null) integer(u.input_video_capture_ntp_ms);
     }
     this.nextBatch = seq + 1;
     for (const u of updates) {
       const id = identifier(u.command_id);
       if (u.op === "cancelled") {
+        if (this.pending.get(id)?.type === "confirm") this.cancelReview(id);
         this.cancelled.add(id);
         this.pending.get(id)?.controller.abort("cancelled");
         this.pending.delete(id);
@@ -177,8 +213,8 @@ export class SessionState {
       const command = u.op === "ready" ? object(u.command) : undefined;
       const type = String(command?.type ?? u.command_type ?? "").replace(/^computer\./, "");
       if (type === "confirm.cancel" && command) {
-        for (const pending of this.pending.values())
-          if (pending.type === "confirm") pending.controller.abort("review_cancelled");
+        for (const [key, pending] of this.pending)
+          if (pending.type === "confirm") { this.cancelReview(key); break; }
       }
       const entry = this.pending.get(id) ?? { controller: new AbortController(), type };
       if (type) entry.type = type;

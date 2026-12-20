@@ -4,11 +4,11 @@ import { decode, encode, KiB, MAX_EVENT, MiB, offerBody, openChannel, selectedDo
   type Message } from "./protocol";
 
 const answer = { session: { id: "s" }, transport: { type: "webrtc", sdp: "v=0" } };
-const history = { id: "history-1", number: 1, resume: false };
+const history = { id: "history-1", number: 1, resume: false, remaining_items: 0, retention_days: 30 };
 function opened() {
   const state = new SessionState();
   state.answer(answer);
-  state.created({ id: "s" }, history, 0);
+  state.created({ id: "s", state_revision: 0, history }, history, 0);
   return state;
 }
 
@@ -49,7 +49,15 @@ describe("Skydive v1", () => {
     expect(() => state.created({ id: "s", state_revision: 3 }, resume, 3)).toThrow();
     expect(() => state.created({ id: "s", state_revision: 3, history: { id: "other" } }, resume, 3)).toThrow();
     expect(state.ready).toBeFalse();
-    state.created({ id: "s", state_revision: 3, history }, resume, 3);
+    expect(() => state.created({ id: "s" }, history, 0)).toThrow();
+    expect(() => state.created({ id: "s", state_revision: 0 }, history, 0)).toThrow();
+    expect(() => state.created({ id: "s", state_revision: 0, history }, undefined, 0)).toThrow();
+    for (const field of ["id", "number", "resume", "remaining_items", "retention_days", "last_item_sequence"]) {
+      const expected = { ...resume, last_item_sequence: 23 };
+      const actual = { ...expected, [field]: field === "resume" ? false : undefined };
+      expect(() => state.created({ id: "s", state_revision: 3, history: actual }, expected, 3)).toThrow();
+    }
+    state.created({ id: "s", state_revision: 3, history: resume }, resume, 3);
     expect(() => state.created({ id: "s" }, history, 0)).toThrow();
     expect(state.closing()?.type).toBe("session.close");
     expect(state.closing()).toBeUndefined();
@@ -69,8 +77,35 @@ describe("Skydive v1", () => {
     const receipt = { delivery: "inference_transport", submission_id, client_event_id: sent[0]!.event_id };
     expect(() => state.receipt({ ...receipt, delivery: "wrong" })).toThrow();
     expect(() => state.receipt({ ...receipt, submission_id: "wrong" })).toThrow();
-    expect(state.receipt(receipt)).toBe(submission_id);
+    expect(sent[0]?.event_id).toBe(submission_id);
+    expect(state.awaitingContext).toBeTrue();
+    expect(() => state.receipt({ ...receipt, submission_id: undefined })).toThrow();
+    expect(state.receipt(receipt)).toBe("user");
+    expect(state.awaitingContext).toBeFalse();
     expect(() => state.receipt(receipt)).toThrow();
+  });
+
+  test("only output, non-success and review results have single-use receipts", () => {
+    const state = opened();
+    let receipt = {};
+    const send = (m: Message) => {
+      expect(m.type).toBe("computer.command.results");
+      receipt = { client_event_id: m.event_id, delivery: "inference_transport" };
+    };
+    state.result("ok", { status: "succeeded" }, false, [], send);
+    expect(() => state.receipt(receipt)).toThrow();
+    for (const status of ["skipped", "failed", "interrupted", "succeeded"]) {
+      state.result("c", { status, output: status === "succeeded" ? { canvases: [] } : undefined }, false, [], send);
+      expect(state.awaitingContext).toBeFalse();
+      expect(state.receipt(receipt)).toBe("commandResult");
+      expect(() => state.receipt(receipt)).toThrow();
+    }
+    state.result("review", { status: "succeeded", output: { review: "continued" } }, true, [], send);
+    expect(state.awaitingContext).toBeTrue();
+    expect(state.receipt(receipt)).toBe("reviewResult");
+    expect(state.awaitingContext).toBeFalse();
+    expect(() => state.result("fail", { status: "failed" }, true, [], () => { throw Error(); })).toThrow();
+    expect(state.awaitingContext).toBeFalse();
   });
 
   test("uses only an available primary selection", () => {
@@ -98,9 +133,12 @@ describe("Skydive v1", () => {
 
   test("batch gap, repeated command and cancellation", () => {
     const state = opened();
-    const updates = [{ op: "ready", command_id: "cmd1", command: { type: "wait" } }];
+    const updates = [{ op: "ready", command_id: "cmd1", command: { type: "computer.wait" } }];
+    for (const batch_seq of [0, 2]) expect(() => state.batch({ batch_seq, updates })).toThrow();
+    expect(() => state.batch({ batch_seq: 1, updates: [{ ...updates[0], command: { type: "click" } }] })).toThrow("prefix");
+    expect(() => state.batch({ batch_seq: 1, updates }, true)).toThrow("incomplete");
     expect(state.batch({ batch_seq: 1, updates })).toHaveLength(1);
-    expect(state.batch({ batch_seq: 1, updates })).toHaveLength(0);
+    expect(() => state.batch({ batch_seq: 1, updates })).toThrow("duplicate");
     expect(() => state.batch({ batch_seq: 3, updates })).toThrow("gap");
     state.batch({ batch_seq: 2, updates: [{ op: "cancelled", command_id: "cmd1" }] });
     expect(state.claim("cmd1")).toBeFalse();
