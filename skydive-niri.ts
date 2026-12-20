@@ -771,14 +771,16 @@ export class SkydiveSession {
           const error = object(message.error);
           const reason = String(error.message ?? "Server error");
           if (!state.ready) return fail(retryRestore(error, mode, sync.bootstrap()) ?? reason);
-          const kind = state.rejectInput(message);
-          if (kind === "user") {
-            const task = this.history.localTask(message.client_event_id);
-            if (task != null) this.history.finishTask(task, "dismissed");
-            if (task === this.currentTaskId) this.currentTaskId = null;
-          }
-          if (kind === "user" || kind === "reviewResult") this.interrupt();
           console.error("[server]", reason);
+          const kind = state.rejectInput(error);
+          if (!kind && error.client_event_id != null) return;
+          if (kind === "user" || kind === "reviewResult") this.interrupt();
+          if (kind === "user") {
+            const task = this.history.localTask(error.client_event_id);
+            if (task != null) this.history.finishTask(task, "dismissed");
+            if (task !== this.currentTaskId) return;
+            this.currentTaskId = null;
+          }
           this.onTurnEnd?.("server error");
           return;
         }

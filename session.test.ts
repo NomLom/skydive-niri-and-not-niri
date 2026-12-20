@@ -100,6 +100,53 @@ test("user receipt invalidates frames sent between submit and acknowledgment", a
   expect(f.errors).toEqual([]);
 });
 
+test("a nested user error dismisses only its submission and leaves other turns pending", async () => {
+  const f = await fixture();
+  f.session.sendText("first");
+  f.session.sendText("second");
+  const [first, second] = f.sent;
+  const turn = f.session.waitTurn(1);
+  f.receive({ type: "error", client_event_id: second!.event_id,
+    error: { client_event_id: "unknown", message: "unrelated" } });
+  expect(f.session.history.listTasks().map(t => t.state)).toEqual(["active", "active"]);
+  f.receive({ type: "error", error: { client_event_id: first!.event_id, message: "rejected" } });
+  expect(f.session.history.listTasks().map(t => t.state)).toEqual(["active", "dismissed"]);
+  expect(f.state.awaitingContext).toBeTrue();
+  f.accept(second!);
+  expect(f.state.awaitingContext).toBeFalse();
+  await f.commands({ type: "computer.stop" });
+  expect(await turn).toBe("stop");
+  expect(f.session.history.listTasks().map(t => t.state)).toEqual(["done", "dismissed"]);
+  expect(f.errors).toEqual([]);
+});
+
+test("a rejected user input clears its task and releases the context gate", async () => {
+  const f = await fixture();
+  f.session.sendText("test");
+  const turn = f.session.waitTurn(1);
+  f.receive({ type: "error", error: { client_event_id: f.sent[0]!.event_id, message: "rejected" } });
+  expect(f.state.awaitingContext).toBeFalse();
+  expect(await turn).toBe("server error");
+  await f.commands({ type: "computer.stop" });
+  expect(f.session.history.listTasks()[0]?.state).toBe("dismissed");
+  expect(f.errors).toEqual([]);
+});
+
+test("a rejected review releases the context gate and invalidates old frames", async () => {
+  const f = await fixture();
+  const stamp = f.frame();
+  await f.commands({ type: "computer.confirm", at: [20, 30], action: "Continue?", ms: 5000 });
+  expect(f.state.awaitingContext).toBeTrue();
+  f.receive({ type: "error", error: { client_event_id: f.sent[0]!.event_id, message: "rejected" } });
+  expect(f.state.awaitingContext).toBeFalse();
+  const click = { type: "computer.click", at: [20, 30] };
+  await f.batch(stamp, click);
+  expect(f.actions).toEqual([]);
+  await f.batch(f.frame(stamp + 100), click);
+  expect(f.actions).toHaveLength(1);
+  expect(f.errors).toEqual([]);
+});
+
 test("an incomplete edit is visible to the immediately following command", async () => {
   const f = await fixture();
   f.frame();
