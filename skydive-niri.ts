@@ -786,13 +786,14 @@ export class SkydiveSession {
           console.error("[server]", reason);
           const kind = state.rejectInput(error);
           if (!kind && error.client_event_id != null) return;
-          if (kind === "user" || kind === "reviewResult") this.interrupt();
           if (kind === "user") {
             const task = this.history.localTask(error.client_event_id);
-            if (task != null) this.history.finishTask(task, "dismissed");
+            if (task == null) return;
+            this.history.finishTask(task, "dismissed");
             if (task !== this.selection.local) return;
+            this.interrupt();
             this.selectTask();
-          }
+          } else if (kind === "reviewResult") this.interrupt();
           this.onTurnEnd?.("server error");
           return;
         }

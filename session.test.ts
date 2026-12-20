@@ -134,6 +134,25 @@ test("a nested user error dismisses only its submission and leaves other turns p
   expect(f.errors).toEqual([]);
 });
 
+test("a late user rejection preserves the newer turn's queued commands and fresh frames", async () => {
+  const f = await fixture();
+  f.session.sendText("first");
+  f.session.sendText("second");
+  const [first, second] = f.sent;
+  f.accept(second!);
+  const turn = f.session.waitTurn(1);
+  const stamp = f.frame();
+  const queued = f.commands({ type: "computer.canvas.list" });
+  f.receive({ type: "error", error: { client_event_id: first!.event_id, message: "late rejection" } });
+  await queued;
+  expect(f.sent.at(-1)?.results).toMatchObject([{ status: "succeeded" }]);
+  await f.batch(stamp, { type: "computer.click", at: [12, 34] }, { type: "computer.stop" });
+  expect(f.actions).toHaveLength(1);
+  expect(await turn).toBe("stop");
+  expect(f.session.history.listTasks().map(t => t.state)).toEqual(["done", "dismissed"]);
+  expect(f.errors).toEqual([]);
+});
+
 test("a rejected user input clears its task and releases the context gate", async () => {
   const f = await fixture();
   f.session.sendText("test");
