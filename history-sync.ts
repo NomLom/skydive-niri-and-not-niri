@@ -387,7 +387,8 @@ export class HistorySync {
   private readonly expired: Set<string>;
   private readonly preserve: boolean;
   private readonly pruned: boolean;
-  private readonly retired = new Map<string, Buffer>();
+  // A missing original must stay unavailable even if the live ID is reused.
+  private readonly retired = new Map<string, Buffer | null>();
   private readonly originalAttachments: Map<string, Attachment>;
   private assembling?: { id: string; chunks: Chunks };
   private pending?: Pending;
@@ -513,7 +514,7 @@ export class HistorySync {
     const id = identifier(update.update_id);
     const digest = updateDigest(update);
     const refs = attachments(next);
-    const retired = new Map<string, Buffer>();
+    const retired = new Map<string, Buffer | null>();
     this.db.transaction(() => {
       const changed = this.db.run(
         `UPDATE sync_state SET revision=?, snapshot=?, last_update=NULL, last_digest=?, last_activity=?
@@ -521,17 +522,17 @@ export class HistorySync {
         [next.revision, JSON.stringify(next), digest, this.now(), this.scope, this.history.id, this.revision, this.writerEpoch]
       );
       if (changed.changes !== 1) throw new Conflict("Stale history writer");
+      for (const blobId of attachments(this.snapshot).keys()) {
+        if (refs.has(blobId) && !received.has(blobId)) continue;
+        if (this.originalAttachments.has(blobId) && !this.retired.has(blobId)) {
+          const row = this.readAttachment(blobId);
+          retired.set(blobId, row ? Buffer.from(row.bytes) : null);
+        }
+        this.db.run("DELETE FROM sync_attachments WHERE history_id=? AND id=?", [this.history.id, blobId]);
+      }
       for (const [blobId, data] of received) {
         this.db.run("INSERT INTO sync_attachments VALUES (?,?,?,?)",
           [this.history.id, blobId, refs.get(blobId)!.media, data]);
-      }
-      for (const blobId of attachments(this.snapshot).keys()) {
-        if (refs.has(blobId)) continue;
-        if (this.originalAttachments.has(blobId)) {
-          const row = this.readAttachment(blobId);
-          if (row) retired.set(blobId, Buffer.from(row.bytes));
-        }
-        this.db.run("DELETE FROM sync_attachments WHERE history_id=? AND id=?", [this.history.id, blobId]);
       }
     }).immediate();
     for (const [key, bytes] of retired) this.retired.set(key, bytes);
@@ -578,11 +579,14 @@ export class HistorySync {
     // Only restores of already-stored state can defer these rows.
     check(byteLength({ ...next, items: [] }) <= SNAPSHOT, "Tasks and files exceed the bootstrap limit");
     const cited = citedItems(next);
+    const changedItems = new Set<string>();
     // Check upserts against the final file references before collecting older
     // orphans (0x100457f48, 0x10045a094). commit() retires their blobs atomically.
     for (const value of upsertItems) {
       const item = object(value);
-      check(!requiresCitation(item) || cited.has(identifier(item.id)), "Reference-only history has no citing file");
+      const id = identifier(item.id);
+      check(!requiresCitation(item) || cited.has(id), "Reference-only history has no citing file");
+      changedItems.add(id);
     }
     if (changed.size || deleted.size || deleteFiles.length)
       next.items = next.items.filter(item => !requiresCitation(item) || cited.has(identifier(item.id)));
@@ -593,9 +597,9 @@ export class HistorySync {
       const old = known.get(a.id);
       if (old) {
         check(old.item === a.item && old.size === a.size && old.media === a.media, "Attachment identity changed");
-        continue;
+        // A matching manifest alone does not prove that its live bytes still exist (0x1004577ec).
+        if (!changedItems.has(a.item) || this.hasLiveAttachment(a)) continue;
       }
-      check(!this.retired.has(a.id), "Attachment ID already used by the archive");
       size += a.size;
       check(size <= MAX_ATTACHMENTS, "Attachments exceed update limit");
       missing.push(a);
@@ -617,6 +621,12 @@ export class HistorySync {
     return this.advance(pending);
   }
 
+  private hasLiveAttachment({ id, media, size }: Attachment) {
+    return this.db.query(
+      "SELECT 1 FROM sync_attachments WHERE history_id=? AND id=? AND media=? AND length(bytes)=?"
+    ).get(this.history.id, id, media, size) !== null;
+  }
+
   private readAttachment(id: string) {
     return this.db.query<{ bytes: Uint8Array }, [string, string]>(
       "SELECT bytes FROM sync_attachments WHERE history_id=? AND id=?"
@@ -630,7 +640,8 @@ export class HistorySync {
     const ref = this.originalAttachments.get(attachment_id);
     // Read the epoch and the blob from the same SQLite snapshot.
     const bytes = ref && this.db.transaction(() => {
-      if (this.isCurrent()) return this.retired.get(attachment_id) ?? this.readAttachment(attachment_id)?.bytes;
+      if (!this.isCurrent()) return;
+      return this.retired.has(attachment_id) ? this.retired.get(attachment_id) : this.readAttachment(attachment_id)?.bytes;
     })();
     if (!ref || !bytes || !matchesManifest(bytes, ref)) {
       yield encode(event("memory.attachment.unavailable", { attachment_id, transfer_id }));

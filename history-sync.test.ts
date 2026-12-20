@@ -309,6 +309,69 @@ describe("history transfers", () => {
     expect(replies(readBlob, reader)[0]).toMatchObject({ ...readBlob, type: "memory.attachment.unavailable" });
   });
 
+  test("restoring a citation downloads the retired blob again and preserves the original archive", () => {
+    saveBlob();
+    const resumed = new HistorySync(db, "account");
+    resumed.confirm();
+    const { upsert_files, upsert_items } = withAttachment(3);
+    const cite = upsert_files[0]!;
+    const uncite = (revision: number) => apply({ update_id: "u" + revision,
+      upsert_files: [{ ...cite, revision, referenced_item_ids: [] }] }, resumed);
+    const live = () => replies(readBlob, new HistorySync(db, "account"))[0]!;
+    expect(uncite(2)).toMatchObject({ outcome: "committed", revision: 2 });
+    expect(live().type).toBe("memory.attachment.unavailable");
+
+    const restore = { update_id: "u3", upsert_files: [{ ...cite, revision: 3 }], upsert_items };
+    const request = apply(restore, resumed);
+    expect(request).toMatchObject({ type: "memory.attachment.request", update_id: "u3", attachment_id: blobId });
+    expect(replies(readBlob, resumed)[0]?.data).toBe("YWJj");
+    expect(replies(piece(request, Buffer.from("abd")), resumed)[0]).toMatchObject({ outcome: "rejected", revision: 2 });
+    expect(storedState().items).toEqual([]);
+    const retry = apply(restore, resumed);
+    expect(replies(piece(retry, Buffer.from("abc")), resumed)[0]).toMatchObject({ outcome: "committed", revision: 3 });
+    expect(live().data).toBe("YWJj");
+
+    // Damage only the second copy so a second retirement cannot silently replace the first.
+    db.run("UPDATE sync_attachments SET bytes=? WHERE id=?", [Buffer.from("abd"), blobId]);
+    expect(live().type).toBe("memory.attachment.unavailable");
+    expect(replies(readBlob, resumed)[0]?.data).toBe("YWJj");
+    expect(uncite(4)).toMatchObject({ outcome: "committed", revision: 4 });
+    expect(db.query("SELECT 1 FROM sync_attachments").get()).toBeNull();
+    expect(replies(readBlob, resumed)[0]?.data).toBe("YWJj");
+  });
+
+  test("only an upsert of the affected observation requests a missing live blob", () => {
+    saveBlob();
+    const resumed = new HistorySync(db, "account");
+    resumed.confirm();
+    const observation = withAttachment(3).upsert_items[0]!;
+    const revise = (revision: number) => apply({ update_id: "edit" + revision,
+      upsert_items: [{ ...observation, revision }] }, resumed);
+    expect(revise(2).outcome).toBe("committed");
+    db.run("UPDATE sync_attachments SET history_id='other' WHERE id=?", [blobId]);
+    expect(apply({ update_id: "other", upsert_items: [{ ...item, id: "session1/window0/item000002" }] }, resumed)
+      .outcome).toBe("committed");
+    const request = revise(3);
+    expect(request).toMatchObject({ type: "memory.attachment.request", update_id: "edit3", attachment_id: blobId });
+    expect(replies(piece(request, Buffer.from("abc")), resumed)[0]).toMatchObject({ outcome: "committed", revision: 4 });
+    expect(replies(readBlob, resumed)[0]?.type).toBe("memory.attachment.unavailable");
+    expect(replies(readBlob, new HistorySync(db, "account"))[0]?.data).toBe("YWJj");
+  });
+
+  test("a truncated live blob is replaced atomically on observation upsert", () => {
+    saveBlob();
+    db.run("UPDATE sync_attachments SET bytes=? WHERE id=?", [Buffer.from("a"), blobId]);
+    const update = { update_id: "fix", upsert_items: [{ ...withAttachment(3).upsert_items[0], revision: 2 }] };
+    const request = apply(update);
+    expect(request.type).toBe("memory.attachment.request");
+    db.exec("CREATE TRIGGER broken BEFORE INSERT ON sync_attachments BEGIN SELECT RAISE(ABORT,'test'); END;");
+    expect(replies(piece(request, Buffer.from("abc")))[0]).toMatchObject({ outcome: "rejected", revision: 1 });
+    expect(db.query("SELECT length(bytes) AS size FROM sync_attachments").get()).toEqual({ size: 1 });
+    db.exec("DROP TRIGGER broken");
+    expect(replies(piece(apply(update), Buffer.from("abc")))[0]).toMatchObject({ outcome: "committed", revision: 2 });
+    expect(replies(readBlob, new HistorySync(db, "account"))[0]?.data).toBe("YWJj");
+  });
+
   test("attachment round trip, isolation and deletion", () => {
     const blob = randomBytes(32 * KiB + 5);
     const attachment_id = createHash("sha256").update(blob).digest("hex");
