@@ -1,0 +1,293 @@
+import { expect, test } from "bun:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { CommandQueue, Desktop, FrameContext, controlLevel, ntpNow,
+  type Action, type Backends, type CommandResult } from "./desktop";
+import type { Scene } from "./drawing";
+import { SessionState, type Fields } from "./protocol";
+
+const ready = (id: string, type: string, fields: Fields = {}) =>
+  ({ op: "ready", command_id: id, command: { type, ...fields } });
+const cancel = (id: string) => ({ op: "cancelled", command_id: id });
+
+async function fixture() {
+  const state = new SessionState();
+  state.answer({ session: { id: "local" }, transport: { type: "webrtc", sdp: "local" } });
+  state.created({ id: "local" }, undefined, 0);
+  const reports: (CommandResult & { id: string })[] = [];
+  const actions: Action[] = [], scenes: Scene[] = [];
+  const display = { name: "fake", logical: { width: 1920, height: 1080 }, picture: { width: 1280, height: 720 } };
+  let releases = 0, seq = 0;
+  const backends: Backends = {
+    capture: {
+      async open() { return display; }, close() {},
+      async capture() { return { nalus: [Buffer.from("frame")], capturedAt: ntpNow(), monotonic: performance.now() }; },
+    },
+    input: { isolated: false, heldModifiers: [], async release() { releases++; },
+      async perform(action) { actions.push(action); } },
+    overlay: {
+      drawing: true, confirmation: true, angle() {}, async start() {}, stop() {}, setMicState() {}, setTask() {},
+      async render(scene) { scenes.push(structuredClone(scene)); },
+      async confirm() { return "continued"; },
+    },
+  };
+  const desktop = new Desktop(backends);
+  const queue = new CommandQueue(state, desktop, (id, _, result) => reports.push({ ...result, id }), e => { throw e; });
+  await desktop.open(new AbortController().signal, () => queue.interrupt());
+  const enqueue = (...updates: Fields[]) => queue.enqueue({ batch_seq: seq++, updates });
+  const frame = () => desktop.frame(() => {});
+  return { state, queue, desktop, backends, reports, actions, scenes, enqueue, frame, releases: () => releases };
+}
+
+test("desktop backend capabilities and picture-to-logical scaling", async () => {
+  const f = await fixture();
+  expect(controlLevel(f.backends)).toBe(0);
+  expect(f.desktop.features.timing.client_action_freshness).toBeTrue();
+  expect(f.desktop.features.drawing.supported).toEqual(["canvas", "canvas.list", "ink", "annotations.clear"]);
+  await f.frame();
+  await f.enqueue(ready("m", "computer.move", { x: { absolute: 32 }, y: 12 }));
+  expect(f.actions[0]).toMatchObject({ type: "move", at: { x: 48, y: 18 } });
+  Object.assign(f.backends.overlay, { drawing: false, confirmation: false });
+  expect(f.desktop.features.drawing.supported).toEqual([]);
+  expect(f.desktop.features.command_extensions).toEqual(["hangup"]);
+  for (const type of ["confirm", "ink", "drawing.box", "unknown"])
+    await f.enqueue(ready(type, type, { text: "missing overlay" }));
+  expect(f.reports.slice(1).every(r => r.status === "failed")).toBeTrue();
+});
+
+test("stale, future and invalidated contexts never reach input", async () => {
+  const frames = new FrameContext();
+  frames.sent(0, 12000, 12100, 10);
+  expect(frames.current(11949, 20)).toBeFalse();
+  expect(frames.current(11950, 20)).toBeTrue();
+  expect(frames.current(12151, 20)).toBeFalse();
+  expect(frames.current(12000, 20)).toBeTrue();
+  expect(frames.current(13000, 20)).toBeFalse();
+  expect(frames.current(undefined, 5011)).toBeFalse();
+  frames.invalidate();
+  frames.sent(0, 14000, 14100, 60);
+  expect(frames.current(14000, 60)).toBeFalse();
+  const f = await fixture();
+  await f.enqueue(ready("a", "press", { key: "a" }));
+  await f.frame();
+  await f.enqueue({ command_id: "b", op: "begin", input_video_capture_ntp_ms: 1 });
+  await f.enqueue(ready("b", "press", { key: "b" }), ready("c", "press", { key: "c" }));
+  expect(f.reports.map(r => r.code)).toEqual(["stale_context", "stale_context", "stale_context"]);
+  expect(f.actions).toHaveLength(0);
+  f.queue.interrupt();
+  await delay(3);
+  await f.frame();
+  await f.enqueue({ ...ready("d", "press", { key: "d" }), input_video_capture_ntp_ms: ntpNow() });
+  expect(f.actions).toHaveLength(1);
+});
+
+test("in-flight capture cannot revoke a user interruption", async () => {
+  const f = await fixture();
+  const pending = f.frame();
+  f.queue.interrupt();
+  await pending;
+  expect(f.desktop.frames.current(undefined)).toBeFalse();
+});
+
+test("cancelling a running sleep interrupts promptly and skips the rest of that batch", async () => {
+  const f = await fixture();
+  await f.frame();
+  const batch = f.enqueue(ready("one", "sleep", { ms: 30000 }), ready("two", "click"));
+  await delay(10);
+  await f.enqueue(cancel("one"));
+  await batch;
+  expect(f.reports.map(r => r.status)).toEqual(["interrupted", "skipped"]);
+  expect(f.actions).toHaveLength(0);
+  expect(f.releases()).toBeGreaterThan(0);
+}, 1000);
+
+test("cancel and disconnect unblock pending safety checks or backend work", async () => {
+  const f = await fixture();
+  await f.frame();
+  f.state.safety({ type: "computer.safety.started", check_id: "s" });
+  void f.enqueue(ready("cancel", "click"));
+  await delay(1);
+  await f.enqueue(cancel("cancel"));
+  expect(f.actions).toHaveLength(0);
+  f.state.safety({ type: "computer.safety.finished", check_id: "s", outcome: "allowed" });
+  const started = Promise.withResolvers<void>();
+  f.backends.input.perform = async (_, __, signal) => {
+    started.resolve();
+    await delay(30000, undefined, { signal });
+  };
+  void f.enqueue(ready("hold", "hold", { key: "shift" }));
+  await started.promise;
+  f.state.closed();
+  f.desktop.stop();
+  await f.queue.drain();
+  expect(f.releases()).toBeGreaterThan(0);
+  expect(f.reports.some(r => r.id === "hold")).toBeFalse();
+}, 1000);
+
+test("confirm.cancel bypasses the blocked review and never approves its next click", async () => {
+  const f = await fixture();
+  await f.frame();
+  const started = Promise.withResolvers<void>();
+  f.backends.overlay.confirm = async (_, __, ___, ____, signal) => {
+    started.resolve();
+    await delay(30_000, undefined, { signal });
+    return "continued";
+  };
+  void f.enqueue(ready("a", "computer.confirm", { action: "test" }), ready("b", "click"));
+  await started.promise;
+  await f.enqueue(ready("c", "computer.confirm.cancel"));
+  expect(f.reports.map(r => r.status)).toEqual(["interrupted", "skipped", "succeeded"]);
+  expect(f.reports[0]!.code).toBe("review_cancelled");
+  expect(f.actions).toHaveLength(0);
+}, 1000);
+
+test("all drawing kinds, scoped replacement, canvas list and clear", async () => {
+  const f = await fixture();
+  const { enqueue, scenes, reports } = f;
+  await enqueue(ready("create", "computer.canvas", { origin: [10, 10], size: [500, 300], canvas_id: "panel" }));
+  await enqueue(ready("list", "canvas.list"));
+  expect(reports.at(-1)?.output?.canvases).toHaveLength(1);
+  for (const type of ["box", "fill", "rect", "platter", "line", "arc", "circle", "polyline", "label"]) {
+    await enqueue(ready(type, "computer." + type, {
+      canvas_id: "panel", drawing_id: type, from: [5, 8], to: [100, 80], at: [5, 12],
+      center: { x: 20, y: 28 }, radius: 22, start_degrees: 10, end_degrees: 115,
+      points: [[0, 2], [50, 80]], text: "日本語", style: { color: "#038", width: 3 },
+    }));
+  }
+  await enqueue(ready("replace", "label", {
+    drawing_id: "label", canvas_id: "panel", at: [1, 1], text: "abc", style: { text_style: "headline" },
+  }));
+  let angle = 0;
+  f.backends.overlay.angle = degrees => { angle = degrees; };
+  await enqueue(ready("rotate", "angle", { degrees: 45 }));
+  expect(angle).toBe(45);
+  expect(reports.every(r => r.status === "succeeded")).toBeTrue();
+  expect(scenes.at(-1)?.shapes).toHaveLength(9);
+  expect(scenes.at(-1)?.shapes.at(-1)).toMatchObject({ text: "abc", size: 17 });
+  await enqueue(ready("clear", "annotations.clear"));
+  expect(scenes.at(-1)).toMatchObject({ shapes: [], canvases: [] });
+});
+
+test("preview changes are reversible and final commands render once", async () => {
+  const f = await fixture();
+  await f.enqueue({ op: "begin", command_id: "a", command_type: "computer.label", preview: { at: [1, 2] } });
+  await f.enqueue({ op: "delta", command_id: "a", append: "one" });
+  expect(f.scenes.at(-1)?.shapes[0]?.text).toBe("one");
+  await f.enqueue(cancel("a"));
+  expect(f.scenes.at(-1)?.shapes).toEqual([]);
+  await f.enqueue({ op: "begin", command_id: "b", command_type: "computer.ink", preview: { tool: "pen7" } });
+  await f.enqueue({ op: "delta", command_id: "b", field: "points", append: ["5,8", "+2,-4"] });
+  expect(f.scenes.at(-1)?.shapes[0]?.points.at(-1)).toEqual({ x: 7, y: 4 });
+  await f.enqueue(ready("b", "computer.ink", { tool: "pen7", points: ["5,8", "9,3"] }));
+  expect(f.scenes.at(-1)?.shapes).toHaveLength(1);
+  expect(f.scenes.at(-1)?.shapes[0]?.points.at(-1)).toEqual({ x: 9, y: 3 });
+});
+
+test("ink hold and lift, text background, selection, eraser and malformed points", async () => {
+  const f = await fixture();
+  let id = 0;
+  const ink = (tool: string, gesture: string, fields: Fields = {}) =>
+    f.enqueue(ready(String(++id), "ink", { tool, gesture, ...fields }));
+  await ink("pen", "hold", { points: ["1,2", "+4,+8"] });
+  await ink("pen", "lift", { points: ["+1,+1"] });
+  expect(f.scenes.at(-1)?.shapes[0]?.points).toHaveLength(3);
+  await ink("selection", "stroke", { points: ["0,0", "20,20"] });
+  await ink("selection", "cut");
+  expect(f.scenes.at(-1)?.shapes).toHaveLength(0);
+  await ink("selection", "paste", { points: ["60,40"] });
+  await ink("bg", "on", { color: "blue" });
+  await ink("text1", "stroke", { text: "Hello", points: ["20,10"] });
+  expect(f.scenes.at(-1)?.shapes.at(-1)?.fill).toBe("#0a84ff");
+  await ink("eraser", "stroke", { points: ["1,1", "25,25"] });
+  expect(f.scenes.at(-1)?.shapes.at(-1)?.kind).toBe("eraser");
+  expect(f.reports.every(r => r.status === "succeeded")).toBeTrue();
+  await ink("pen2", "stroke", { points: ["+3,+2"] });
+  expect(f.reports.at(-1)?.status).toBe("failed");
+});
+
+test("a cancelled review invalidates already queued follow-ups in later batches", async () => {
+  const f = await fixture();
+  await f.frame();
+  const started = Promise.withResolvers<void>();
+  const approve = Promise.withResolvers<"cancelled">();
+  f.backends.overlay.confirm = () => { started.resolve(); return approve.promise; };
+  void f.enqueue(ready("a", "confirm", { action: "Review" }));
+  await started.promise;
+  const next = f.enqueue(ready("b", "click"), ready("c", "release"));
+  approve.resolve("cancelled");
+  await next;
+  expect(f.actions).toHaveLength(0);
+  expect(f.reports.map(r => r.status)).toEqual(["interrupted", "skipped", "succeeded"]);
+  await f.enqueue(ready("d", "move", { x: 13, y: 49 }));
+  expect(f.actions).toHaveLength(1);
+});
+
+test("clock window rejects references to unsent frames and retired pictures", () => {
+  const frames = new FrameContext();
+  frames.sent(0, 1000, 1100, 5);
+  frames.sent(0, 2000, 2100, 1005);
+  expect(frames.current(1500, 1006)).toBeFalse();
+  frames.invalidate();
+  frames.sent(1, 2101, 2104, 1009);
+  expect(frames.current(2100, 1010)).toBeFalse();
+  expect(frames.current(undefined, 1010)).toBeFalse();
+  expect(frames.current(2104, 1010)).toBeTrue();
+});
+
+test("a failed draw does not mutate the scene and a stale preview never paints", async () => {
+  const f = await fixture();
+  const draw = f.backends.overlay.render;
+  f.backends.overlay.render = async () => { throw new Error("fake renderer gone"); };
+  await f.enqueue(ready("a", "label", { at: [1, 2], text: "first" }));
+  expect(f.reports.at(-1)?.status).toBe("failed");
+  f.backends.overlay.render = draw;
+  await f.enqueue({ op: "begin", command_id: "b", command_type: "computer.label", input_video_capture_ntp_ms: 1,
+    preview: { at: [0, 0] } }, { op: "delta", command_id: "b", field: "text", append: "old" });
+  await f.enqueue(ready("b", "label", { at: [0, 0], text: "old" }));
+  expect(f.reports.at(-1)?.code).toBe("stale_context");
+  expect(f.scenes).toHaveLength(0);
+  await f.enqueue(ready("c", "label", { at: [2, 3], text: "latest" }));
+  expect(f.scenes.at(-1)?.shapes.map(s => s.text)).toEqual(["latest"]);
+});
+
+test("relative pointer movement uses the last model cursor and rejects ambiguous axes", async () => {
+  const f = await fixture();
+  await f.frame();
+  await f.enqueue(ready("a", "move", { x: 100, y: 60 }),
+    ready("b", "move", { x: { relative: 20 }, y: { relative: -10 } }),
+    ready("c", "move", { x: { relative: 2, absolute: 3 }, y: 1 }));
+  expect(f.actions).toHaveLength(2);
+  expect(f.actions[1]).toMatchObject({ at: { x: 180, y: 75 } });
+  expect(f.reports[2]?.status).toEqual("failed");
+});
+
+test("a bad drawing or unsupported angle cannot alter the displayed scene", async () => {
+  const f = await fixture();
+  await f.enqueue(ready("a", "line", { from: [10, 10], to: [10, 10] }));
+  await f.enqueue(ready("b", "circle", { center: [10, 10], radius: -1 }));
+  await f.enqueue(ready("c", "box", { from: [10, 10], to: [20, 2000] }));
+  await f.enqueue(ready("d", "angle", { degrees: 361 }));
+  expect(f.scenes).toHaveLength(0);
+  expect(f.reports.every(r => r.status === "failed")).toBeTrue();
+});
+
+test("the canvas limit produces the native error code", async () => {
+  const f = await fixture();
+  for (let i = 0; i < 33; i++) {
+    await f.enqueue(ready(String(i), "canvas", { origin: [1, 2], size: [300, 300] }));
+  }
+  expect(f.reports.at(-1)).toMatchObject({ status: "failed", code: "too_many_canvases" });
+  expect(f.scenes.at(-1)?.canvases.length).toBe(32);
+});
+
+test("cancellation restores the committed scene while an ink path is being drawn", async () => {
+  const f = await fixture();
+  await f.enqueue(ready("label", "label", { at: [10, 20], text: "keep" }));
+  const painted = Promise.withResolvers<void>();
+  const draw = f.backends.overlay.render;
+  f.backends.overlay.render = async scene => { await draw(scene); painted.resolve(); };
+  void f.enqueue(ready("path", "ink", { tool: "pen", points: ["1,2", "300,100"], speed: 10 }));
+  await painted.promise;
+  await f.enqueue(cancel("path"));
+  expect(f.reports.at(-1)?.status).toBe("interrupted");
+  expect(f.scenes.at(-1)?.shapes.map(s => s.text)).toEqual(["keep"]);
+}, 1000);
