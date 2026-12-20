@@ -52,19 +52,24 @@ the saved session. Without an account ID each connection has a separate history.
 Use `/new` or `--new` to recover if the server no longer recognizes a history.
 A new history replaces the previous synchronized snapshot and attachments for that
 account only after the server confirms the offered revision and history.
+If two clients open the same account's history, the latest confirmed connection
+owns the SQLite writer. A superseded client cannot commit further changes or
+request more archive data. Reconnect it to use the latest state.
 
 The local SQLite file also stores the synchronized task, file and item records,
 and any attachment bytes the server supplies. Treat it as private data. During
 restore the client can send these records and attachments back to the service.
 Only attachments cited by files in the restore snapshot are available for retrieval.
+The client checks each attachment's byte count and SHA-256 ID before saving or returning it.
 On successful startup, the client prunes unreferenced expired items, including
 conversation text at least 30 days old. The legacy REPL logs stay local.
 
 A `memory.updated` success requires a committed SQLite transaction. Missing attachment
 chunks block the update until received, rejected, or inactive for 30 seconds.
 The client rejects conflicting revisions and keeps a frozen restore view while new
-updates commit. A 7 MiB budget limits the inline snapshot. Larger histories can
-defer task rows, file folders and history items. History pages normally fit in
+updates commit. Live updates must fit the tasks, files and snapshot metadata in
+7 MiB. The client pages any excess history items and can also defer task rows
+and file folders from older, larger databases. History pages normally fit in
 256 KiB. An indivisible record or folder may occupy a larger page. A request for
 page zero with `gzip-binary-v1` streams the deferred pages. Fully inline restores
 have no page zero. The client can retry recognized unsupported-field errors with
