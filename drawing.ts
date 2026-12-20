@@ -1,5 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { check, identifier, object, type Fields } from "./protocol";
+import { check, identifier, MiB, object, type Fields } from "./protocol";
 
 export type Point = { x: number; y: number };
 export type Size = { width: number; height: number };
@@ -9,7 +9,12 @@ type Shape = {
   text?: string; size?: number; radius?: number; start?: number; end?: number;
   id?: string; canvas?: string; ink?: string; selected?: boolean;
 };
-export type Scene = Size & { shapes: Shape[]; canvases: Canvas[]; textBackground?: string; cursors?: Record<string, Point>; selection?: { canvas?: string; path: Point[] } };
+export type Scene = Size & { shapes: Shape[]; canvases: Canvas[] };
+type DrawingState = Scene & {
+  textBackground?: string;
+  cursors?: Record<string, Point>;
+  selection?: { canvas?: string; path: Point[] };
+};
 export interface Renderer {
   readonly drawing: boolean;
   render(scene: Scene): Promise<void>;
@@ -118,7 +123,7 @@ function shape(kind: string, cmd: Fields): Shape {
   return s;
 }
 
-function ink(scene: Scene, cmd: Fields, clipboard: Shape[]): Shape[] {
+function ink(scene: DrawingState, cmd: Fields, clipboard: Shape[]): Shape[] {
   const tool = String(cmd.tool ?? (cmd.text != null ? "text1" : "pen"));
   const gesture = String(cmd.gesture ?? "stroke");
   const target = cmd.canvas_id == null ? undefined : name(cmd.canvas_id);
@@ -218,23 +223,25 @@ function ink(scene: Scene, cmd: Fields, clipboard: Shape[]): Shape[] {
 // scenes so replacing a preview cannot accumulate strokes or erase old content.
 export class Drawings {
   private closed = new Set<string>();
-  private scene: Scene;
+  private scene: DrawingState;
   private clipboard: Shape[] = [];
   private preview?: { id: string; command: Fields };
   constructor(private renderer: Renderer, size: Size) {
     this.scene = { ...size, canvases: [], shapes: [] };
   }
-  private async paint(scene: Scene) {
+  private async paint({ width, height, canvases, shapes, selection }: DrawingState) {
     check(this.renderer.drawing, "Drawing UI unavailable");
-    check(scene.shapes.length <= 1024 && Buffer.byteLength(JSON.stringify(scene)) <= 1024 * 1024,
-      "Drawing capacity exceeded");
-    if (scene.selection) {
-      const guide: Shape = { kind: "polyline", points: scene.selection.path, canvas: scene.selection.canvas,
+    const scene: Scene = { width, height, canvases, shapes };
+    if (selection) {
+      const guide: Shape = { kind: "polyline", points: selection.path, canvas: selection.canvas,
         width: 2, stroke: "#64d2ff", fill: "#64d2ff20" };
-      await this.renderer.render({ ...scene, shapes: [...scene.shapes, guide] });
-    } else await this.renderer.render(scene);
+      scene.shapes = [...shapes, guide];
+    }
+    check(scene.shapes.length <= 1024 && Buffer.byteLength(JSON.stringify(scene)) <= MiB,
+      "Drawing capacity exceeded");
+    await this.renderer.render(scene);
   }
-  private async animateInk(scene: Scene, speed: number, signal: AbortSignal) {
+  private async animateInk(scene: DrawingState, speed: number, signal: AbortSignal) {
     const mark = scene.shapes.at(-1);
     if (!mark || mark.text || mark.points.length < 2) return;
     const points = mark.points;

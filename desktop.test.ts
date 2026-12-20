@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import { CommandQueue, Desktop, FrameContext, controlLevel, ntpNow,
   type Action, type Backends, type CommandResult } from "./desktop";
-import type { Scene } from "./drawing";
+import { Drawings, type Scene } from "./drawing";
 import { niriBackends } from "./niri";
 import { SessionState, type Fields } from "./protocol";
 
@@ -569,6 +569,37 @@ test("preview changes are reversible and final commands render once", async () =
   await f.enqueue(ready("b", "computer.ink", { tool: "pen7", points: ["5,8", "9,3"] }));
   expect(f.scenes.at(-1)?.shapes).toHaveLength(1);
   expect(f.scenes.at(-1)?.shapes[0]?.points.at(-1)).toEqual({ x: 9, y: 3 });
+});
+
+test("the renderer receives one selection path and no editing state within the scene byte limit", async () => {
+  const scenes: Scene[] = [];
+  const drawings = new Drawings({ drawing: true, async render(scene) { scenes.push(scene); } },
+    { width: 100, height: 100 });
+  const signal = new AbortController().signal;
+  const points = Array(8192).fill([1.2345678901234567, 2.345678901234567]);
+  const select = () => drawings.execute("ink", { tool: "selection", gesture: "hold", points }, signal);
+  await drawings.execute("ink", { tool: "pen", points }, signal);
+  await select();
+  const scene = scenes.at(-1)!;
+  expect(Buffer.byteLength(JSON.stringify(scene))).toBeLessThanOrEqual(1024 * 1024);
+  expect(scene).not.toHaveProperty("selection");
+  expect(scene).not.toHaveProperty("cursors");
+  expect(scene.shapes.at(-1)?.points).toHaveLength(8192);
+  await drawings.execute("ink", { tool: "selection", gesture: "lift" }, signal);
+  await drawings.execute("ink", { tool: "pen2", points }, signal);
+  await expect(select()).rejects.toThrow("Drawing capacity exceeded");
+  expect(scenes).toHaveLength(4);
+});
+
+test("selection guides count toward the renderer's 1024 shape limit", async () => {
+  let count = 0;
+  const drawings = new Drawings({ drawing: true, async render(scene) { count = scene.shapes.length; } },
+    { width: 100, height: 100 });
+  const signal = new AbortController().signal;
+  for (let i = 0; i < 1024; i++) await drawings.execute("label", { at: [1, 1], text: "a" }, signal);
+  await expect(drawings.execute("ink", { tool: "selection", gesture: "hold", points: ["0,0"] }, signal))
+    .rejects.toThrow("Drawing capacity exceeded");
+  expect(count).toBe(1024);
 });
 
 test("ink hold and lift, text background, selection, eraser and malformed points", async () => {
