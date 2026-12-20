@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "../overlay/pointer_sprite.h"
+#include "commands.h"
 
 #include <cairo.h>
 #include <pango/pangocairo.h>
@@ -128,7 +129,7 @@ static int g_mic_on = 1;
 static char g_input_buf[256] = "";
 static size_t g_input_len = 0;
 static char g_task_title[256] = "";
-static char g_confirm_action[128] = "";
+static char g_confirm_action[MAX_CONFIRMATION_BYTES + 1] = "";
 static double g_confirm_x = 1260.0, g_confirm_y = 420.0;
 static double g_confirm_rem = 0.0;
 static double g_confirm_total = 5.0;
@@ -146,23 +147,6 @@ static double g_confirm_anim = 0.0;
 
 static int pt_in(double x, double y, Rect r) {
     return r.w > 0 && r.h > 0 && x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
-}
-
-static int hex_val(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
-static size_t decode_hex(const char *hex, unsigned char *out, size_t max_out) {
-    size_t hlen = strlen(hex), dlen = 0;
-    for (size_t i = 0; i + 1 < hlen && dlen < max_out; i += 2) {
-        int a = hex_val(hex[i]), b = hex_val(hex[i + 1]);
-        if (a < 0 || b < 0) break;
-        out[dlen++] = (unsigned char)((a << 4) | b);
-    }
-    return dlen;
 }
 
 static void print_hex_line(const char *prefix, const char *s) {
@@ -403,7 +387,7 @@ static void wl_process_events(void) {
                     } else {
                         ink_begin_card();
                         char msg[192];
-                        snprintf(msg, sizeof(msg), "「%.80s」を続行しました", g_confirm_action);
+                        snprintf(msg, sizeof(msg), "「%s」を続行しました", g_confirm_action);
                         ink_add_line(msg);
                         g_ink_card_open = 0;
                         trigger_phase(STATE_INK);
@@ -733,12 +717,19 @@ static void draw_mic_icon(cairo_t *cr, Rect r, int on, int hovered) {
     }
 }
 
+#include "drawing.h"
+
 static void render_frame(double t) {
     memset(g_pixels, 0, g_buf_size);
 
     cairo_surface_t *surf = cairo_image_surface_create_for_data(
         (unsigned char *)g_pixels, CAIRO_FORMAT_ARGB32, g_width, g_height, g_width * 4);
     cairo_t *cr = cairo_create(surf);
+
+    if (drawing_layer) {
+        cairo_set_source_surface(cr, drawing_layer, 0, 0);
+        cairo_paint(cr);
+    }
 
     /* 1. Optional Ink dim backdrop */
     if (g_ink_bg) {
@@ -962,7 +953,17 @@ static void commit_frame(void) {
 
 static void handle_stdin_line(const char *line) {
     int nx = 0, ny = 0, ms = 0;
-    if (sscanf(line, "move %d %d", &nx, &ny) == 2) {
+    double degrees;
+    if (sscanf(line, "angle %lf", &degrees) == 1 && fabs(degrees) <= 360) {
+        g_atangle = g_aangle + wrap_angle(degrees * M_PI / 180.0 - g_aangle);
+        g_avisible = 1;
+    } else if (strncmp(line, "scene ", 6) == 0) {
+        char *json;
+        unsigned long serial = strtoul(line + 6, &json, 10);
+        int ok = *json == ' ' && scene_render(json + 1, g_width, g_height);
+        printf("scene %lu %s\n", serial, ok ? "ok" : "err");
+        fflush(stdout);
+    } else if (sscanf(line, "move %d %d", &nx, &ny) == 2) {
         move_agent_cursor(nx, ny, 0);
     } else if (sscanf(line, "click %d %d", &nx, &ny) == 2) {
         move_agent_cursor(nx, ny, 1);
@@ -995,19 +996,12 @@ static void handle_stdin_line(const char *line) {
         }
     } else if (strcmp(line, "ink_clear") == 0) {
         ink_clear_all();
-    } else if (strncmp(line, "confirm_hex ", 12) == 0) {
-        char hex[256] = {0};
-        if (sscanf(line + 12, "%d %d %d %255s", &nx, &ny, &ms, hex) == 4) {
-            unsigned char dec[128];
-            size_t n = decode_hex(hex, dec, sizeof(dec) - 1);
-            dec[n] = '\0';
-            g_confirm_x = nx;
-            g_confirm_y = ny;
-            g_confirm_total = ms > 0 ? ms / 1000.0 : 5.0;
-            g_confirm_rem = g_confirm_total;
-            snprintf(g_confirm_action, sizeof(g_confirm_action), "%s", (const char *)dec);
-            trigger_phase(STATE_CONFIRM);
-        }
+    } else if (parse_confirm_hex(line, &nx, &ny, &ms, g_confirm_action)) {
+        g_confirm_x = nx;
+        g_confirm_y = ny;
+        g_confirm_total = ms > 0 ? ms / 1000.0 : 5.0;
+        g_confirm_rem = g_confirm_total;
+        trigger_phase(STATE_CONFIRM);
     } else if (strcmp(line, "confirm_cancel") == 0) {
         if (g_phase == STATE_CONFIRM) g_phase = STATE_LISTENING;
     } else if (strncmp(line, "type_hex ", 9) == 0) {
@@ -1142,7 +1136,8 @@ int main(int argc, char **argv) {
     }
 
     if (g_live_mode) fcntl(STDIN_FILENO, F_SETFL, O_NONBLOCK);
-    char linebuf[8192];
+    static char linebuf[1024 * 1024 + 64];
+    if (g_live_mode) { printf("ui_ready 1 %d\n", g_vkb_mgr_id != 0); fflush(stdout); }
     size_t linelen = 0;
 
     struct timespec start_ts, last_ts;
@@ -1161,7 +1156,7 @@ int main(int argc, char **argv) {
             if (pfds[0].revents & POLLIN) wl_process_events();
             if (pfds[0].revents & (POLLERR | POLLHUP)) break;
             if (g_live_mode && (pfds[1].revents & POLLIN)) {
-                char tmp[512];
+                char tmp[16384];
                 ssize_t r = read(STDIN_FILENO, tmp, sizeof(tmp));
                 if (r == 0) break;
                 if (r > 0) {
