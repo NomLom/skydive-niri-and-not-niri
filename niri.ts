@@ -211,8 +211,13 @@ class WaylandOverlay implements OverlayBackend {
     check(hex.length <= 254, "Confirmation too long for UI");
     const duration = Math.max(1, Math.round(ms));
     const reply = await this.request("confirm", `confirm_hex ${x} ${y} ${duration} ${hex}`, duration + 1000, signal);
-    if (reply === "ui_confirm_ok") return "continued" as const;
-    if (reply === "ui_confirm_elapsed") return "elapsed" as const;
+    if (reply === "ui_confirm_ok" || reply === "ui_confirm_elapsed") {
+      signal.throwIfAborted();
+      // The UI moves the pointer during review. Keep its fallback position
+      // for implicit clicks after the relative movement context is reset.
+      this.cursor = { x, y };
+      return reply === "ui_confirm_ok" ? "continued" as const : "elapsed" as const;
+    }
     if (!reply && this.proc) this.send("confirm_cancel");
     return "cancelled" as const;
   }

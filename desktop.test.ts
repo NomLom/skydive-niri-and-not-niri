@@ -3,6 +3,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { CommandQueue, Desktop, FrameContext, controlLevel, ntpNow,
   type Action, type Backends, type CommandResult } from "./desktop";
 import type { Scene } from "./drawing";
+import { niriBackends } from "./niri";
 import { SessionState, type Fields } from "./protocol";
 
 const ready = (id: string, type: string, fields: Fields = {}) =>
@@ -208,6 +209,26 @@ test("a cancelled review or a late UI approval cannot replace the last cursor", 
     ]);
     expect(f.reports[1]).toMatchObject({ status: "interrupted", code: "review_cancelled" });
   }
+});
+
+test("the Wayland fallback cursor tracks only completed reviews", async () => {
+  let reply = "ui_confirm_ok";
+  // Stub the UI exchange without starting the overlay or any input process.
+  const overlay = Object.assign(niriBackends().overlay, { async request() { return reply; }, cursor: { x: 1, y: 2 } });
+  const controller = new AbortController();
+  const confirm = (x: number) => overlay.confirm(x, 8, 5000, "Review", controller.signal);
+  await confirm(10);
+  expect(overlay.cursor).toEqual({ x: 10, y: 8 });
+  reply = "ui_confirm_elapsed";
+  await confirm(20);
+  expect(overlay.cursor).toEqual({ x: 20, y: 8 });
+  reply = "ui_confirm_cancel";
+  await confirm(30);
+  expect(overlay.cursor).toEqual({ x: 20, y: 8 });
+  reply = "ui_confirm_ok";
+  controller.abort();
+  await expect(confirm(40)).rejects.toThrow();
+  expect(overlay.cursor).toEqual({ x: 20, y: 8 });
 });
 
 test("confirm.cancel bypasses the blocked review and never approves its next click", async () => {
