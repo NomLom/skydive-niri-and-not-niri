@@ -868,6 +868,7 @@ export class SkydiveSession {
     switch (message.type) {
       case "input.accepted": {
         const kind = state.receipt(message);
+        if (!kind) return;
         const submission_id = message.submission_id;
         if (kind === "user") {
           this.interrupt();

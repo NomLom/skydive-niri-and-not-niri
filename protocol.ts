@@ -96,6 +96,7 @@ export class SessionState {
   private phase: "opening" | "ready" | "closing" | "closed" = "opening";
   private turn = 0;
   private inputs = new Map<string, { kind: InputKind; turn: number }>();
+  private acceptedUserIds = new Set<string>();
   private nextBatch = 1;
   private terminal = new Map<string, number>();
   private cancelled = new Set<string>();
@@ -162,10 +163,12 @@ export class SessionState {
 
   receipt(message: Fields) {
     const id = identifier(message.client_event_id);
-    const kind = this.inputs.get(id)?.kind;
+    const kind = this.inputs.get(id)?.kind ?? (this.acceptedUserIds.has(id) ? "user" : undefined);
     check(this.ready && kind && message.delivery === "inference_transport" &&
       (kind === "user" ? message.submission_id === id : message.submission_id == null), "Invalid input receipt");
-    this.inputs.delete(id);
+    // Validate repeated user receipts, but report only the first acceptance.
+    if (!this.inputs.delete(id)) return;
+    if (kind === "user") this.acceptedUserIds.add(id);
     return kind;
   }
 
@@ -281,6 +284,7 @@ export class SessionState {
     this.interrupt("closed");
     this.pending.clear();
     this.inputs.clear();
+    this.acceptedUserIds.clear();
     this.cancelled.clear();
     this.terminal.clear();
     for (const gate of this.safetyChecks.values()) gate.resolve(false);

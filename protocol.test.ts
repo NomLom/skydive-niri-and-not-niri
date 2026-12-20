@@ -65,7 +65,7 @@ describe("Skydive v1", () => {
     expect(() => state.submit("x", () => {})).toThrow();
   });
 
-  test("typed input has matching, single-use receipts", () => {
+  test("only matching typed input receipts can repeat within a session", () => {
     const state = opened();
     const sent: Message[] = [];
     const send = (message: Message) => sent.push(message);
@@ -82,6 +82,14 @@ describe("Skydive v1", () => {
     expect(() => state.receipt({ ...receipt, submission_id: undefined })).toThrow();
     expect(state.receipt(receipt)).toBe("user");
     expect(state.awaitingContext).toBeFalse();
+    const next = state.submit("next", send);
+    expect(state.receipt(receipt)).toBeUndefined();
+    expect(state.awaitingContext).toBeTrue();
+    expect(() => state.receipt({ ...receipt, delivery: "wrong" })).toThrow();
+    expect(() => state.receipt({ ...receipt, submission_id: next })).toThrow();
+    expect(() => state.receipt({ ...receipt, submission_id: undefined })).toThrow();
+    expect(() => opened().receipt(receipt)).toThrow();
+    state.closing();
     expect(() => state.receipt(receipt)).toThrow();
   });
 
@@ -104,6 +112,7 @@ describe("Skydive v1", () => {
     expect(state.awaitingContext).toBeTrue();
     expect(state.receipt(receipt)).toBe("reviewResult");
     expect(state.awaitingContext).toBeFalse();
+    expect(() => state.receipt(receipt)).toThrow();
     expect(() => state.result("fail", { status: "failed" }, true, [], () => { throw Error(); })).toThrow();
     expect(state.awaitingContext).toBeFalse();
   });

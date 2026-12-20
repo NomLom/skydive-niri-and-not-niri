@@ -101,6 +101,19 @@ test("user receipt invalidates frames sent between submit and acknowledgment", a
   expect(f.errors).toEqual([]);
 });
 
+test("a duplicate user receipt leaves fresh commands and history untouched", async () => {
+  const f = await fixture();
+  f.session.sendText("test");
+  const message = f.sent[0]!;
+  f.accept(message);
+  const pending = f.batch(f.frame(), { type: "computer.click", at: [20, 30] });
+  f.accept(message);
+  await pending;
+  expect(f.errors).toEqual([]);
+  expect(f.actions).toHaveLength(1);
+  expect(f.session.history.recent().filter(row => row.kind === "input.accepted")).toHaveLength(1);
+});
+
 test("a nested user error dismisses only its submission and leaves other turns pending", async () => {
   const f = await fixture();
   f.session.sendText("first");
