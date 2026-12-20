@@ -17,6 +17,13 @@ static void test_confirmation(void) {
     assert(x == 48 && y == 18 && ms == 5000);
     assert(strcmp(action, expected) == 0);
     assert(!parse_confirm_hex("confirm_hex 48 18 5000 ", &x, &y, &ms, action));
+    assert(!parse_confirm_hex("confirm_hex 48 18 5000 f", &x, &y, &ms, action));
+    assert(!parse_confirm_hex("confirm_hex 48 18 5000 zz", &x, &y, &ms, action));
+    assert(!parse_confirm_hex("confirm_hex 48 18 5000 41zz", &x, &y, &ms, action));
+    assert(!parse_confirm_hex("confirm_hex 48 18 5000 00", &x, &y, &ms, action));
+    strcat(line, "41");
+    assert(!parse_confirm_hex(line, &x, &y, &ms, action));
+    assert(strcmp(action, expected) == 0);
 }
 
 static uint32_t pixel(int x, int y) {
