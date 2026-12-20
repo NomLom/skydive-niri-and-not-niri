@@ -33,7 +33,6 @@ export type Action = PointerAction | { type: "scroll"; dx: number; dy: number } 
   { type: "press" | "hold" | "hotkey"; keys: string[] } | { type: "text"; text: string };
 export interface InputBackend {
   readonly isolated: boolean;
-  readonly rendersPointer?: boolean;
   readonly heldModifiers: string[];
   readonly buttonHeld?: boolean;
   // Without a name, include held non-modifier keys too.
@@ -300,7 +299,7 @@ export class Desktop {
         if (action.type === "hotkey" && action.keys.length === 1)
           check(!this.keyHeld() && !this.input.buttonHeld, "Cannot invoke a shortcut while holding keys or buttons");
         if (!this.allows(type, stamp)) return { status: "skipped", code: "stale_context" };
-        if (this.input.rendersPointer !== true && "at" in action && action.at) this.overlay.move?.(action.at, action.type !== "move");
+        if ("at" in action && action.at) this.overlay.move?.(action.at, action.type !== "move");
         await this.input.perform(action, display, signal, this.frames.reference(stamp)?.proof);
         if ("at" in action && action.at && !signal.aborted) this.cursor = action.at;
       }

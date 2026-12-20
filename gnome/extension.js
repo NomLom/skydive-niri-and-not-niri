@@ -161,7 +161,7 @@ export default class SdnControls extends Extension {
         this.review.add_child(this.accept);
         this.review.add_child(cancel);
         Main.layoutManager.addTopChrome(this.review);
-        return 'ui_ready 1 0';
+        return 'ui_ready 1';
     }
 
     finishReview(outcome) {

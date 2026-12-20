@@ -1,8 +1,7 @@
 import { test, expect } from "bun:test";
 import { join } from "node:path";
 import { ControlPolicy, category } from "./control";
-import { NativeClient, FrameReader, backendFactory, checkOptions } from "./native";
-import { splitAnnexBNalus } from "./niri";
+import { NativeClient, FrameReader, backendFactory, checkOptions, splitAnnexBNalus } from "./native";
 import { choices, parseBackends, selectBackends } from "./selector";
 import type { VideoFrame } from "./desktop";
 
@@ -26,11 +25,10 @@ test("prefer isolated seats, then physical monitoring, metadata and finally basi
 
 test("the parser keeps prompts and rejects unknown and duplicate backend names", () => {
   expect(parseBackends(["--input=libei", "--capture", "pipewire", "--repl", "--", "--overlay"]))
-    .toEqual({ options: { input: "libei", capture: "pipewire" }, legacy: false, rest: ["--repl", "--", "--overlay"] });
+    .toEqual({ options: { input: "libei", capture: "pipewire" }, rest: ["--repl", "--", "--overlay"] });
   expect(() => parseBackends(["--overlay"])).toThrow();
   expect(() => parseBackends(["--input", "libei", "--input=notify"])).toThrow();
   expect(() => parseBackends(["--capture", "fake"])).toThrow();
-  expect(() => parseBackends(["--legacy-niri", "--activity=none"])).toThrow();
 });
 
 test("99 / 100 / 101 ms, independent action classes and simultaneous holds", () => {

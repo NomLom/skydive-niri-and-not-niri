@@ -15,11 +15,9 @@ export class BackendError extends Error {}
 export function parseBackends(argv: string[]) {
   const options: Options = {};
   const rest: string[] = [];
-  let legacy = false;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
     if (arg === "--") { rest.push(...argv.slice(i)); break; }
-    if (arg === "--legacy-niri") { legacy = true; continue; }
     const role = roles.find(k => arg === "--" + k || arg.startsWith("--" + k + "="));
     if (!role) { rest.push(arg); continue; }
     const value = arg.includes("=") ? arg.slice(arg.indexOf("=") + 1) : argv[++i];
@@ -27,8 +25,7 @@ export function parseBackends(argv: string[]) {
       throw new BackendError("Specify --" + role + " once with one of " + choices[role].join(", "));
     Object.assign(options, { [role]: value });
   }
-  if (legacy && Object.keys(options).length) throw new BackendError("--legacy-niri cannot override individual backends");
-  return { options, rest, legacy };
+  return { options, rest };
 }
 
 export function selectBackends(caps: Capabilities, options: Options): Selection {

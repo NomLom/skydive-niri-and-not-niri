@@ -16,8 +16,6 @@ the cursor, drawings, task, microphone, review and stop controls.
   x264, libswscale, libavutil, Cairo and PangoCairo. The helper links all
   these backends at build time. The protocol XML files are in
   [native/protocols](native/protocols).
-- The legacy niri adapter additionally uses `niri`, `grim`, `ffmpeg` and
-  `ydotool` with a running ydotoold.
 
 ## Setup & Build
 
@@ -39,7 +37,6 @@ bun run skydive-niri.ts --mic --repl
 bun run skydive-niri.ts --capture pipewire --input notify --repl
 bun run skydive-niri.ts --input multi-seat --overlay wayland --repl
 bun run skydive-niri.ts --activity evdev --repl
-bun run skydive-niri.ts --legacy-niri --repl
 ```
 
 ### REPL Commands
@@ -156,8 +153,6 @@ Disconnect, permission loss and an ambiguous output change end the session.
   with libei 1.6+ and the peer offers a text device. Other native paths map
   printable US keyboard characters, tab and newline. Unrepresentable text
   fails before sending a partial string.
-- `--legacy-niri` selects the previous Level 0 adapter. It accepts
-  `--mouse-scale` and cannot be combined with backend flags.
 
 ### Overlay setup
 

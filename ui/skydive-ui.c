@@ -1,5 +1,5 @@
 #define _GNU_SOURCE
-#include "../overlay/pointer_sprite.h"
+#include "pointer_sprite.h"
 #include "commands.h"
 
 #include <cairo.h>
@@ -38,12 +38,12 @@
 #define ID_BUFFER_2      16
 
 static int wl_fd = -1;
-static int native_mode, x11_mode;
+static int x11_mode;
 static uint32_t target_output, target_seat;
 static void x11_regions(void);
 static uint32_t g_compositor = 0, g_shm = 0, g_layer_shell = 0, g_seat = 0;
-static uint32_t g_bg_effect_mgr = 0, g_vkb_mgr = 0;
-static uint32_t g_bg_effect_mgr_id = 0, g_bg_effect_surf_id = 0, g_vkb_mgr_id = 0;
+static uint32_t g_bg_effect_mgr = 0;
+static uint32_t g_bg_effect_mgr_id = 0, g_bg_effect_surf_id = 0;
 static uint32_t g_next_id = 17;
 static int g_width = 1920, g_height = 1200;
 static int g_configured = 0;
@@ -55,13 +55,7 @@ static int g_cur_buf = 0;
 static int g_buf_busy[3] = {0, 0, 0};
 static uint32_t g_frame_cb = 0;
 static int g_frame_ready = 1;
-static uint32_t g_sync_wait_id = 0;
-static int g_sync_done = 0;
 static size_t g_buf_size = 0;
-
-/* Real cursor probe (get_pos) */
-static int g_probe_active = 0;
-static int g_real_x = 0, g_real_y = 0;
 
 /* Pointer & keyboard interaction state */
 static double g_mouse_x = -1, g_mouse_y = -1;
@@ -251,7 +245,6 @@ static void add_rounded_rect_to_region(uint32_t reg_id, Rect r, double radius) {
 
 static void update_regions(void) {
     if (x11_mode) return x11_regions();
-    if (g_probe_active) return;
     /* 1. Interactive pointer input region (pills only; rest of screen click-through) */
     uint32_t ir = g_next_id++;
     wl_req(ID_COMPOSITOR, 1, &ir, 1, -1);
@@ -379,10 +372,7 @@ static void wl_process_events(void) {
                 else if (strcmp(iface, "zwlr_layer_shell_v1") == 0 && version >= 4) g_layer_shell = name;
                 else if (strcmp(iface, "wl_seat") == 0 && !g_seat && (!target_seat || target_seat == name)) g_seat = name;
                 else if (strcmp(iface, "ext_background_effect_manager_v1") == 0 && !g_bg_effect_mgr) g_bg_effect_mgr = name;
-                else if (strcmp(iface, "zwp_virtual_keyboard_manager_v1") == 0 && !g_vkb_mgr) g_vkb_mgr = name;
             }
-        } else if (g_sync_wait_id && obj == g_sync_wait_id && op == 0) {
-            g_sync_done = 1;
         } else if (g_frame_cb && obj == g_frame_cb && op == 0) {
             g_frame_cb = 0;
             g_frame_ready = 1;
@@ -390,7 +380,7 @@ static void wl_process_events(void) {
             g_buf_busy[obj - ID_BUFFER_0] = 0;
         } else if (obj == ID_LAYER_SURFACE && op == 0 && sz >= 20) {
             uint32_t serial = args[0];
-            if ((native_mode || g_configured) &&
+            if ((g_live_mode || g_configured) &&
                 ((args[1] && args[1] != (uint32_t)g_width) ||
                  (args[2] && args[2] != (uint32_t)g_height))) exit(1);
             if (args[1] > 0) g_width = (int)args[1];
@@ -405,15 +395,6 @@ static void wl_process_events(void) {
                 int32_t fy = (op == 0) ? (int32_t)args[3] : (int32_t)args[2];
                 g_mouse_x = fx / 256.0;
                 g_mouse_y = fy / 256.0;
-                g_real_x = fx >> 8;
-                g_real_y = fy >> 8;
-                if (g_probe_active) {
-                    g_probe_active = 0;
-                    update_regions();
-                    wl_req(ID_SURFACE, 6, NULL, 0, -1);
-                    printf("pos %d %d\n", g_real_x, g_real_y);
-                    fflush(stdout);
-                }
             } else if (op == 1) {
                 g_mouse_x = -1; g_mouse_y = -1;
             } else if (op == 3 && sz >= 24) {
@@ -439,130 +420,6 @@ static void wl_process_events(void) {
         memmove(buf, buf + off, used - off);
         used -= off;
     }
-}
-
-/* ---------- Wayland Virtual Keyboard (zwp_virtual_keyboard_v1) ---------- */
-
-static uint32_t now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint32_t)(ts.tv_sec * 1000u + ts.tv_nsec / 1000000u);
-}
-
-static void wl_roundtrip_sync(void) {
-    uint32_t cb = g_next_id++;
-    g_sync_wait_id = cb;
-    g_sync_done = 0;
-    wl_req(ID_DISPLAY, 0, &cb, 1, -1);
-    for (int i = 0; i < 40 && !g_sync_done; i++) {
-        struct pollfd p = { .fd = wl_fd, .events = POLLIN };
-        if (poll(&p, 1, 10) > 0 && (p.revents & POLLIN)) {
-            wl_process_events();
-        }
-    }
-    g_sync_wait_id = 0;
-}
-
-static int wl_type_utf8(const unsigned char *s, size_t len) {
-    if (!g_vkb_mgr_id || !g_seat) return -1;
-    uint32_t cps[2048];
-    size_t ncp = 0, i = 0;
-    while (i < len && ncp < 2048) {
-        unsigned char c = s[i];
-        uint32_t cp = 0;
-        if (c < 0x80) { cp = c; i += 1; }
-        else if ((c & 0xE0) == 0xC0 && i + 1 < len) {
-            cp = ((uint32_t)(c & 0x1F) << 6) | (s[i + 1] & 0x3F); i += 2;
-        } else if ((c & 0xF0) == 0xE0 && i + 2 < len) {
-            cp = ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)(s[i + 1] & 0x3F) << 6) | (s[i + 2] & 0x3F); i += 3;
-        } else if ((c & 0xF8) == 0xF0 && i + 3 < len) {
-            cp = ((uint32_t)(c & 0x07) << 18) | ((uint32_t)(s[i + 1] & 0x3F) << 12) |
-                 ((uint32_t)(s[i + 2] & 0x3F) << 6) | (s[i + 3] & 0x3F); i += 4;
-        } else { i += 1; continue; }
-        if (cp == '\n' || cp == '\r' || cp == '\t' || cp == 0x08 || cp >= 0x20) cps[ncp++] = cp;
-    }
-    if (ncp == 0) return 0;
-
-    static const uint32_t SAFE_EVDEV[47] = {
-        2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
-        16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
-        30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41,
-        43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53
-    };
-
-    size_t pos = 0;
-    while (pos < ncp) {
-        uint32_t uniq[47];
-        size_t nuniq = 0, batch_end = pos;
-        while (batch_end < ncp) {
-            uint32_t cp = cps[batch_end];
-            int found = 0;
-            for (size_t u = 0; u < nuniq; u++) if (uniq[u] == cp) { found = 1; break; }
-            if (!found) {
-                if (nuniq >= 47) break;
-                uniq[nuniq++] = cp;
-            }
-            batch_end++;
-        }
-
-        char km[8192];
-        size_t klen = 0;
-        klen += (size_t)snprintf(km + klen, sizeof(km) - klen,
-            "xkb_keymap {\nxkb_keycodes \"(unnamed)\" {\n  minimum = 8;\n  maximum = 255;\n");
-        for (size_t u = 0; u < nuniq; u++)
-            klen += (size_t)snprintf(km + klen, sizeof(km) - klen, "  <K%zu> = %u;\n", u + 1, SAFE_EVDEV[u] + 8u);
-        klen += (size_t)snprintf(km + klen, sizeof(km) - klen,
-            "};\nxkb_types \"(unnamed)\" { include \"complete\" };\n"
-            "xkb_compatibility \"(unnamed)\" { include \"complete\" };\nxkb_symbols \"(unnamed)\" {\n");
-        for (size_t u = 0; u < nuniq; u++) {
-            uint32_t cp = uniq[u];
-            if (cp == '\n' || cp == '\r')
-                klen += (size_t)snprintf(km + klen, sizeof(km) - klen, "  key <K%zu> { [ Return ] };\n", u + 1);
-            else if (cp == '\t')
-                klen += (size_t)snprintf(km + klen, sizeof(km) - klen, "  key <K%zu> { [ Tab ] };\n", u + 1);
-            else if (cp == ' ')
-                klen += (size_t)snprintf(km + klen, sizeof(km) - klen, "  key <K%zu> { [ space ] };\n", u + 1);
-            else if (cp == 0x08)
-                klen += (size_t)snprintf(km + klen, sizeof(km) - klen, "  key <K%zu> { [ BackSpace ] };\n", u + 1);
-            else
-                klen += (size_t)snprintf(km + klen, sizeof(km) - klen, "  key <K%zu> { [ U%04X ] };\n", u + 1, cp);
-        }
-        klen += (size_t)snprintf(km + klen, sizeof(km) - klen, "};\n};\n");
-        size_t km_total = klen + 1;
-
-        int kmfd = memfd_create("skydive-keymap", MFD_CLOEXEC);
-        if (kmfd < 0) return -1;
-        if (write(kmfd, km, km_total) != (ssize_t)km_total) { close(kmfd); return -1; }
-        lseek(kmfd, 0, SEEK_SET);
-
-        uint32_t vkb_id = g_next_id++;
-        uint32_t create_args[] = { ID_SEAT, vkb_id };
-        wl_req(g_vkb_mgr_id, 0, create_args, 2, -1);
-        uint32_t km_args[] = { 1, (uint32_t)km_total };
-        wl_req(vkb_id, 0, km_args, 2, kmfd);
-        close(kmfd);
-        uint32_t mod_args[] = { 0, 0, 0, 0 };
-        wl_req(vkb_id, 2, mod_args, 4, -1);
-        wl_roundtrip_sync();
-        usleep(3000);
-
-        for (size_t j = pos; j < batch_end; j++) {
-            uint32_t cp = cps[j], kc = SAFE_EVDEV[0];
-            for (size_t u = 0; u < nuniq; u++) if (uniq[u] == cp) { kc = SAFE_EVDEV[u]; break; }
-            uint32_t down_args[] = { now_ms(), kc, 1 };
-            wl_req(vkb_id, 1, down_args, 3, -1);
-            usleep(2000);
-            uint32_t up_args[] = { now_ms(), kc, 0 };
-            wl_req(vkb_id, 1, up_args, 3, -1);
-            usleep(2000);
-        }
-
-        wl_roundtrip_sync();
-        usleep(3000);
-        wl_req(vkb_id, 3, NULL, 0, -1);
-        pos = batch_end;
-    }
-    return 0;
 }
 
 /* ---------- Spring Physics (nakasyou/wayluse) ---------- */
@@ -1018,22 +875,6 @@ static void handle_stdin_line(const char *line) {
         trigger_phase(STATE_CONFIRM);
     } else if (strcmp(line, "confirm_cancel") == 0) {
         if (g_phase == STATE_CONFIRM) g_phase = STATE_LISTENING;
-    } else if (strncmp(line, "type_hex ", 9) == 0) {
-        unsigned char dec[4096];
-        size_t n = decode_hex(line + 9, dec, sizeof(dec));
-        int rc = wl_type_utf8(dec, n);
-        printf("typed %s\n", rc == 0 ? "ok" : "err");
-        fflush(stdout);
-    } else if (strcmp(line, "get_pos") == 0) {
-        if (g_seat) {
-            uint32_t null_reg = 0;
-            g_probe_active = 1;
-            wl_req(ID_SURFACE, 5, &null_reg, 1, -1);
-            wl_req(ID_SURFACE, 6, NULL, 0, -1);
-        } else {
-            printf("pos -1 -1\n");
-            fflush(stdout);
-        }
     } else if (strcmp(line, "quit") == 0) {
         g_running = 0;
     }
@@ -1058,7 +899,7 @@ static int setup_wayland(void) {
         poll(&p, 1, 25);
         wl_process_events();
     }
-    if (!g_compositor || !g_shm || !g_layer_shell || !g_seat || (native_mode && !target_output)) {
+    if (!g_compositor || !g_shm || !g_layer_shell || !g_seat || (g_live_mode && (!target_output || !target_seat))) {
         fprintf(stderr, "skydive-ui: missing Wayland globals\n");
         return 1;
     }
@@ -1066,13 +907,11 @@ static int setup_wayland(void) {
     wl_bind(g_compositor, "wl_compositor", 4, ID_COMPOSITOR);
     wl_bind(g_shm, "wl_shm", 1, ID_SHM);
     wl_bind(g_layer_shell, "zwlr_layer_shell_v1", 4, ID_LAYER_SHELL);
-    if (g_seat) {
-        wl_bind(g_seat, "wl_seat", 1, ID_SEAT);
-        uint32_t ptr_id = ID_POINTER;
-        wl_req(ID_SEAT, 0, &ptr_id, 1, -1);
-        uint32_t kbd_id = ID_KEYBOARD;
-        wl_req(ID_SEAT, 1, &kbd_id, 1, -1);
-    }
+    wl_bind(g_seat, "wl_seat", 1, ID_SEAT);
+    uint32_t ptr_id = ID_POINTER;
+    wl_req(ID_SEAT, 0, &ptr_id, 1, -1);
+    uint32_t kbd_id = ID_KEYBOARD;
+    wl_req(ID_SEAT, 1, &kbd_id, 1, -1);
 
     /* The initial sync callback has completed and freed id 3. */
     if (target_output) wl_bind(target_output, "wl_output", 1, ID_CALLBACK);
@@ -1144,10 +983,6 @@ static int setup_wayland(void) {
         uint32_t ge_args[] = { g_bg_effect_surf_id, ID_SURFACE };
         wl_req(g_bg_effect_mgr_id, 1, ge_args, 2, -1);
     }
-    if (!native_mode && g_vkb_mgr && g_seat) {
-        g_vkb_mgr_id = g_next_id++;
-        wl_bind(g_vkb_mgr, "zwp_virtual_keyboard_manager_v1", 1, g_vkb_mgr_id);
-    }
 
     return 0;
 }
@@ -1157,7 +992,6 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--live") == 0) g_live_mode = 1;
         else if (strcmp(argv[i], "--native") == 0 && i + 2 < argc) {
-            native_mode = 1;
             target_output = strtoul(argv[++i], NULL, 10);
             target_seat = strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--x11") == 0 && i + 2 < argc) {
@@ -1174,7 +1008,7 @@ int main(int argc, char **argv) {
     } else if (setup_wayland()) return 1;
     if (g_live_mode) fcntl(STDIN_FILENO, F_SETFL, O_NONBLOCK);
     static char linebuf[1024 * 1024 + 64];
-    if (g_live_mode) { printf("ui_ready 1 %d\n", g_vkb_mgr_id != 0); fflush(stdout); }
+    if (g_live_mode) { puts("ui_ready 1"); fflush(stdout); }
     size_t linelen = 0;
 
     struct timespec start_ts, last_ts;

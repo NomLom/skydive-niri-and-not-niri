@@ -5,8 +5,24 @@ import { join } from "node:path";
 import type { Readable } from "node:stream";
 import type { Activity } from "./control";
 import type { Action, Backends, BackendFactory, Display, FrameProof, InputBackend, VideoFrame } from "./desktop";
-import { LINUX_KEYCODES, ProcessOverlay, splitAnnexBNalus } from "./niri";
+import { ProcessOverlay } from "./ui/overlay";
 import { BackendError, choices, selectBackends, type Capabilities, type Options, type Role, type Selection } from "./selector";
+
+export function splitAnnexBNalus(buf: Buffer): Buffer[] {
+  const nalus: Buffer[] = [];
+  let i = 0;
+  let start = -1;
+  // The separator belongs to the next NAL. A payload may itself end in 0x01.
+  while (i + 3 <= buf.length) {
+    if (buf[i] !== 0 || buf[i + 1] !== 0 || buf[i + 2] !== 1) { i++; continue; }
+    let end = i;
+    while (end > start && buf[end - 1] === 0) end--;
+    if (start >= 0 && end > start) nalus.push(buf.subarray(start, end));
+    start = i += 3;
+  }
+  if (start >= 0 && start < buf.length) nalus.push(buf.subarray(start));
+  return nalus;
+}
 
 export class FrameReader {
   private bytes = Buffer.alloc(0);
@@ -148,6 +164,25 @@ export class NativeClient {
     }
   }
 }
+
+// Linux input-event-codes.h values used by the native input backends.
+const LINUX_KEYCODES: Record<string, number> = {
+  escape: 1, esc: 1,
+  "1": 2, "2": 3, "3": 4, "4": 5, "5": 6, "6": 7, "7": 8, "8": 9, "9": 10, "0": 11,
+  minus: 12, "-": 12, equal: 13, "=": 13, backspace: 14, tab: 15,
+  q: 16, w: 17, e: 18, r: 19, t: 20, y: 21, u: 22, i: 23, o: 24, p: 25,
+  "[": 26, "]": 27, enter: 28, return: 28, ctrl: 29, control: 29,
+  a: 30, s: 31, d: 32, f: 33, g: 34, h: 35, j: 36, k: 37, l: 38,
+  ";": 39, "'": 40, "`": 41, shift: 42, "\\": 43,
+  z: 44, x: 45, c: 46, v: 47, b: 48, n: 49, m: 50,
+  ",": 51, ".": 52, "/": 53,
+  option: 56, alt: 56, space: 57, capslock: 58,
+  f1: 59, f2: 60, f3: 61, f4: 62, f5: 63, f6: 64, f7: 65, f8: 66, f9: 67, f10: 68,
+  f11: 87, f12: 88,
+  home: 102, up: 103, pageup: 104, left: 105, right: 106, end: 107, down: 108, pagedown: 109,
+  insert: 110, delete: 111,
+  cmd: 125, command: 125, meta: 125, super: 125,
+};
 
 // Only map printable US characters when the device lacks a UTF-8 text channel.
 const shifted = '~!@#$%^&*()_+{}:"<>?|';

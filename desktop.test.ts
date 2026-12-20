@@ -2,9 +2,9 @@ import { expect, test } from "bun:test";
 import type { Activity } from "./control";
 import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import { CommandQueue, Desktop, FrameContext, controlLevel, ntpNow,
-  type Action, type Backends, type CommandResult } from "./desktop";
+  type Action, type Backends, type CommandResult, type OverlayBackend } from "./desktop";
 import type { Scene } from "./drawing";
-import { niriBackends } from "./niri";
+import { ProcessOverlay } from "./ui/overlay";
 import { SessionState, type Fields } from "./protocol";
 
 const ready = (id: string, type: string, fields: Fields = {}) =>
@@ -457,7 +457,8 @@ test("a 32-scalar label can fill all 128 UTF-8 bytes of the Wayland confirmation
   const f = await fixture();
   await f.frame();
   const lines: string[] = [];
-  f.backends.overlay = Object.assign(niriBackends().overlay, {
+  f.backends.overlay = new ProcessOverlay("wayland");
+  Object.assign(f.backends.overlay, {
     drawing: true,
     async request(_key: string, line: string) { lines.push(line); return "ui_confirm_ok"; },
   });
@@ -514,24 +515,23 @@ test("a cancelled review or a late UI approval cannot replace the last cursor", 
   }
 });
 
-test("the Wayland fallback cursor tracks only completed reviews", async () => {
-  let reply = "ui_confirm_ok";
-  // Stub the UI exchange without starting the overlay or any input process.
-  const overlay = Object.assign(niriBackends().overlay, { async request() { return reply; }, cursor: { x: 1, y: 2 } });
+test("the overlay distinguishes a completed review from cancellation, timeout and late approval", async () => {
+  const overlay: OverlayBackend = new ProcessOverlay("wayland");
+  let reply: string | undefined;
+  Object.assign(overlay, { async request() { return reply; } });
   const controller = new AbortController();
-  const confirm = (x: number) => overlay.confirm(x, 8, 5000, "Review", controller.signal);
-  await confirm(10);
-  expect(overlay.cursor).toEqual({ x: 10, y: 8 });
+  const confirm = () => overlay.confirm(10, 8, 5000, "Review", controller.signal);
+  reply = "ui_confirm_ok";
+  expect(await confirm()).toBe("continued");
   reply = "ui_confirm_elapsed";
-  await confirm(20);
-  expect(overlay.cursor).toEqual({ x: 20, y: 8 });
+  expect(await confirm()).toBe("elapsed");
   reply = "ui_confirm_cancel";
-  await confirm(30);
-  expect(overlay.cursor).toEqual({ x: 20, y: 8 });
+  expect(await confirm()).toBe("cancelled");
+  reply = undefined;
+  expect(await confirm()).toBe("cancelled");
   reply = "ui_confirm_ok";
   controller.abort();
-  await expect(confirm(40)).rejects.toThrow();
-  expect(overlay.cursor).toEqual({ x: 20, y: 8 });
+  await expect(confirm()).rejects.toThrow();
 });
 
 test("confirm.cancel bypasses the blocked review and never approves its next click", async () => {

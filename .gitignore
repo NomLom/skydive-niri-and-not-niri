@@ -36,7 +36,6 @@ report.[0-9]_.[0-9]_.[0-9]_.[0-9]_.json
 # Compiled native binaries
 ui/skydive-ui
 ui/drawing.test
-overlay/skydive-pointer-overlay
 
 # Local sqlite state
 *.sqlite3

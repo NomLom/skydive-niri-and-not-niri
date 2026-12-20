@@ -8,7 +8,6 @@ import { Database } from "bun:sqlite";
 import { CommandQueue, Desktop, commandType, controlLevel, ntpNow, type CommandResult } from "./desktop";
 import { backendFactory, checkOptions } from "./native";
 import { BackendError, parseBackends } from "./selector";
-import { niriBackends } from "./niri";
 import { HistorySync, RestoreRejected, retryRestore, type RestoreMode, type Frame } from "./history-sync";
 import { check, decode, encode, event, identifier, object, offerBody, openChannel, requestClose, selectedDot, SessionState,
   type Fields, type Message } from "./protocol";
@@ -1130,9 +1129,7 @@ export class SkydiveSession {
 }
 
 async function main() {
-  const { rest: args, options, legacy } = parseBackends(process.argv.slice(2));
-  if (Object.keys(options).length) await checkOptions(options);
-  let mouseScale = 0.5;
+  const { rest: args, options } = parseBackends(process.argv.slice(2));
   let timeoutSec = 25;
   let enableMic = false;
   let fresh = false;
@@ -1156,16 +1153,14 @@ async function main() {
       audioFile = args[++i];
     } else if (args[i] === "--effort" && args[i + 1]) {
       effort = args[++i]!;
-    } else if (args[i] === "--mouse-scale" && args[i + 1]) {
-      mouseScale = Number(args[++i]);
-      check(Number.isFinite(mouseScale) && mouseScale > 0, "Invalid mouse scale");
     } else {
       if (args[i]!.startsWith("--") && args[i] !== "--repl") throw new BackendError("Unknown option " + args[i]);
       filtered.push(args[i]!);
     }
   }
 
-  const session = new SkydiveSession(new Desktop(legacy ? niriBackends(mouseScale) : backendFactory(options)));
+  if (Object.keys(options).length) await checkOptions(options);
+  const session = new SkydiveSession(new Desktop(backendFactory(options)));
   session.reasoningEffort = effort;
   session.micTarget = micTarget;
   if (fresh) await session.startFresh();
@@ -1191,7 +1186,7 @@ async function main() {
     output: process.stdout,
   });
   console.log(
-    "Skydive Niri REPL (/mic、/frame、/tasks、/history、/sync、/effort、/new、/disconnect、exit)"
+    "Skydive REPL (/mic、/frame、/tasks、/history、/sync、/effort、/new、/disconnect、exit)"
   );
   try {
     while (true) {
