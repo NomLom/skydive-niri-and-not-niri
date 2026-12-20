@@ -1,204 +1,44 @@
-# sdn-controls
+# skydive-niri
 
-Unofficial Linux client for OpenAI Skydive. Bun handles the session, protocol
-and command queue. A native helper captures a single monitor, encodes H.264,
-sends desktop input and reports local activity. An independent process displays
-the cursor, drawings, task, microphone, review and stop controls.
-
-## Requirements
-
-- Linux, Bun, a running Wayland or X11 session, and existing access to Skydive.
-  The client uses the ChatGPT sign-in in `~/.codex/auth.json`.
-- For audio, install `pw-record`, `pw-play` and `ffmpeg`.
-- Build tools include GNU Make, a C11 compiler, pkg-config and wayland-scanner.
-  Install the development files for GLib/GIO, json-c, PipeWire, libei,
-  libdrm, libudev, libsystemd, Wayland, xkbcommon, X11, Xext, Xtst, XRandR,
-  x264, libswscale, libavutil, Cairo and PangoCairo. The helper links all
-  these backends at build time. The protocol XML files are in
-  [native/protocols](native/protocols).
+Unofficial Linux client for OpenAI Skydive. Share a monitor and control your
+Wayland or X11 desktop with text or voice.
 
 ## Setup & Build
 
-```bash
+You'll need Skydive access, a ChatGPT sign-in through Codex, [Bun](https://bun.sh/)
+and the [native dependencies](docs/guide.md#requirements).
+
+```sh
 bun install
 bun run build
 ```
 
-`bun run build:native` and `bun run build:ui` rebuild each executable separately.
-
 ## Usage
 
-```bash
-# Interactive REPL with live microphone and automatic backend selection
+```sh
+# Interactive REPL with microphone
 bun run start
 
-# Or with explicit options
-bun run skydive-niri.ts --mic --repl
-bun run skydive-niri.ts --capture pipewire --input notify --repl
-bun run skydive-niri.ts --input multi-seat --overlay wayland --repl
-bun run skydive-niri.ts --activity evdev --repl
+# Text only
+bun run skydive-niri.ts --repl
+
+# Microphone with explicit reasoning effort
+bun run skydive-niri.ts --effort medium --mic --repl
 ```
+
+Type a prompt to connect and send it. Press Ctrl+C to quit.
 
 ### REPL Commands
 
-- `/mic [target]` — toggle microphone or switch PipeWire source
-- `/mic-list` — list available PipeWire sources
-- `/mic-status` — show live Opus RTP packet count and input peak level
-- `/frame` — manually send a screen frame
-- `/tasks` / `/history` — inspect local SQLite history (`~/.skydive-niri.sqlite3`)
-- `/effort <xlow|low|medium|high|xhigh>` — set reasoning effort for next connection
-- `/sync` — show the current synchronized revision, in-progress transfers and task states
-- `/disconnect` / `exit` — close the WebRTC session
-- `/new` — disconnect and start a fresh history on the next connection (CLI option `--new`)
+- `/mic [target]` — toggle the microphone or switch input sources
+- `/mic-list` — list available audio sources
+- `/mic-status` — show packet count and peak input level
+- `/frame` — send the current screen frame
+- `/tasks` / `/history` — show recent tasks or history entries
+- `/sync` — show sync status
+- `/effort <xlow|low|medium|high|xhigh>` — set reasoning effort for the next connection
+- `/new` — disconnect and start a fresh history on the next connection
+- `/disconnect` — close the session and stay in the REPL
+- `exit` / `quit` — close the session and exit
 
-## Session and history behavior
-
-The client opens a negotiated, ordered DataChannel with ID 0. It checks the answer against
-`session.created` before transmitting desktop frames. The desktop helper can
-open a local stream earlier to verify access and dimensions. Disconnecting cancels queued work,
-stops media and gives the peer up to one second to acknowledge `session.close`.
-
-The client resumes the last confirmed history for the current account ID. After
-eight idle hours it starts a new session ID and retains synchronized data. The
-first connection after upgrading a database without an activity timestamp resumes
-the saved session. Without an account ID each connection has a separate history.
-Use `/new` or `--new` to recover if the server no longer recognizes a history.
-A new history replaces the previous synchronized snapshot and attachments for that
-account only after the server confirms the offered revision and history.
-If two clients open the same account's history, the latest confirmed connection
-owns the SQLite writer. A superseded client cannot commit further changes or
-request more archive data. Reconnect it to use the latest state.
-
-The local SQLite file also stores the synchronized task, file and item records,
-and any attachment bytes the server supplies. Treat it as private data. During
-restore the client can send these records and attachments back to the service.
-Only attachments cited by files in the restore snapshot are available for retrieval.
-The client checks each attachment's byte count and SHA-256 ID before saving or returning it.
-On successful startup, the client prunes unreferenced expired items, including
-conversation text at least 30 days old. The legacy REPL logs stay local.
-
-A `memory.updated` success requires a committed SQLite transaction. Missing attachment
-chunks block the update until received, rejected, or inactive for 30 seconds.
-The client rejects conflicting revisions and keeps a frozen restore view while new
-updates commit. Live updates must fit the tasks, files and snapshot metadata in
-7 MiB. The client pages any excess history items and can also defer task rows
-and file folders from older, larger databases. History pages normally fit in
-256 KiB. An indivisible record or folder may occupy a larger page. A request for
-page zero with `gzip-binary-v1` streams the deferred pages. Fully inline restores
-have no page zero. The client can retry recognized unsupported-field errors with
-a reduced offer and use a checkpoint when task metadata exceeds the budget.
-
-## Desktop control
-
-At startup, each supplied flag is required. If the requested backend is
-missing or incompatible, both single-shot mode and the REPL exit with an
-error. Unspecified roles are selected automatically, including on reconnect.
-The log lines beginning with `[desktop]` show the selection, display and
-control level. A Portal refusal or revocation ends the attempt.
-
-| Flag | Choices in preference order |
-| --- | --- |
-| `--capture` | `pipewire`, `ext-image-copy`, `wlr-screencopy`, `x11`, `drm` |
-| `--input` | `multi-seat`, `libei`, `notify`, `xtest`, `uinput` |
-| `--activity` | `evdev`, `cursor`, `none` |
-| `--overlay` | `wayland`, `gnome`, `x11` |
-
-The selector chooses the highest compatible level before using the table
-order to break ties. DRM is reserved for the last resort or explicit selection.
-Already authorized device access can be selected automatically. Run as the
-desktop user. The program never grants itself device permissions. Stop with
-the bar's close button, Ctrl+C, or `/disconnect` from the REPL.
-
-| Level | Behavior |
-| --- | --- |
-| 3 | A separate Wayland seat has its own pointer and keyboard focus. |
-| 2 | Shared input yields to physical devices on the active logind seat. |
-| 1 | Unexpected movement in PipeWire cursor metadata interrupts input. This cannot detect typing or stationary clicks. |
-| 0 | The pointer and keyboard are shared with no automatic activity detection. Keep the stop control accessible. |
-
-For Level 3 provision a separate **empty** seat first. For example, Sway can
-use `seat seat0 fallback true` and `seat sdn-ai fallback false`. The helper
-checks that the human seat retains both capabilities and that attaching its
-two virtual devices gives the empty seat both capabilities. Set
-`SDN_AI_SEAT` to select another reserved seat name. Verify independent
-focus on your compositor before relying on it. Applications may share
-state even when their input seats are separate.
-
-Level 2 keeps only the event category, monotonic time and held state for
-activity reporting. It excludes virtual input nodes. Movement blocks clicks
-and drags, typing also blocks keyboard actions, and physical clicks, drags
-and scrolling block all input. There is no extra delay. Each affected action
-needs a frame captured strictly after the latest relevant event, with the
-relevant buttons and keys released. Monitoring loss pauses control and
-discards outstanding work. Resuming requires the same level and a new frame.
-Disconnect, permission loss and an ambiguous output change end the session.
-
-### Display and backend limits
-
-- Select one monitor in the Portal. RemoteDesktop and ScreenCast share the
-  session. The helper tries ConnectToEIS first. Automatic selection can use
-  Notify when the method is unsupported. An explicit `--input libei` requires
-  EIS. PipeWire currently needs mappable, packed 32-bit RGB/BGR buffers
-  with a recent monotonic presentation timestamp. DMA-BUF-only streams and
-  relative timestamps are unsupported.
-- Set `SDN_OUTPUT` to an output name for direct Wayland or native X11 capture.
-  It also checks the monitor selected in the Portal when set. Direct Wayland
-  copy uses shared memory and requires a normal output transform. X11 uses
-  XShm with an XGetImage fallback. XWayland is eligible for overlay only.
-- Direct evdev, uinput and DRM access require an active unlocked local session.
-  uinput needs a single mapped screen on seat0. DRM requires one active CRTC
-  and a readable linear XRGB/ARGB primary plane with no other content planes.
-  Hardware cursors are omitted. Do not elevate the client to enable these paths.
-- The dedicated keyboard supports Unicode. libei can send UTF-8 when built
-  with libei 1.6+ and the peer offers a text device. Other native paths map
-  printable US keyboard characters, tab and newline. Unrepresentable text
-  fails before sending a partial string.
-
-### Overlay setup
-
-Layer Shell v4 is detected through the Wayland registry, including on KDE.
-On GNOME, install the included Shell extension and GJS. Copy
-`gnome/extension.js` and `gnome/metadata.json` into
-`~/.local/share/gnome-shell/extensions/sdn-controls@local/`, then sign
-out and back in if needed and run `gnome-extensions enable sdn-controls@local`.
-The extension exports a session bus service only while enabled. The local
-bridge stays in this repository. Without Layer Shell or the extension, the
-X11 UI needs an ARGB visual and X Shape input regions. XWayland stacking
-and scaling depend on the compositor. Check that the control bar and
-review prompt are visible on the shared monitor.
-
-See [protocol notes](PROTOCOL.md) for frame matching and IPC.
-
-## Verification
-
-```bash
-bun run build
-bun run typecheck
-bun run test:ui
-bun test
-bun run test:x11
-bun run test:wayland
-bun run test:xwayland
-bun run test:portal
-```
-
-Bun tests include mock IPC and two local WebRTC peers. They require local
-sockets. The integration suites use disposable displays or generated pixels,
-without a live account, microphone or interaction with the user's desktop.
-
-- `test:x11` needs Xvfb and xdotool. It checks actual H.264 and XTEST,
-  missing explicit options, overlay reviews, and the MIT-SHM-disabled path.
-- `test:wayland` needs Sway, swaymsg and GTK 3 development files. Two GTK
-  windows and simulated seats check pointer and keyboard isolation, Unicode,
-  Layer Shell, both direct capture protocols and a second monitor at 2×.
-- `test:xwayland` adds XWayland to the Sway fixture. It checks the X11
-  overlay over GTK windows, including click-through and rejection of XTEST
-  and X11 capture in the Wayland session.
-- `test:portal` needs Python with PyGObject, dbus-daemon, PipeWire, pw-cli and
-  pw-link and libeis development files. A private mock Portal, synthetic
-  PipeWire source and libeis test server exercise cancellation, EIS region
-  mapping, device pause and resume, Notify fallback, cursor takeover and
-  revocation.
-
-The isolated tests do not cover a production Portal or EIS server, physical evdev or uinput,
-DRM hardware, KDE, GNOME Shell, stacking on other compositors or a live Skydive connection.
+[User guide](docs/guide.md) · [Protocol notes](PROTOCOL.md)
