@@ -87,6 +87,8 @@ export async function requestClose(dc: RTCDataChannel, message: Message) {
 }
 
 type InputKind = "user" | "commandResult" | "reviewResult";
+type PendingCommand = { controller: AbortController; type: string; readyOrder?: number };
+const cleanupCommands = new Set(["confirm.cancel", "release"]);
 const historyKeys = ["id", "number", "resume", "retention_days", "remaining_items", "last_item_sequence"];
 
 export class SessionState {
@@ -96,7 +98,8 @@ export class SessionState {
   private nextBatch = 1;
   private terminal = new Set<string>();
   private cancelled = new Set<string>();
-  private pending = new Map<string, { controller: AbortController; type: string }>();
+  private pending = new Map<string, PendingCommand>();
+  private nextReady = 0;
   private safetyChecks = new Map<string, PromiseWithResolvers<boolean>>();
 
   get ready() { return this.phase === "ready"; }
@@ -171,17 +174,6 @@ export class SessionState {
     return kind;
   }
 
-  // A queued review can disappear before CommandQueue reaches it. Cancel its
-  // dependents here, preserving preceding commands and explicit releases.
-  private cancelReview(id: string) {
-    let after = false;
-    for (const [key, entry] of this.pending) {
-      if (key === id) after = true;
-      if (after && !["confirm.cancel", "release"].includes(entry.type))
-        entry.controller.abort("review_cancelled");
-    }
-  }
-
   // Register cancellation on receipt, even while a previously queued batch is running.
   batch(message: Fields, incomplete = false) {
     check(this.ready && Array.isArray(message.updates), "Invalid command batch");
@@ -200,34 +192,47 @@ export class SessionState {
       if (u.input_video_capture_ntp_ms != null) integer(u.input_video_capture_ntp_ms);
     }
     this.nextBatch = seq + 1;
+    // Only the first ready update fixes a command's position in the execution
+    // queue. A preview can arrive earlier, or never become executable at all.
+    let cancelFrom = Infinity;
+    const cancelReview = (entry: PendingCommand) => {
+      if (entry.type !== "confirm") return;
+      if (entry.readyOrder != null) cancelFrom = Math.min(cancelFrom, entry.readyOrder);
+      entry.controller.abort("review_cancelled");
+    };
     for (const u of updates) {
       const id = identifier(u.command_id);
+      const pending = this.pending.get(id);
       if (u.op === "cancelled") {
-        if (this.pending.get(id)?.type === "confirm") this.cancelReview(id);
+        if (pending) cancelReview(pending);
         this.cancelled.add(id);
-        this.pending.get(id)?.controller.abort("cancelled");
+        pending?.controller.abort("cancelled");
         this.pending.delete(id);
         continue;
       }
-      if (this.terminal.has(id) || !this.active(id)) continue;
+      if (pending?.readyOrder != null || this.terminal.has(id) || !this.active(id)) continue;
       const command = u.op === "ready" ? object(u.command) : undefined;
       const type = String(command?.type ?? u.command_type ?? "").replace(/^computer\./, "");
-      if (type === "confirm.cancel" && command) {
-        for (const [key, pending] of this.pending)
-          if (pending.type === "confirm") { this.cancelReview(key); break; }
-      }
-      const entry = this.pending.get(id) ?? { controller: new AbortController(), type };
+      const entry = pending ?? { controller: new AbortController(), type };
       if (type) entry.type = type;
+      if (command) {
+        entry.readyOrder = this.nextReady++;
+        // A previously aborted preview may resolve to an explicit release.
+        if (cleanupCommands.has(type) && entry.controller.signal.aborted) entry.controller = new AbortController();
+        if (type === "confirm.cancel") this.pending.forEach(cancelReview);
+      }
       this.pending.set(id, entry);
     }
+    if (cancelFrom !== Infinity) this.interrupt("review_cancelled", cancelFrom);
     return updates;
   }
 
   signal(id: string) { return this.pending.get(id)?.controller.signal; }
   finish(id: string) { this.pending.delete(id); }
-  interrupt(reason: string) {
+  interrupt(reason: string, fromReady = 0) {
     for (const entry of this.pending.values()) {
-      if (reason !== "closed" && ["confirm.cancel", "release"].includes(entry.type)) continue;
+      if (entry.readyOrder != null && entry.readyOrder < fromReady) continue;
+      if (reason !== "closed" && entry.readyOrder != null && cleanupCommands.has(entry.type)) continue;
       entry.controller.abort(reason);
     }
   }

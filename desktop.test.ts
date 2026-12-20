@@ -340,6 +340,75 @@ test("cancelling a queued review also stops already queued later batches", async
   ]);
 });
 
+test("review cancellation follows first ready order regardless of previews and duplicates", async () => {
+  const f = await fixture();
+  await f.frame();
+  const review = ready("review", "confirm", { action: "Review", at: [32, 12], ms: 5000 });
+  await f.enqueue({ op: "begin", command_id: "after", command_type: "computer.click" },
+    { op: "begin", command_id: "review", command_type: "computer.confirm" });
+  void f.enqueue(ready("before", "sleep", { ms: 10 }));
+  void f.enqueue(review);
+  void f.enqueue(ready("after", "click"), ready("release", "release"));
+  void f.enqueue(review, ready("after", "release"), { op: "delta", command_id: "review", command_type: "computer.move" });
+  await f.enqueue(cancel("review"));
+  expect(f.actions).toEqual([]);
+  expect(f.reports.map(r => [r.id, r.status, r.code])).toEqual([
+    ["before", "succeeded", undefined], ["after", "skipped", "review_cancelled"], ["release", "succeeded", undefined],
+  ]);
+});
+
+test("a pending preview cannot hide a ready review from confirm.cancel", async () => {
+  const f = await fixture();
+  await f.frame();
+  await f.enqueue({ op: "begin", command_id: "draft", command_type: "computer.confirm" });
+  void f.enqueue(ready("before", "move", { x: 1, y: 2 }));
+  void f.enqueue(ready("review", "confirm", { action: "Review", at: [32, 12], ms: 5000 }));
+  void f.enqueue(ready("after", "click"));
+  await f.enqueue(ready("cancel", "confirm.cancel"));
+  expect(f.actions.map(a => a.type)).toEqual(["move"]);
+  expect(f.reports.map(r => r.status)).toEqual(["succeeded", "skipped", "skipped", "succeeded"]);
+  expect(f.state.signal("draft")?.aborted).toBeTrue();
+});
+
+test("cancelling an unready review leaves already ready actions intact", async () => {
+  const f = await fixture();
+  await f.frame();
+  await f.enqueue({ op: "begin", command_id: "draft", command_type: "computer.confirm" });
+  void f.enqueue(ready("before", "move", { x: 1, y: 2 }));
+  await f.enqueue(cancel("draft"), ready("draft", "confirm", { action: "Review", at: [32, 12], ms: 5000 }));
+  expect(f.actions.map(a => a.type)).toEqual(["move"]);
+  expect(f.reports.map(r => r.id)).toEqual(["before"]);
+});
+
+test("cancelling a ready review covers unfinished commands except explicit release", async () => {
+  const f = await fixture();
+  await f.frame();
+  await f.enqueue({ op: "begin", command_id: "draft" }, { op: "begin", command_id: "cleanup" });
+  void f.enqueue(ready("review", "confirm", { action: "Review", at: [32, 12], ms: 5000 }));
+  await f.enqueue(cancel("review"));
+  await f.enqueue(ready("draft", "click"), ready("cleanup", "release"));
+  expect(f.actions).toEqual([]);
+  expect(f.reports.map(r => r.status)).toEqual(["skipped", "succeeded"]);
+});
+
+test("direct cancellation interrupts a running review and skips same-batch follow-ups", async () => {
+  const f = await fixture();
+  await f.frame();
+  const started = Promise.withResolvers<void>();
+  f.backends.overlay.confirm = async (_, __, ___, ____, signal) => {
+    started.resolve();
+    await delay(30_000, undefined, { signal });
+    return "continued";
+  };
+  void f.enqueue(ready("review", "confirm", { action: "Review", at: [32, 12], ms: 5000 }));
+  await started.promise;
+  await f.enqueue(cancel("review"), ready("after", "click"), ready("cleanup", "confirm.cancel"));
+  expect(f.actions).toEqual([]);
+  expect(f.reports.map(r => [r.status, r.code])).toEqual([
+    ["interrupted", "review_cancelled"], ["skipped", "review_cancelled"], ["succeeded", undefined],
+  ]);
+}, 1000);
+
 test("unstamped drawings and previews cannot reuse an invalidated context", async () => {
   const f = await fixture();
   await f.frame();
