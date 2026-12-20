@@ -293,7 +293,7 @@ export class CommandQueue {
   private queue = Promise.resolve();
   private stamps = new Map<string, unknown>();
   constructor(private state: SessionState, private desktop: Desktop,
-    private report: (id: string, cmd: Fields, result: CommandResult) => void,
+    private batchReporter: () => (id: string, cmd: Fields, result: CommandResult) => void,
     private failed: (error: unknown) => void) {}
 
   enqueue(message: Fields, incomplete = false) {
@@ -301,6 +301,7 @@ export class CommandQueue {
     const waiting = this.state.awaitingContext;
     const received = performance.now();
     const gate = this.state.permission();
+    const report = this.batchReporter();
     this.queue = this.queue.then(async () => {
       let skipReason: string | undefined;
       for (const u of updates) {
@@ -361,7 +362,7 @@ export class CommandQueue {
           // while a review was on screen.
           if (commandType(cmd) === "confirm") this.state.interrupt(skipReason);
         }
-        if (this.state.ready) this.report(id, cmd, result);
+        if (this.state.ready) report(id, cmd, result);
       }
     }).catch(this.failed);
     return this.queue;

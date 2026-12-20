@@ -33,7 +33,7 @@ async function fixture() {
     },
   };
   const desktop = new Desktop(backends);
-  const queue = new CommandQueue(state, desktop, (id, _, result) => reports.push({ ...result, id }), e => { throw e; });
+  const queue = new CommandQueue(state, desktop, () => (id, _, result) => reports.push({ ...result, id }), e => { throw e; });
   await desktop.open(new AbortController().signal, () => queue.interrupt());
   const enqueue = (...updates: Fields[]) => queue.enqueue({ batch_seq: seq++, updates });
   const frame = () => desktop.frame(() => {});

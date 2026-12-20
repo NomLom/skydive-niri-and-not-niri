@@ -507,6 +507,12 @@ class MicStreamer {
   }
 }
 
+type TaskSelection = { local: number | null; remote?: Fields };
+
+function matchingTask(selected: Fields, tasks: readonly Fields[]) {
+  return tasks.find(t => t.id === selected.id && t.state === selected.state && t.submission_id === selected.submission_id);
+}
+
 export class SkydiveSession {
   private pc: RTCPeerConnection | null = null;
   private dc: RTCDataChannel | null = null;
@@ -517,12 +523,11 @@ export class SkydiveSession {
   private micStreamer = new MicStreamer();
   readonly history: HistoryStore;
   private sessionId = "unknown";
-  private currentTaskId: number | null = null;
+  private selection: TaskSelection = { local: null };
   private state = new SessionState();
   private opening?: AbortController;
   private closing?: Promise<void>;
   private audioPayloadType?: number;
-  private activeRemoteId?: number;
   private newHistory = false;
   private commands?: CommandQueue;
   constructor(private readonly desktop: Desktop, dbPath?: string) {
@@ -754,8 +759,7 @@ export class SkydiveSession {
 
   private bindChannel(dc: RTCDataChannel, state: SessionState, sync: HistorySync, mode: RestoreMode,
                       ready: PromiseWithResolvers<void>, fail: (error: unknown) => void) {
-    this.commands = new CommandQueue(state, this.desktop,
-      (id, command, result) => this.report(id, command, result), fail);
+    this.commands = new CommandQueue(state, this.desktop, () => this.batchReporter(), fail);
     let historyQueue = Promise.resolve();
     dc.onMessage.subscribe(data => {
       if (this.dc !== dc) return;
@@ -778,7 +782,7 @@ export class SkydiveSession {
           if (kind === "user") {
             const task = this.history.localTask(error.client_event_id);
             if (task != null) this.history.finishTask(task, "dismissed");
-            if (task !== this.currentTaskId) return;
+            if (task !== this.selection.local) return;
             this.selectTask();
           }
           this.onTurnEnd?.("server error");
@@ -851,16 +855,25 @@ export class SkydiveSession {
     }
     // Commands and new input can move the selection ahead of the snapshot.
     // Without a new activation, follow edits to the selected row only.
-    if (this.activeRemoteId == null) return;
-    const selected = (task: Fields) => task.id === this.activeRemoteId;
-    const before = previous.find(selected), after = sync.tasks.find(selected);
-    if (before === after) return;
-    this.selectTask(after?.state === before?.state ? after : undefined);
+    if (this.selection.remote && !sync.tasks.includes(this.selection.remote)) this.refreshTask();
   }
 
-  private selectTask(remote?: Fields, local = this.history.localTask(remote?.submission_id)) {
-    this.currentTaskId = local;
-    this.activeRemoteId = remote?.id as number | undefined;
+  private selectTask(remote?: Fields, local = this.history.localTask(remote?.submission_id), selection?: TaskSelection) {
+    if (!selection) this.selection = { remote, local };
+    else {
+      selection.remote = remote;
+      selection.local = local;
+      if (selection !== this.selection) return;
+    }
+    this.refreshTask();
+  }
+
+  private refreshTask() {
+    // A queued activation can finish after a rename, removal or reassignment.
+    const selected = this.selection.remote;
+    const remote = selected && matchingTask(selected, this.sync?.tasks ?? []);
+    if (selected && !remote) this.selection = { local: null };
+    else this.selection.remote = remote;
     this.desktop.overlay.setTask(remote ? String(remote.title ?? remote.request ?? "") : null);
   }
 
@@ -911,11 +924,26 @@ export class SkydiveSession {
     }
   }
 
-  private report(id: string, command: Fields, result: CommandResult) {
+  private batchReporter() {
+    // Keep the immutable task rows as of receipt. Earlier commands can still
+    // change the shared selection before this batch starts reporting.
+    const selection = this.selection, initial = selection.remote, tasks = this.sync?.tasks ?? [];
+    let first = true;
+    return (id: string, command: Fields, result: CommandResult) => {
+      if (first && selection.remote && selection.remote !== initial && !matchingTask(selection.remote, tasks)) {
+        selection.remote = undefined;
+        selection.local = null;
+      }
+      first = false;
+      this.report(id, command, result, selection, tasks);
+    };
+  }
+
+  private report(id: string, command: Fields, result: CommandResult, selection: TaskSelection, tasks: readonly Fields[]) {
     const type = commandType(command);
     const targeted = ["task.activate", "task.dismiss", "task.finish"].includes(type);
-    const remote = targeted ? this.sync?.tasks.find(t => t.id === command.task_id) : undefined;
-    const task = targeted ? this.history.localTask(remote?.submission_id) : this.currentTaskId;
+    const remote = targeted ? tasks.find(t => t.id === command.task_id) : undefined;
+    const task = targeted ? this.history.localTask(remote?.submission_id) : selection.local;
     this.history.append(this.sessionId, "command", command, task);
     this.history.append(this.sessionId, "command_result", { command_id: id, ...result }, task);
     if (result.status === "failed") this.send(event("client.error", {
@@ -932,12 +960,12 @@ export class SkydiveSession {
     if (type === "task.activate") {
       if (!remote) return;
       if (task != null) this.history.activateTask(task);
-      this.selectTask(remote, task);
+      this.selectTask(remote, task, selection);
     } else if (targeted || type === "finish" || type === "stop") {
       if (task != null) this.history.finishTask(task, type === "task.dismiss" ? "dismissed" : "done");
-      if (targeted && command.task_id !== this.activeRemoteId && (task == null || task !== this.currentTaskId)) return;
-      this.selectTask();
-      this.onTurnEnd?.(type);
+      if (targeted && command.task_id !== selection.remote?.id && (task == null || task !== selection.local)) return;
+      this.selectTask(undefined, null, selection);
+      if (selection === this.selection) this.onTurnEnd?.(type);
     }
   }
 
@@ -1007,8 +1035,8 @@ export class SkydiveSession {
     const submission_id = this.state.submit(prompt, message => this.send(message));
     this.interrupt();
     this.selectTask(undefined, this.history.createTask(this.sessionId, prompt, submission_id));
-    this.history.append(this.sessionId, "input.text.append", { submission_id }, this.currentTaskId);
-    console.log(`[send] input.text.append (task #${this.currentTaskId})`);
+    this.history.append(this.sessionId, "input.text.append", { submission_id }, this.selection.local);
+    console.log(`[send] input.text.append (task #${this.selection.local})`);
   }
 
   waitTurn(timeoutSec: number): Promise<string> {
@@ -1051,10 +1079,9 @@ export class SkydiveSession {
     this.audioPayloadType = undefined;
     const commands = this.commands;
     this.commands = undefined;
-    this.currentTaskId = null;
+    this.selection = { local: null };
     clearTimeout(this.historyTimer);
     this.sync = undefined;
-    this.activeRemoteId = undefined;
     this.opening?.abort();
     this.onTurnEnd?.(reason);
     this.stopMedia();

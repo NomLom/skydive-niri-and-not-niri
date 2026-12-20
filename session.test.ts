@@ -280,6 +280,89 @@ test("remote task commands follow submission IDs even after acceptance", async (
   expect(f.errors).toEqual([]);
 });
 
+for (const type of ["task.dismiss", "task.finish", "stop", "finish"]) {
+  test(`queued ${type} keeps its original task when a later edit changes the selection`, async () => {
+    const f = await taskFixture();
+    const command = type.startsWith("task.") ? { type: "computer." + type, task_id: f.second.id }
+      : { type: "computer." + type };
+    const pending = f.commands(command);
+    const active = { ...f.first, state: "active" };
+    f.update({ delete_task_ids: [f.second.id], upsert_tasks: [active] });
+    expect(f.title()).toBe("one");
+    await pending;
+    expect(f.sent.at(-1)?.results).toMatchObject([{ status: "succeeded" }]);
+    expect(f.tasks()).toEqual([["two", type === "task.dismiss" ? "dismissed" : "done"], ["one", "active"]]);
+    expect(f.title()).toBe("one");
+    expect(f.sync.tasks).toEqual([active]);
+    const original = f.session.history.localTask(f.second.submission_id);
+    expect(f.db.query("SELECT task_id FROM history_items WHERE kind IN ('command', 'command_result')").all())
+      .toEqual([{ task_id: original }, { task_id: original }]);
+    await f.commands({ type: "computer.stop" });
+    expect(f.tasks()[1]).toEqual(["one", "done"]);
+    expect(f.errors).toEqual([]);
+  });
+}
+
+test("queued activation and stop share a selection without replacing a newer activation", async () => {
+  const f = await taskFixture();
+  const pending = f.commands({ type: "computer.task.activate", task_id: f.first.id }, { type: "computer.stop" });
+  const active = { ...f.second, id: 73, title: "new selection" };
+  f.update({ delete_task_ids: [f.second.id], upsert_tasks: [active] });
+  await pending;
+  expect(f.tasks()).toEqual([["two", "active"], ["one", "done"]]);
+  expect(f.title()).toBe("new selection");
+  expect(f.errors).toEqual([]);
+});
+
+test("an earlier queued activation guides a later batch across title edits", async () => {
+  const f = await taskFixture();
+  const activate = f.commands({ type: "computer.task.activate", task_id: f.first.id });
+  f.update({ upsert_tasks: [{ ...f.first, title: "renamed" }] });
+  const stop = f.commands({ type: "computer.stop" });
+  await Promise.all([activate, stop]);
+  expect(f.tasks()).toEqual([["two", "active"], ["one", "done"]]);
+  expect(f.title()).toBeNull();
+  expect(f.errors).toEqual([]);
+});
+
+test("a stop queued after removal cannot finish an earlier pending activation", async () => {
+  const f = await taskFixture();
+  const activate = f.commands({ type: "computer.task.activate", task_id: f.first.id });
+  f.update({ delete_task_ids: [f.first.id] });
+  const stop = f.commands({ type: "computer.stop" });
+  await Promise.all([activate, stop]);
+  expect(f.tasks()).toEqual([["two", "active"], ["one", "active"]]);
+  expect(f.title()).toBeNull();
+  expect(f.errors).toEqual([]);
+});
+
+for (const change of ["renamed", "deleted", "done", "remapped"]) {
+  test(`queued activation reconciles a ${change} target before displaying it`, async () => {
+    const f = await taskFixture();
+    const pending = f.commands({ type: "computer.task.activate", task_id: f.first.id });
+    const edited = { ...f.first, title: "edited" };
+    if (change === "done") edited.state = "done";
+    if (change === "remapped") edited.submission_id = "another";
+    f.update(change === "deleted" ? { delete_task_ids: [f.first.id] } : { upsert_tasks: [edited] });
+    await pending;
+    expect(f.title()).toBe(change === "renamed" ? "edited" : null);
+    await f.commands({ type: "computer.stop" });
+    expect(f.tasks()).toEqual([["two", "active"], ["one", change === "renamed" ? "done" : "active"]]);
+    expect(f.errors).toEqual([]);
+  });
+}
+
+test("a new submission interrupts queued task commands", async () => {
+  const f = await taskFixture();
+  const pending = f.commands({ type: "computer.task.dismiss", task_id: f.second.id }, { type: "computer.stop" });
+  f.session.sendText("three");
+  f.accept(f.sent.at(-1)!);
+  await pending;
+  expect(f.sent.at(-1)?.results).toMatchObject([{ status: "skipped", code: "stale_context" }]);
+  expect(f.tasks()).toEqual([["three", "active"], ["two", "active"], ["one", "active"]]);
+  expect(f.errors).toEqual([]);
+});
+
 test("unrelated edits keep the command-selected task for stop without rewriting server state", async () => {
   const f = await taskFixture();
   await f.commands({ type: "computer.task.activate", task_id: f.first.id });
