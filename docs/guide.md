@@ -10,7 +10,7 @@ the cursor, drawings, task, microphone, review and stop controls.
 - Linux, Bun, a running Wayland or X11 session, and existing access to Skydive.
   The client uses the ChatGPT sign-in in `~/.codex/auth.json`.
 - For audio, install `pw-record`, `pw-play` and `ffmpeg`.
-- Build tools include GNU Make, a C11 compiler, pkg-config and wayland-scanner.
+- Build tools include GNU Make, GNU gettext, a C11 compiler, pkg-config and wayland-scanner.
   Install the development files for GLib/GIO, json-c, PipeWire, libei,
   libdrm, libudev, libsystemd, Wayland, xkbcommon, X11, Xext, Xtst, XRandR,
   x264, libswscale, libavutil, Cairo and PangoCairo. The helper links all
@@ -26,6 +26,23 @@ bun run build
 
 `bun run build:native` builds `skydive-native` in [native/desktop](../native/desktop).
 `bun run build:ui` builds `skydive-ui` in [native/overlay](../native/overlay).
+`bun run build:gnome` prepares the [GNOME Shell extension](#overlay-setup) with its translations.
+
+### Overlay translations
+
+The native overlay and GNOME extension share the `skydive-niri` gettext domain.
+[po/en.po](../po/en.po) is the first catalog. Both overlays use English source
+text when a translation is unavailable. Task titles, confirmation actions and
+drawing text from the session are displayed as received.
+
+Wrap new fixed UI strings in `_()` in either implementation, then run
+`bun run i18n:update` to extract `po/skydive-niri.pot` and merge it into each
+`po/*.po` file. Fill in new English entries and review any fuzzy matches.
+To start another language, run e.g.
+`msginit --input=po/skydive-niri.pot --locale=ja --output-file=po/ja.po`.
+Commit the `.po` files. Both UI builds compile them into
+`locale/<language>/LC_MESSAGES/skydive-niri.mo`. Run `bun run test:ui` to check
+the catalogs and English coverage.
 
 ## Usage
 
@@ -148,10 +165,17 @@ Disconnect, permission loss and an ambiguous output change end the session.
 ### Overlay setup
 
 Layer Shell v4 is detected through the Wayland registry, including on KDE.
-On GNOME, install the included Shell extension and GJS. Copy
-`gnome/extension.js`, `gnome/scene.js` and `gnome/metadata.json` into
-`~/.local/share/gnome-shell/extensions/sdn-controls@local/`, then sign
-out and back in if needed and run `gnome-extensions enable sdn-controls@local`.
+On GNOME, install GJS and build the extension from the repository root.
+Copy the extension directory, including its `locale/` subdirectory, after
+each update.
+
+```bash
+bun run build:gnome
+mkdir -p ~/.local/share/gnome-shell/extensions
+cp -R out/sdn-controls@local ~/.local/share/gnome-shell/extensions/
+```
+
+Sign out and back in if needed and run `gnome-extensions enable sdn-controls@local`.
 The extension exports a session bus service only while enabled. The local
 bridge stays in this repository. If neither Layer Shell nor the extension
 is available, the overlay falls back to XWayland. It needs an ARGB visual

@@ -38,6 +38,8 @@ native/desktop/build/
 native/desktop/skydive-native
 native/overlay/skydive-ui
 native/overlay/drawing.test
+/locale/
+/po/*.pot
 
 # Local sqlite state
 *.sqlite3

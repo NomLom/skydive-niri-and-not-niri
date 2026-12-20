@@ -3,10 +3,12 @@
 #include "commands.h"
 
 #include <cairo.h>
+#include <glib/gi18n.h>
 #include <pango/pangocairo.h>
 
 #include <errno.h>
 #include <fcntl.h>
+#include <locale.h>
 #include <math.h>
 #include <poll.h>
 #include <stdint.h>
@@ -18,6 +20,20 @@
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+
+static void init_translations(void) {
+    // Keep LC_NUMERIC at "C" for the overlay command protocol.
+    setlocale(LC_MESSAGES, "");
+    const char *domain = "skydive-niri";
+    g_autofree char *exe = g_file_read_link("/proc/self/exe", NULL);
+    if (exe) {
+        g_autofree char *dir = g_path_get_dirname(exe);
+        g_autofree char *locales = g_canonicalize_filename("../../locale", dir);
+        bindtextdomain(domain, locales);
+    }
+    bind_textdomain_codeset(domain, "UTF-8");
+    textdomain(domain);
+}
 
 /* Strictly sequential Wayland object IDs */
 #define ID_DISPLAY       1
@@ -309,7 +325,7 @@ static void handle_ui_key(uint32_t key) {
         } else {
             ink_begin_card();
             char msg[192];
-            snprintf(msg, sizeof(msg), "「%s」を続行しました", g_confirm_action);
+            snprintf(msg, sizeof(msg), _("Continued “%s”"), g_confirm_action);
             ink_add_line(msg);
             g_ink_card_open = 0;
             trigger_phase(STATE_INK);
@@ -322,10 +338,10 @@ static void handle_ui_key(uint32_t key) {
                 print_hex_line("ui_text", g_input_buf);
                 snprintf(g_task_title, sizeof(g_task_title), "%.200s", g_input_buf);
             } else {
-                snprintf(g_task_title, sizeof(g_task_title), "「%.180s」を実行中...", g_input_buf);
+                snprintf(g_task_title, sizeof(g_task_title), _("Running “%.180s”…"), g_input_buf);
                 ink_begin_card();
                 char msg[240];
-                snprintf(msg, sizeof(msg), "Skydive: 「%.160s」を確認しました", g_input_buf);
+                snprintf(msg, sizeof(msg), _("Skydive received “%.160s”"), g_input_buf);
                 ink_add_line(msg);
                 g_ink_card_open = 0;
                 trigger_phase(STATE_WORKING);
@@ -660,7 +676,7 @@ static void render_frame(double t) {
         }
     }
 
-    /* 3. computer.confirm: Target countdown ring + sleek [Tab] で続行 pill */
+    /* 3. computer.confirm: Target countdown ring and keyboard hint */
     if (g_confirm_anim > 0.01) {
         double a = g_confirm_anim;
         double frac = g_confirm_total > 0.0 ? (g_confirm_rem / g_confirm_total) : 0.0;
@@ -680,11 +696,15 @@ static void render_frame(double t) {
         cairo_stroke(cr);
 
         char time_txt[32];
-        snprintf(time_txt, sizeof(time_txt), "%.1fs", g_confirm_rem);
+        // Translators: Time remaining in seconds.
+        snprintf(time_txt, sizeof(time_txt), _("%.1fs"), g_confirm_rem);
+        const char *key = _("Tab");
+        // Translators: Follows the Tab keycap in the confirmation prompt.
+        const char *hint = _("to continue");
         int lw = 0, lh = 0, kw = 0, kh = 0, hw = 0, hh = 0, tw2 = 0, th2 = 0;
         measure_text(cr, g_confirm_action, "Noto Sans CJK JP Medium 11", &lw, &lh);
-        measure_text(cr, "Tab", "Noto Sans CJK JP Medium 9", &kw, &kh);
-        measure_text(cr, "で続行", "Noto Sans CJK JP Regular 10", &hw, &hh);
+        measure_text(cr, key, "Noto Sans CJK JP Medium 9", &kw, &kh);
+        measure_text(cr, hint, "Noto Sans CJK JP Regular 10", &hw, &hh);
         measure_text(cr, time_txt, "Noto Sans CJK JP Medium 10", &tw2, &th2);
 
         double keycap_w = kw + 14.0;
@@ -710,11 +730,11 @@ static void render_frame(double t) {
         cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.30 * a);
         cairo_set_line_width(cr, 1.0);
         cairo_stroke(cr);
-        draw_text(cr, "Tab", "Noto Sans CJK JP Medium 9",
+        draw_text(cr, key, "Noto Sans CJK JP Medium 9",
                   cur_x + 7.0, py + (ph - kh) * 0.5 - 0.5, 1.0, 1.0, 1.0, 0.92 * a, NULL, NULL);
         cur_x += keycap_w + 6.0;
 
-        draw_text(cr, "で続行", "Noto Sans CJK JP Regular 10",
+        draw_text(cr, hint, "Noto Sans CJK JP Regular 10",
                   cur_x, py + (ph - hh) * 0.5 - 0.5, 0.78, 0.84, 0.94, 0.85 * a, NULL, NULL);
         cur_x += hw + 12.0;
 
@@ -755,7 +775,7 @@ static void render_frame(double t) {
         } else {
             const char *ph_str = g_task_title[0]
                 ? g_task_title
-                : (g_mic_on ? "話しかけるか入力..." : "Skydive に入力...");
+                : (g_mic_on ? _("Speak or type…") : _("Ask Skydive"));
             int tw = 0, th = 0;
             measure_text(cr, ph_str, "Noto Sans CJK JP Regular 11", &tw, &th);
             draw_text(cr, ph_str, "Noto Sans CJK JP Regular 11",
@@ -998,6 +1018,7 @@ static int setup_wayland(void) {
 }
 
 int main(int argc, char **argv) {
+    init_translations();
     int x = 0, y = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--live") == 0) g_live_mode = 1;
@@ -1082,7 +1103,7 @@ int main(int argc, char **argv) {
             /* Standalone mock demo loop */
             if (g_phase == STATE_LISTENING && g_phase_t > 2.0) {
                 demo_step = 0;
-                snprintf(g_task_title, sizeof(g_task_title), "明日の東京の天気を調べています...");
+                g_strlcpy(g_task_title, _("Checking tomorrow’s weather in Tokyo…"), sizeof(g_task_title));
                 ink_clear_all();
                 trigger_phase(STATE_WORKING);
             } else if (g_phase == STATE_WORKING) {
@@ -1092,8 +1113,8 @@ int main(int argc, char **argv) {
                     move_agent_cursor(g_width * 0.48, g_height * 0.44, 1); demo_step = 2;
                 } else if (g_phase_t > 3.5) {
                     ink_begin_card();
-                    ink_add_line("12月21日 東京：朝に雨、その後晴れ〜時々曇り");
-                    ink_add_line("最高 6℃・最低 3℃（降水確率 40% → 0%）");
+                    ink_add_line(_("Tokyo, Dec 21 — Morning rain, then partly sunny"));
+                    ink_add_line(_("High 6°C · Low 3°C · Chance of rain 40% → 0%"));
                     g_ink_card_open = 0;
                     g_task_title[0] = '\0';
                     trigger_phase(STATE_INK);
@@ -1102,8 +1123,8 @@ int main(int argc, char **argv) {
                 ink_clear_all();
                 g_confirm_x = g_width * 0.62; g_confirm_y = g_height * 0.38;
                 g_confirm_total = 5.0;
-                snprintf(g_confirm_action, sizeof(g_confirm_action), "ツイート投稿");
-                snprintf(g_task_title, sizeof(g_task_title), "確認待ち: ツイート投稿");
+                g_strlcpy(g_confirm_action, _("Post a tweet"), sizeof(g_confirm_action));
+                g_strlcpy(g_task_title, _("Waiting for confirmation to post a tweet"), sizeof(g_task_title));
                 trigger_phase(STATE_CONFIRM);
             } else if (g_phase == STATE_CONFIRM) {
                 g_confirm_rem -= dt;

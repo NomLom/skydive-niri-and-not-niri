@@ -10,6 +10,8 @@
     "build": "bun run build:native && bun run build:ui",
     "build:native": "make -C native/desktop -j4",
     "build:ui": "make -C native/overlay",
+    "build:gnome": "make -C po && mkdir -p out/sdn-controls@local && cp -R gnome/extension.js gnome/scene.js gnome/metadata.json locale out/sdn-controls@local/",
+    "i18n:update": "make -C po update",
     "test:x11": "bun testing/x11.ts && bun testing/x11.ts --no-shm",
     "test:wayland": "bash testing/wayland.sh && bash testing/wayland.sh scaled",
     "test:xwayland": "bash testing/wayland.sh xwayland",

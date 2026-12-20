@@ -5,7 +5,7 @@ import Pango from 'gi://Pango';
 import PangoCairo from 'gi://PangoCairo';
 import Cairo from 'cairo';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
-import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+import {Extension, gettext as _} from 'resource:///org/gnome/shell/extensions/extension.js';
 import {parseScene} from './scene.js';
 
 const name = 'org.gnome.Shell.Extensions.SdnControls';
@@ -110,6 +110,12 @@ export default class SdnControls extends Extension {
             }
         }
         this.area = this.bar = this.review = this.scene = null;
+        this.taskTitle = '';
+    }
+
+    updateBar() {
+        this.entry.hint_text = this.taskTitle || (this.mic ? _('Speak or type…') : _('Ask Skydive'));
+        this.micButton.label = this.mic ? _('Mic on') : _('Mic off');
     }
 
     open(sender, [width, height, x, y]) {
@@ -122,6 +128,7 @@ export default class SdnControls extends Extension {
         this.pointer = null;
         this.angle = 0;
         this.mic = false;
+        this.taskTitle = '';
         this.area = new St.DrawingArea({x, y, width, height, reactive: false});
         this.area.connect('repaint', area => {
             const cr = area.get_context();
@@ -140,24 +147,25 @@ export default class SdnControls extends Extension {
         Main.layoutManager.addTopChrome(this.area, {affectsInputRegion: false});
         const w = Math.min(560, width);
         this.bar = new St.BoxLayout({x: x + (width - w) / 2, y: y + 40, width: w, style: pill, reactive: true});
-        this.entry = new St.Entry({hint_text: 'Ask Skydive', x_expand: true, can_focus: true});
+        this.entry = new St.Entry({x_expand: true, can_focus: true});
         this.entry.clutter_text.connect('activate', () => {
             const text = this.entry.get_text();
             if (text) this.notifyClient('ui_text ' + hex(text));
             this.entry.set_text('');
         });
         this.bar.add_child(this.entry);
-        this.micButton = new St.Button({label: 'Mic off', can_focus: true});
+        this.micButton = new St.Button({can_focus: true});
+        this.updateBar();
         this.micButton.connect('clicked', () => this.notifyClient('ui_mic ' + Number(!this.mic)));
         this.bar.add_child(this.micButton);
-        const close = new St.Button({label: 'Stop', can_focus: true});
+        const close = new St.Button({label: _('Stop'), can_focus: true});
         close.connect('clicked', () => this.stop());
         this.bar.add_child(close);
         Main.layoutManager.addTopChrome(this.bar);
         this.review = new St.BoxLayout({style: pill, visible: false, reactive: true});
         this.accept = new St.Button({can_focus: true});
         this.accept.connect('clicked', () => this.finishReview('ok'));
-        const cancel = new St.Button({label: 'Cancel', can_focus: true});
+        const cancel = new St.Button({label: _('Cancel'), can_focus: true});
         cancel.connect('clicked', () => this.finishReview('cancel'));
         this.review.add_child(this.accept);
         this.review.add_child(cancel);
@@ -185,11 +193,13 @@ export default class SdnControls extends Extension {
             this.area.queue_repaint();
             return 'scene ' + a + ' ok';
         }
-        case 'task_hex': this.entry.hint_text = utf8(a); break;
-        case 'task_clear': this.entry.hint_text = 'Ask Skydive'; break;
+        case 'task_hex': case 'task_clear':
+            this.taskTitle = op === 'task_hex' ? utf8(a) : '';
+            this.updateBar();
+            break;
         case 'mic_state':
             this.mic = a === '1';
-            this.micButton.label = this.mic ? 'Mic on' : 'Mic off';
+            this.updateBar();
             break;
         case 'move': case 'click': this.pointer = [+a, +b]; break;
         case 'hide': this.pointer = null; break;
