@@ -126,16 +126,58 @@ function shape(kind: string, cmd: Fields): Shape {
   return s;
 }
 
+function marker(scene: DrawingState, cmd: Fields, canvas: string | undefined, cursorKey: string) {
+  const { gesture, points } = cmd;
+  check(Array.isArray(points) && points.length <= 2048 && points.every(p => typeof p === "string") &&
+    cmd.at == null && cmd.text == null, "Invalid bg path");
+  if (gesture !== "move") check(!points.length, "Only bg move takes points");
+  if (gesture === "on" || gesture === "off") {
+    check(cmd.size == null && cmd.speed == null && (gesture === "on" || cmd.color == null), "Invalid text background options");
+    scene.textBackground = gesture === "off" ? undefined : color(cmd.color ?? "system");
+    return;
+  }
+
+  check(!scene.selection, "Finish the selection first");
+  if (cmd.speed != null) number(cmd.speed, 1, 10_000);
+  const cursor = scene.cursors?.[cursorKey];
+  // Other drawings can be added above a lowered marker, even on another canvas.
+  const index = scene.shapes.findIndex(s => s.canvas === canvas && s.ink === "bg");
+  const active = scene.shapes[index];
+  if (gesture === "down") {
+    check(cursor, "Position bg with move before down");
+    check(!active, "Background marker already down");
+    const id = cmd.drawing_id == null ? undefined : name(cmd.drawing_id);
+    if (id) scene.shapes = scene.shapes.filter(s => s.canvas !== canvas || s.id !== id);
+    const size = number(cmd.size ?? 4, 0.1, 256);
+    scene.shapes.push({ kind: "polyline", canvas, id, ink: "bg", points: [cursor], size, width: size,
+      stroke: color(cmd.color ?? "white"), fill: color("none") });
+    return;
+  }
+  check(cmd.color == null && cmd.size == null, "Set marker color and size on bg down");
+  if (gesture === "lift") {
+    check(active && cmd.speed == null, "Invalid bg lift");
+    scene.shapes[index] = { ...active, ink: undefined };
+    return;
+  }
+  check(gesture === "move", "Invalid bg gesture");
+  const moved = path(points, 1, cursor);
+  scene.cursors = { ...scene.cursors, [cursorKey]: moved.at(-1)! };
+  if (active) {
+    check(active.points.length + moved.length <= 8192, "Ink path too long");
+    scene.shapes[index] = { ...active, points: [...active.points, ...moved] };
+  }
+}
+
 function ink(scene: DrawingState, cmd: Fields, clipboard: Shape[]): Shape[] {
   const tool = String(cmd.tool ?? (cmd.text != null ? "text1" : "pen"));
   const gesture = String(cmd.gesture ?? "stroke");
   const target = cmd.canvas_id == null ? undefined : name(cmd.canvas_id);
   const here = (s: Shape) => s.canvas === target;
-  if (tool === "bg" && ["on", "off"].includes(gesture)) {
-    scene.textBackground = gesture === "off" ? undefined : color(cmd.color ?? "system");
+  const cursorKey = JSON.stringify([target, tool]);
+  if (tool === "bg") {
+    marker(scene, cmd, target, cursorKey);
     return clipboard;
   }
-  const cursorKey = JSON.stringify([target, tool]);
   const cursor = scene.cursors?.[cursorKey];
   if (tool === "selection" && ["copy", "cut", "paste"].includes(gesture)) {
     check(!scene.selection, "Lift the selection before editing");
@@ -149,7 +191,7 @@ function ink(scene: DrawingState, cmd: Fields, clipboard: Shape[]): Shape[] {
     const origin = clipboard[0]!.points[0]!;
     const dest = Array.isArray(cmd.points) && cmd.points.length ? path(cmd.points, 1, cursor)[0]! : { x: origin.x + 12, y: origin.y + 12 };
     scene.shapes = scene.shapes.map(s => ({ ...s, selected: false }));
-    for (const s of clipboard) scene.shapes.push({ ...s, id: undefined, canvas: target, selected: true,
+    for (const s of clipboard) scene.shapes.push({ ...s, id: undefined, ink: undefined, canvas: target, selected: true,
       points: s.points.map(p => ({ x: p.x + dest.x - origin.x, y: p.y + dest.y - origin.y })) });
     return clipboard;
   }
@@ -159,14 +201,6 @@ function ink(scene: DrawingState, cmd: Fields, clipboard: Shape[]): Shape[] {
   const points = path(incoming, 0, cursor);
   if (cmd.speed != null) number(cmd.speed, 1, 10_000);
   if (points.length) scene.cursors = { ...scene.cursors, [cursorKey]: points.at(-1)! };
-  if (tool === "bg" && gesture === "move") {
-    check(points.length === 1, "Background marker needs one point");
-    return clipboard;
-  }
-  if (gesture === "down") {
-    check(tool === "bg" && cursor, "Position bg with move before down");
-    points.unshift(cursor);
-  }
   if (tool === "text1" && !points.length) points.push(cursor ?? { x: scene.width / 5, y: scene.height / 5 });
   if (tool === "selection") {
     check(["stroke", "hold", "lift"].includes(gesture) && cmd.size == null && cmd.color == null &&
@@ -198,8 +232,8 @@ function ink(scene: DrawingState, cmd: Fields, clipboard: Shape[]): Shape[] {
     return clipboard;
   }
   const i = pens.indexOf(tool);
-  check(i >= 0 || ["bg", "eraser", "text1"].includes(tool), "Unknown ink tool");
-  check(["stroke", "hold", "lift", "down", "move"].includes(gesture), "Invalid ink gesture");
+  check(i >= 0 || ["eraser", "text1"].includes(tool), "Unknown ink tool");
+  check(["stroke", "hold", "lift"].includes(gesture), "Invalid ink gesture");
   const last = scene.shapes.at(-1);
   if (gesture === "lift" || (gesture === "hold" && last?.ink === tool && here(last))) {
     check(last && here(last) && last.ink === tool, "Missing ink path");
@@ -210,14 +244,13 @@ function ink(scene: DrawingState, cmd: Fields, clipboard: Shape[]): Shape[] {
   }
   const label = tool === "text1";
   check(points.length > 0 && (!label || points.length === 1), "Invalid ink path");
-  check(gesture !== "move" && (tool !== "bg" || gesture === "down"), "Invalid ink gesture");
   const size = number(cmd.size ?? (label ? 20 : tool === "eraser" ? 24 : 4), 0.1, 256);
   scene.shapes.push({
     kind: label ? "label" : tool === "eraser" ? "eraser" : "polyline", points,
     width: size, size, text: label ? text(cmd.text) : undefined, canvas: target,
     id: cmd.drawing_id == null ? undefined : name(cmd.drawing_id),
     stroke: color(cmd.color ?? colors[i] ?? "white"), fill: label && scene.textBackground || color("none"),
-    ink: gesture === "hold" || gesture === "down" ? tool : undefined,
+    ink: gesture === "hold" ? tool : undefined,
   });
   return clipboard;
 }
@@ -244,11 +277,11 @@ export class Drawings {
       "Drawing capacity exceeded");
     await this.renderer.render(scene);
   }
-  private async animateInk(scene: DrawingState, speed: number, signal: AbortSignal) {
-    const mark = scene.shapes.at(-1);
+  private async animateInk(scene: DrawingState, shapeIndex: number, speed: number, signal: AbortSignal) {
+    const mark = scene.shapes[shapeIndex];
     if (!mark || mark.text || mark.points.length < 2) return;
     const points = mark.points;
-    const previous = this.scene.shapes.at(-1);
+    const previous = this.scene.shapes[shapeIndex];
     const start = previous?.ink && previous.points[0] === points[0] ? previous.points.length - 1 : 0;
     const lengths = [0];
     for (let i = start + 1; i < points.length; i++) {
@@ -268,7 +301,7 @@ export class Drawings {
       const fraction = (distance - lengths[index - 1]!) / (lengths[index]! - lengths[index - 1]!);
       const partial = points.slice(0, start + index);
       partial.push({ x: a.x + (b.x - a.x) * fraction, y: a.y + (b.y - a.y) * fraction });
-      await this.paint({ ...scene, shapes: [...scene.shapes.slice(0, -1), { ...mark, points: partial }] });
+      await this.paint({ ...scene, shapes: scene.shapes.with(shapeIndex, { ...mark, points: partial }) });
       await delay(Math.min(33, duration - elapsed), undefined, { signal });
     }
   }
@@ -339,8 +372,9 @@ export class Drawings {
       clipboard = [];
     } else {
       if (canvas) check(next.canvases.some(c => c.id === canvas), "Unknown canvas");
-      if (id && !(kind === "ink" && ["hold", "lift"].includes(String(cmd.gesture))))
-        next.shapes = next.shapes.filter(s => !match(s));
+      // A marker replaces a named drawing only when down starts a new stroke.
+      const keepDrawing = kind === "ink" && (cmd.tool === "bg" || cmd.gesture === "hold" || cmd.gesture === "lift");
+      if (id && !keepDrawing) next.shapes = next.shapes.filter(s => !match(s));
       if (kind === "ink") clipboard = ink(next, cmd, clipboard);
       else {
         const mark = shape(kind, cmd);
@@ -353,15 +387,15 @@ export class Drawings {
       }
     }
     signal.throwIfAborted();
-    const animate = kind === "ink" && cmd.speed != null && cmd.tool !== "selection" &&
-      next.shapes.at(-1) !== this.scene.shapes.at(-1);
+    const animatedIndex = kind === "ink" && cmd.speed != null && cmd.tool !== "selection"
+      ? next.shapes.findLastIndex((s, i) => s !== this.scene.shapes[i]) : -1;
     try {
-      if (animate) await this.animateInk(next, number(cmd.speed, 1, 10000), signal);
+      if (animatedIndex >= 0) await this.animateInk(next, animatedIndex, number(cmd.speed, 1, 10000), signal);
       signal.throwIfAborted();
       await this.paint(next);
       signal.throwIfAborted();
     } catch (error) {
-      if ((animate || signal.aborted) && this.renderer.drawing)
+      if ((animatedIndex >= 0 || signal.aborted) && this.renderer.drawing)
         await this.paint(kind === "annotations.clear" ? this.previewScene() : this.scene);
       throw error;
     }

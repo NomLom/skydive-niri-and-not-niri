@@ -56,6 +56,16 @@ int main(void) {
         "\"fill\":\"#0000ff\"}]}", 100, 100));
     assert(pixel(25, 25) == 0xff0000ff);
     assert(pixel(35, 35) == 0);
+    assert(scene_render("{\"width\":400,\"height\":160,\"canvases\":[],\"shapes\":["
+        "{\"kind\":\"polyline\",\"points\":[{\"x\":100,\"y\":96},{\"x\":360,\"y\":96}],"
+        "\"stroke\":\"#ffd60a\",\"fill\":\"#00000000\",\"width\":18},"
+        "{\"kind\":\"label\",\"points\":[{\"x\":100,\"y\":20}],\"text\":\"Hi\",\"size\":16,"
+        "\"stroke\":\"#000000\",\"fill\":\"#ffd60a\"}]}", 400, 160));
+    assert(pixel(100, 96) == 0xffffd60a);
+    assert(pixel(230, 96) == 0xffffd60a);
+    assert(pixel(360, 96) == 0xffffd60a);
+    assert(pixel(380, 96) == 0);
+    assert(pixel(99, 19) == 0xffffd60a);
     assert(scene_render("{\"width\":100,\"height\":100,\"shapes\":[],\"canvases\":[]}", 100, 100));
     assert(pixel(25, 25) == 0);
     cairo_surface_destroy(drawing_layer);

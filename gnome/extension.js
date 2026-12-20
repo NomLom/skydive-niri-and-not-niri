@@ -46,12 +46,11 @@ function paint(cr, scene, w, h) {
             const layout = PangoCairo.create_layout(cr);
             layout.set_font_description(Pango.FontDescription.from_string('Sans ' + (s.size ?? 16) + 'px'));
             layout.set_text(s.text, -1);
-            if (s.kind === 'platter') {
-                const [width, height] = layout.get_pixel_size();
-                color(cr, s.fill);
-                cr.rectangle(x - 6, y - 4, width + 12, height + 8);
-                cr.fill();
-            }
+            const [width, height] = layout.get_pixel_size();
+            const [padX, padY] = s.kind === 'platter' ? [6, 4] : [2, 2];
+            color(cr, s.fill);
+            cr.rectangle(x - padX, y - padY, width + 2 * padX, height + 2 * padY);
+            cr.fill();
             color(cr, s.stroke);
             cr.moveTo(x, y);
             PangoCairo.show_layout(cr, layout);

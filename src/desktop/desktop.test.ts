@@ -713,14 +713,91 @@ test("ink hold and lift, text background, selection, eraser and malformed points
   await ink("selection", "cut");
   expect(f.scenes.at(-1)?.shapes).toHaveLength(0);
   await ink("selection", "paste", { points: ["60,40"] });
-  await ink("bg", "on", { color: "blue" });
+  await ink("bg", "on", { points: [], color: "blue" });
   await ink("text1", "stroke", { text: "Hello", points: ["20,10"] });
-  expect(f.scenes.at(-1)?.shapes.at(-1)?.fill).toBe("#0a84ff");
+  await ink("bg", "off", { points: [] });
+  await ink("text1", "stroke", { text: "World", points: ["20,40"] });
+  expect(f.scenes.at(-1)?.shapes.slice(-2).map(s => s.fill)).toEqual(["#0a84ff", "#00000000"]);
   await ink("eraser", "stroke", { points: ["1,1", "25,25"] });
   expect(f.scenes.at(-1)?.shapes.at(-1)?.kind).toBe("eraser");
   expect(f.reports.every(r => r.status === "succeeded")).toBeTrue();
   await ink("pen2", "stroke", { points: ["+3,+2"] });
   expect(f.reports.at(-1)?.status).toBe("failed");
+});
+
+const marker = (id: string, gesture: string, points: string[] = [], fields: Fields = {}) =>
+  ready(id, "ink", { tool: "bg", gesture, points, ...fields });
+
+test("bg draws from down through move and stops at lift across batches", async () => {
+  const f = await fixture();
+  await f.frame();
+  await f.enqueue(marker("a", "move", ["100,96"]), marker("b", "down", [], { color: "yellow", size: 18 }));
+  expect(f.scenes[0]?.shapes).toEqual([]);
+  await f.enqueue(marker("c", "move", ["360,96"]), marker("d", "lift"));
+  const lifted = f.scenes.at(-1)?.shapes;
+  expect(lifted).toMatchObject([{
+    kind: "polyline", stroke: "#ffd60a", width: 18, points: [{ x: 100, y: 96 }, { x: 360, y: 96 }],
+  }]);
+  await f.enqueue(marker("e", "move", ["+10,+0", "+0,+4"]));
+  expect(f.scenes.at(-1)?.shapes).toEqual(lifted);
+  await f.enqueue(marker("f", "down"), marker("g", "move", ["+5,-5", "400,+1"]), marker("h", "lift"));
+  expect(f.scenes.at(-1)?.shapes.map(s => s.points)).toEqual([
+    [{ x: 100, y: 96 }, { x: 360, y: 96 }],
+    [{ x: 370, y: 100 }, { x: 375, y: 95 }, { x: 400, y: 96 }],
+  ]);
+  expect(f.reports.map(r => r.status)).toEqual(Array(8).fill("succeeded"));
+});
+
+test("bg tracks active strokes per canvas and rolls back preview moves", async () => {
+  const f = await fixture();
+  await f.frame();
+  const panel = { canvas_id: "panel" }, line = { drawing_id: "line" };
+  await f.enqueue(ready("a", "canvas", { ...panel, origin: [5, 5], size: [100, 100] }),
+    marker("b", "move", ["20,10"]), marker("c", "down", [], line),
+    marker("d", "move", ["5,8"], panel), marker("e", "down", [], panel));
+  await f.enqueue({ op: "begin", command_id: "draft", command_type: "computer.ink", preview: { tool: "bg", gesture: "move" } },
+    { op: "delta", command_id: "draft", field: "points", append: ["+8,+0"] });
+  expect(f.scenes.at(-1)?.shapes[0]?.points.at(-1)).toEqual({ x: 28, y: 10 });
+  await f.enqueue(cancel("draft"));
+  expect(f.scenes.at(-1)?.shapes[0]?.points).toEqual([{ x: 20, y: 10 }]);
+  const before = f.scenes.length;
+  await f.enqueue(marker("f", "move", ["+10,+0"], { ...line, speed: 10000 }));
+  expect(f.scenes.length).toBeGreaterThan(before + 1);
+  await f.enqueue(marker("g", "move", ["+1,+2"], panel), marker("h", "lift"), marker("i", "lift", [], panel));
+  expect(f.reports.at(-1)?.status).toBe("succeeded");
+  expect(f.scenes.at(-1)?.shapes).toMatchObject([
+    { id: "line", points: [{ x: 20, y: 10 }, { x: 30, y: 10 }] },
+    { canvas: "panel", points: [{ x: 5, y: 8 }, { x: 6, y: 10 }] },
+  ]);
+});
+
+test("bg rejects malformed gestures without changing the active stroke and resets on clear", async () => {
+  const f = await fixture();
+  await f.frame();
+  await f.enqueue(marker("start", "move", ["10,10"]));
+  await f.enqueue(marker("bad-down", "down", ["20,20"]));
+  expect(f.reports.at(-1)?.status).toBe("failed");
+  await f.enqueue(marker("down", "down"));
+  for (const command of [
+    marker("hold", "hold", ["20,20"]), marker("stroke", "stroke", ["20,20"]), marker("up", "up"),
+    marker("repeat", "down"), marker("tuple", "move", [], { points: [[20, 20]] }),
+    marker("empty", "move"), marker("oversized", "move", Array(2049).fill("20,20")),
+    marker("color", "move", ["20,20"], { color: "red" }), marker("size", "move", ["20,20"], { size: 2 }),
+    marker("speed", "move", ["20,20"], { speed: 10001 }), marker("bad-lift", "lift", ["30,30"]),
+    marker("fast-lift", "lift", [], { speed: 2 }), marker("bad-on", "on", ["5,5"]),
+    marker("thick", "on", [], { size: 2 }), marker("bad-off", "off", [], { color: "red" }),
+    ready("missing", "ink", { tool: "bg", gesture: "on" }),
+  ]) {
+    await f.enqueue(command);
+    expect(f.reports.at(-1)).toMatchObject({ id: command.command_id, status: "failed" });
+  }
+  await f.enqueue(marker("next", "move", ["+1,+1"]));
+  expect(f.scenes.at(-1)?.shapes[0]?.points).toEqual([{ x: 10, y: 10 }, { x: 11, y: 11 }]);
+  await f.enqueue(marker("on", "on"), ready("clear", "annotations.clear"), marker("again", "down"));
+  expect(f.reports.at(-1)?.status).toBe("failed");
+  expect(f.scenes.at(-1)?.shapes).toEqual([]);
+  await f.enqueue(ready("text", "ink", { tool: "text1", points: ["10,10"], text: "After clear" }));
+  expect(f.scenes.at(-1)?.shapes[0]?.fill).toBe("#00000000");
 });
 
 test("a cancelled review invalidates already queued follow-ups in later batches", async () => {
