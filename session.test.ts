@@ -227,6 +227,21 @@ test("unrelated edits keep the command-selected task for stop without rewriting 
   expect(f.errors).toEqual([]);
 });
 
+for (const change of ["deleted", "done"]) {
+  test(`a ${change} command-selected task does not revive a dismissed task`, async () => {
+    const f = await taskFixture();
+    await f.commands({ type: "computer.task.activate", task_id: f.first.id },
+      { type: "computer.task.dismiss", task_id: f.second.id });
+    expect(f.title()).toBe("one");
+    f.update(change === "deleted" ? { delete_task_ids: [f.first.id] }
+      : { upsert_tasks: [{ ...f.first, state: "done" }] });
+    expect(f.title()).toBeNull();
+    await f.commands({ type: "computer.stop" });
+    expect(f.tasks()[0]).toEqual(["two", "dismissed"]);
+    expect(f.errors).toEqual([]);
+  });
+}
+
 for (const action of ["finish", "dismiss"]) {
   test(`memory edits after task.${action} wait for a new active task`, async () => {
     const f = await taskFixture();

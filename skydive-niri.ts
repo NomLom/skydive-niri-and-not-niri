@@ -855,7 +855,7 @@ export class SkydiveSession {
     const selected = (task: Fields) => task.id === this.activeRemoteId;
     const before = previous.find(selected), after = sync.tasks.find(selected);
     if (before === after) return;
-    this.selectTask(after && after.state === before?.state ? after : active);
+    this.selectTask(after?.state === before?.state ? after : undefined);
   }
 
   private selectTask(remote?: Fields, local = this.history.localTask(remote?.submission_id)) {
