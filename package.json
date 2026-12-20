@@ -1,0 +1,21 @@
+{
+  "name": "skydive-niri",
+  "module": "skydive-niri.ts",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "start": "bun run skydive-niri.ts --mic --repl",
+    "build:ui": "gcc -O3 -Wall -o ui/skydive-ui ui/skydive-ui.c overlay/pointer_sprite.c $(pkg-config --cflags --libs pangocairo cairo) -lm",
+    "build:overlay": "gcc -O2 -Wall -o overlay/skydive-pointer-overlay overlay/skydive-pointer-overlay.c overlay/pointer_sprite.c -lm",
+    "typecheck": "bun x tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/bun": "latest"
+  },
+  "peerDependencies": {
+    "typescript": "^7"
+  },
+  "dependencies": {
+    "werift": "^0.29.4"
+  }
+}
