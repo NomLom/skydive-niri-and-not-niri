@@ -364,6 +364,41 @@ test("button-only drag holds through moves until release", async () => {
   expect(f.reports.map(r => r.status)).toEqual(["succeeded", "succeeded", "succeeded"]);
 });
 
+test("held keys and buttons block incompatible input before dispatch or review", async () => {
+  const f = await fixture();
+  await f.frame();
+  let reviews = 0;
+  f.backends.overlay.confirm = async () => { reviews++; return "continued"; };
+  for (const held of ["key", "modifier", "button"]) {
+    const key = held === "key" ? "a" : "ctrl";
+    Object.assign(f.backends.input, {
+      heldModifiers: held === "modifier" ? [key] : [],
+      isKeyHeld: held === "key" ? (name?: string) => name == null || name === key : undefined,
+      buttonHeld: held === "button",
+    });
+    if (held !== "button") {
+      await f.enqueue(ready(held + "-text", "text", { text: "abc" }));
+      await f.enqueue(ready(held + "-press", "press", { key }));
+    }
+    await f.enqueue(ready(held + "-shortcut", "hotkey", { hotkey: "spotlight" }));
+    await f.enqueue(ready(held + "-spotlight", "spotlight"));
+    await f.enqueue(ready(held + "-review", "confirm", { action: "Review", at: [32, 12], ms: 5000 }));
+  }
+  expect(f.actions).toEqual([]);
+  expect(reviews).toBe(0);
+  expect(f.reports).toHaveLength(13);
+  expect(f.reports.every(r => r.status === "failed")).toBeTrue();
+});
+
+test("a held modifier permits other key presses and explicit chords", async () => {
+  const f = await fixture();
+  await f.frame();
+  f.backends.input.heldModifiers.push("ctrl");
+  await f.enqueue(ready("key", "press", { key: "c" }), ready("chord", "hotkey", { keys: ["ctrl", "v"] }));
+  expect(f.actions).toEqual([{ type: "press", keys: ["c"] }, { type: "hotkey", keys: ["ctrl", "v"] }]);
+  expect(f.releases()).toBe(0);
+});
+
 test("actions enqueued before a user or review receipt remain stale", async () => {
   const f = await fixture();
   await f.frame();

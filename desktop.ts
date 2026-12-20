@@ -30,6 +30,9 @@ export type Action = PointerAction | { type: "scroll"; dx: number; dy: number } 
 export interface InputBackend {
   readonly isolated: boolean;
   readonly heldModifiers: string[];
+  readonly buttonHeld?: boolean;
+  // Without a name, include held non-modifier keys too.
+  isKeyHeld?(name?: string): boolean;
   perform(action: Action, display: Display, signal: AbortSignal): Promise<void>;
   release(): Promise<void>;
 }
@@ -152,6 +155,10 @@ export class Desktop {
   constructor(readonly backends: Backends) {}
   get overlay() { return this.backends.overlay; }
   get input() { return this.backends.input; }
+  private keyHeld(name?: string) {
+    return this.input.isKeyHeld?.(name) ??
+      this.input.heldModifiers.some(key => name == null || key.toLowerCase() === name.toLowerCase());
+  }
   get features() {
     return {
       command_extensions: this.overlay.confirmation ? ["confirm", "hangup"] : ["hangup"],
@@ -233,6 +240,7 @@ export class Desktop {
       if (!this.frames.current(stamp)) return { status: "skipped", code: "stale_context" };
       if (type === "confirm") {
         check(this.overlay.confirmation, "Confirmation UI unavailable");
+        check(!this.keyHeld() && !this.input.buttonHeld, "Cannot confirm while holding keys or buttons");
         const at = cmd.at ? coords(cmd.at, display) :
           { x: Math.round(display.logical.width / 2), y: Math.round(display.logical.height * 0.4) };
         const action = identifier(cmd.action ?? cmd.title ?? cmd.message);
@@ -241,6 +249,10 @@ export class Desktop {
         output = { review };
       } else {
         const action = asInput(type, cmd, display, this.cursor);
+        if (action.type === "text") check(!this.keyHeld(), "Cannot type while holding keys");
+        if (action.type === "press") check(!this.keyHeld(action.keys[0]), "Key already held");
+        if (action.type === "hotkey" && action.keys.length === 1)
+          check(!this.keyHeld() && !this.input.buttonHeld, "Cannot invoke a shortcut while holding keys or buttons");
         await this.input.perform(action, display, signal);
         if ("at" in action && action.at && !signal.aborted) this.cursor = action.at;
       }

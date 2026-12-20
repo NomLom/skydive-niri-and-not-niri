@@ -258,6 +258,12 @@ class NiriInput implements InputBackend {
   readonly isolated = false;
   private held = new Map<number, string>();
   private button?: number;
+  get buttonHeld() { return this.button != null; }
+  isKeyHeld(name?: string) {
+    if (name == null) return this.held.size > 0;
+    const code = LINUX_KEYCODES[name.toLowerCase()];
+    return code != null && this.held.has(code);
+  }
   get heldModifiers() {
     return [...this.held].filter(([code]) => [29, 42, 56, 125].includes(code)).map(([, name]) => name);
   }
