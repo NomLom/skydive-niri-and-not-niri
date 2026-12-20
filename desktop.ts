@@ -116,13 +116,13 @@ function asInput(type: string, cmd: Fields, display: Display, cursor?: Point): A
       const at = cmd.to ?? cmd.at ?? (cmd.x != null || cmd.y != null ? cmd : undefined);
       if (type === "drag" && at == null) {
         check(cmd.from == null, "Incomplete drag");
-        return { type: "down", button: identifier(cmd.button) };
+        return { type: "down", at: cursor, button: identifier(cmd.button) };
       }
       if (type === "move") check(at != null, "Missing pointer destination");
       return {
         type: type === "move" || type === "drag" ? type : type.endsWith("down") ? "down" : "click",
-        at: at == null ? undefined : coords(at, display, type === "move" ? cursor : undefined),
-        from: cmd.from == null ? undefined : coords(cmd.from, display),
+        at: at == null ? cursor : coords(at, display, type === "move" ? cursor : undefined),
+        from: cmd.from != null ? coords(cmd.from, display) : type === "drag" ? cursor : undefined,
         double: type === "double_click" || cmd.button === "double",
         button: type === "right_click" ? "right" : String(cmd.button ?? "left"),
       };
@@ -241,11 +241,14 @@ export class Desktop {
       if (type === "confirm") {
         check(this.overlay.confirmation, "Confirmation UI unavailable");
         check(!this.keyHeld() && !this.input.buttonHeld, "Cannot confirm while holding keys or buttons");
-        const at = cmd.at ? coords(cmd.at, display) :
-          { x: Math.round(display.logical.width / 2), y: Math.round(display.logical.height * 0.4) };
-        const action = identifier(cmd.action ?? cmd.title ?? cmd.message);
-        const review = await this.overlay.confirm(at.x, at.y, number(cmd.ms ?? 5000, 1, 60_000), action, signal);
+        check(Array.isArray(cmd.at) && cmd.at.length === 2, "Invalid confirmation point");
+        const at = coords(cmd.at, display);
+        const action = identifier(cmd.action);
+        check(typeof cmd.ms === "number" && cmd.ms > 0 && cmd.ms <= 10_000, "Invalid confirmation duration");
+        const review = await this.overlay.confirm(at.x, at.y, cmd.ms, action, signal);
+        signal.throwIfAborted();
         if (review === "cancelled") return { status: "interrupted", code: "review_cancelled" };
+        this.cursor = at;
         output = { review };
       } else {
         const action = asInput(type, cmd, display, this.cursor);

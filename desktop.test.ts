@@ -8,6 +8,7 @@ import { SessionState, type Fields } from "./protocol";
 const ready = (id: string, type: string, fields: Fields = {}) =>
   ({ op: "ready", command_id: id, command: { type: type.startsWith("computer.") ? type : "computer." + type, ...fields } });
 const cancel = (id: string) => ({ op: "cancelled", command_id: id });
+const reviewFields = { action: "Review", at: [32, 12], ms: 5000 };
 
 async function fixture() {
   const state = new SessionState();
@@ -146,6 +147,69 @@ test("cancel and disconnect unblock pending safety checks or backend work", asyn
   expect(f.reports.some(r => r.id === "hold")).toBeFalse();
 }, 1000);
 
+test("confirm requires an action, a coordinate pair, and a duration of at most ten seconds", async () => {
+  const f = await fixture();
+  await f.frame();
+  let reviews = 0;
+  f.backends.overlay.confirm = async () => { reviews++; return "continued"; };
+  const invalid = [
+    { action: undefined, title: "Title", message: "Message" }, { action: "" }, { action: 1 },
+    { at: undefined }, { at: { x: 1, y: 2 } }, { at: [1] }, { at: [1, 2, 3] },
+    { at: [-1, 0] }, { at: [0, NaN] }, { at: ["1", 1] },
+    { ms: undefined }, { ms: 0 }, { ms: -1 }, { ms: 10_001 }, { ms: "5000" },
+  ];
+  for (const [i, fields] of invalid.entries())
+    await f.enqueue(ready(String(i), "confirm", { ...reviewFields, ...fields }));
+  expect(reviews).toBe(0);
+  expect(f.reports).toHaveLength(invalid.length);
+  expect(f.reports.every(r => r.status === "failed")).toBeTrue();
+});
+
+test("continued and elapsed reviews set the origin for implicit clicks, drags and relative moves", async () => {
+  for (const review of ["continued", "elapsed"] as const) {
+    const f = await fixture();
+    await f.frame();
+    const ms = review === "continued" ? 10_000 : 0.5;
+    const point = { x: 48, y: 18 };
+    const seen: unknown[] = [];
+    f.backends.overlay.confirm = async (x, y, ms, action) => {
+      seen.push({ x, y, ms, action });
+      return review;
+    };
+    await f.enqueue(ready("start", "move", { at: [100, 200] }));
+    await f.enqueue(ready("review", "confirm", { ...reviewFields, ms }));
+    await f.enqueue(ready("click", "click"), ready("down", "drag", { button: "left" }), ready("up", "release"),
+      ready("drag", "drag", { to: [10, 20] }));
+    await f.enqueue(ready("again", "confirm", { ...reviewFields, ms }));
+    await f.enqueue(ready("relative", "move", { x: { relative: 4 }, y: { relative: -2 } }));
+    expect(seen).toEqual(Array(2).fill({ ...point, ms, action: "Review" }));
+    expect(f.reports[1]?.output).toEqual({ review });
+    expect(f.actions).toMatchObject([
+      { type: "move", at: { x: 150, y: 300 } }, { type: "click", at: point }, { type: "down", at: point },
+      { type: "drag", from: point, at: { x: 15, y: 30 } }, { type: "move", at: { x: 54, y: 15 } },
+    ]);
+  }
+});
+
+test("a cancelled review or a late UI approval cannot replace the last cursor", async () => {
+  for (const late of [false, true]) {
+    const f = await fixture();
+    await f.frame();
+    await f.enqueue(ready("start", "move", { at: [100, 200] }));
+    f.backends.overlay.confirm = async () => {
+      if (!late) return "cancelled";
+      void f.enqueue(cancel("review"));
+      return "continued";
+    };
+    await f.enqueue(ready("review", "confirm", reviewFields), ready("pending", "click"));
+    await f.enqueue(ready("next", "move", { x: { relative: 4 }, y: { relative: -2 } }));
+    expect(f.actions).toMatchObject([
+      { type: "move", at: { x: 150, y: 300 } }, { type: "move", at: { x: 156, y: 297 } },
+    ]);
+    expect(f.reports[1]).toMatchObject({ status: "interrupted", code: "review_cancelled" });
+  }
+});
+
 test("confirm.cancel bypasses the blocked review and never approves its next click", async () => {
   const f = await fixture();
   await f.frame();
@@ -155,7 +219,7 @@ test("confirm.cancel bypasses the blocked review and never approves its next cli
     await delay(30_000, undefined, { signal });
     return "continued";
   };
-  void f.enqueue(ready("a", "computer.confirm", { action: "test" }), ready("b", "click"));
+  void f.enqueue(ready("a", "computer.confirm", reviewFields), ready("b", "click"));
   await started.promise;
   await f.enqueue(ready("c", "computer.confirm.cancel"));
   expect(f.reports.map(r => r.status)).toEqual(["interrupted", "skipped", "succeeded"]);
@@ -242,7 +306,7 @@ test("a cancelled review invalidates already queued follow-ups in later batches"
   const started = Promise.withResolvers<void>();
   const approve = Promise.withResolvers<"cancelled">();
   f.backends.overlay.confirm = () => { started.resolve(); return approve.promise; };
-  void f.enqueue(ready("a", "confirm", { action: "Review" }));
+  void f.enqueue(ready("a", "confirm", reviewFields));
   await started.promise;
   const next = f.enqueue(ready("b", "click"), ready("c", "release"));
   approve.resolve("cancelled");
@@ -345,7 +409,7 @@ test("cancelling a queued review also stops already queued later batches", async
   let reviews = 0;
   f.backends.overlay.confirm = async () => { reviews++; return "continued"; };
   void f.enqueue(ready("wait", "sleep", { ms: 20 }));
-  void f.enqueue(ready("a", "confirm", { action: "Review" }));
+  void f.enqueue(ready("a", "confirm", reviewFields));
   void f.enqueue(ready("b", "click"), ready("release", "release"));
   await f.enqueue(cancel("a"));
   expect(reviews).toBe(0);
@@ -358,7 +422,7 @@ test("cancelling a queued review also stops already queued later batches", async
 test("review cancellation follows first ready order regardless of previews and duplicates", async () => {
   const f = await fixture();
   await f.frame();
-  const review = ready("review", "confirm", { action: "Review", at: [32, 12], ms: 5000 });
+  const review = ready("review", "confirm", reviewFields);
   await f.enqueue({ op: "begin", command_id: "after", command_type: "computer.click" },
     { op: "begin", command_id: "review", command_type: "computer.confirm" });
   void f.enqueue(ready("before", "sleep", { ms: 10 }));
@@ -377,7 +441,7 @@ test("a pending preview cannot hide a ready review from confirm.cancel", async (
   await f.frame();
   await f.enqueue({ op: "begin", command_id: "draft", command_type: "computer.confirm" });
   void f.enqueue(ready("before", "move", { x: 1, y: 2 }));
-  void f.enqueue(ready("review", "confirm", { action: "Review", at: [32, 12], ms: 5000 }));
+  void f.enqueue(ready("review", "confirm", reviewFields));
   void f.enqueue(ready("after", "click"));
   await f.enqueue(ready("cancel", "confirm.cancel"));
   expect(f.actions.map(a => a.type)).toEqual(["move"]);
@@ -390,7 +454,7 @@ test("cancelling an unready review leaves already ready actions intact", async (
   await f.frame();
   await f.enqueue({ op: "begin", command_id: "draft", command_type: "computer.confirm" });
   void f.enqueue(ready("before", "move", { x: 1, y: 2 }));
-  await f.enqueue(cancel("draft"), ready("draft", "confirm", { action: "Review", at: [32, 12], ms: 5000 }));
+  await f.enqueue(cancel("draft"), ready("draft", "confirm", reviewFields));
   expect(f.actions.map(a => a.type)).toEqual(["move"]);
   expect(f.reports.map(r => r.id)).toEqual(["before"]);
 });
@@ -399,7 +463,7 @@ test("cancelling a ready review covers unfinished commands except explicit relea
   const f = await fixture();
   await f.frame();
   await f.enqueue({ op: "begin", command_id: "draft" }, { op: "begin", command_id: "cleanup" });
-  void f.enqueue(ready("review", "confirm", { action: "Review", at: [32, 12], ms: 5000 }));
+  void f.enqueue(ready("review", "confirm", reviewFields));
   await f.enqueue(cancel("review"));
   await f.enqueue(ready("draft", "click"), ready("cleanup", "release"));
   expect(f.actions).toEqual([]);
@@ -415,7 +479,7 @@ test("direct cancellation interrupts a running review and skips same-batch follo
     await delay(30_000, undefined, { signal });
     return "continued";
   };
-  void f.enqueue(ready("review", "confirm", { action: "Review", at: [32, 12], ms: 5000 }));
+  void f.enqueue(ready("review", "confirm", reviewFields));
   await started.promise;
   await f.enqueue(cancel("review"), ready("after", "click"), ready("cleanup", "confirm.cancel"));
   expect(f.actions).toEqual([]);
@@ -466,7 +530,7 @@ test("held keys and buttons block incompatible input before dispatch or review",
     }
     await f.enqueue(ready(held + "-shortcut", "hotkey", { hotkey: "spotlight" }));
     await f.enqueue(ready(held + "-spotlight", "spotlight"));
-    await f.enqueue(ready(held + "-review", "confirm", { action: "Review", at: [32, 12], ms: 5000 }));
+    await f.enqueue(ready(held + "-review", "confirm", reviewFields));
   }
   expect(f.actions).toEqual([]);
   expect(reviews).toBe(0);

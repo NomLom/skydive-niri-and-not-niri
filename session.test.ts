@@ -70,7 +70,7 @@ test("output and review receipts keep the session open and release only reviewed
   f.frame();
   await f.commands({ type: "computer.canvas.list" });
   f.accept(f.sent.at(-1)!);
-  await f.commands({ type: "computer.confirm", action: "Continue?" }, { type: "computer.click" });
+  await f.commands({ type: "computer.confirm", action: "Continue?", at: [20, 30], ms: 5000 }, { type: "computer.click" });
   const [review, skipped] = f.sent.slice(-2);
   expect(review?.results).toMatchObject([{ status: "succeeded", output: { review: "continued" } }]);
   expect(skipped?.results).toMatchObject([{ status: "skipped", code: "stale_context" }]);
@@ -78,7 +78,7 @@ test("output and review receipts keep the session open and release only reviewed
   expect(f.state.awaitingContext).toBeTrue();
   f.accept(review!);
   await f.commands({ type: "computer.click" });
-  expect(f.actions).toHaveLength(1);
+  expect(f.actions).toMatchObject([{ type: "click", at: { x: 20, y: 30 } }]);
   expect(f.state.ready).toBeTrue();
   expect(f.errors).toEqual([]);
 });
