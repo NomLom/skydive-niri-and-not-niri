@@ -104,6 +104,7 @@ export class SessionState {
   private nextReady = 0;
   private safetyChecks = new Set<string>();
   private safetyGate?: PromiseWithResolvers<boolean>;
+  private denials = 0;
 
   get ready() { return this.phase === "ready"; }
 
@@ -245,6 +246,9 @@ export class SessionState {
     }
   }
 
+  get safetyDenials() { return this.denials; }
+  get safetyPending() { return this.safetyChecks.size > 0; }
+
   safety(message: Message) {
     const id = identifier(message.check_id);
     if (message.type === "computer.safety.started") {
@@ -254,6 +258,7 @@ export class SessionState {
     }
     check(this.safetyChecks.delete(id), "Unknown safety check");
     const allowed = message.outcome === "allowed";
+    if (!allowed) this.denials++;
     if (allowed && this.safetyChecks.size) return;
     // Deny all current waiters immediately. Later commands still have to
     // wait for any remaining checks, but do not inherit this denial.

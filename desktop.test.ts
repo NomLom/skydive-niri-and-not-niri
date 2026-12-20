@@ -172,6 +172,55 @@ test("an overlapping denial skips the waiting click and leaves the other check p
   expect(f.reports[1]).toMatchObject({ id: "second", status: "succeeded" });
 });
 
+test("a denial during queue wait suppresses the queued preview and click but not a later batch", async () => {
+  for (const stillChecking of [false, true]) {
+    const f = await fixture();
+    await f.frame();
+    const started = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+    f.backends.input.release = () => { started.resolve(); return resume.promise; };
+    void f.enqueue(ready("first", "release"));
+    await started.promise;
+    const queued = f.enqueue({ op: "begin", command_id: "draft", command_type: "computer.label",
+      preview: { at: [1, 2], text: "draft" } }, ready("queued", "click"));
+    for (const check_id of ["a", "b"]) f.state.safety({ type: "computer.safety.started", check_id });
+    const allowA = () => f.state.safety({ type: "computer.safety.finished", check_id: "a", outcome: "allowed" });
+    f.state.safety({ type: "computer.safety.finished", check_id: "b", outcome: "blocked" });
+    if (!stillChecking) allowA();
+    resume.resolve();
+    await queued;
+    expect(f.actions).toHaveLength(0);
+    expect(f.scenes).toHaveLength(0);
+    expect(f.reports).toMatchObject([
+      { id: "first", status: "succeeded" }, { id: "queued", status: "skipped", code: "safety_blocked" },
+    ]);
+    const next = f.enqueue(ready("next", "click"));
+    if (stillChecking) {
+      await nextTurn();
+      expect(f.actions).toHaveLength(0);
+      allowA();
+    }
+    await next;
+    expect(f.actions).toMatchObject([{ type: "click" }]);
+    expect(f.reports.at(-1)).toMatchObject({ id: "next", status: "succeeded" });
+  }
+});
+
+test("a click waits for a new check started before it resumes from an allowed check", async () => {
+  const f = await fixture();
+  await f.frame();
+  f.state.safety({ type: "computer.safety.started", check_id: "a" });
+  const click = f.enqueue(ready("click", "click"));
+  await nextTurn();
+  f.state.safety({ type: "computer.safety.finished", check_id: "a", outcome: "allowed" });
+  f.state.safety({ type: "computer.safety.started", check_id: "b" });
+  await nextTurn();
+  expect(f.reports).toHaveLength(0);
+  f.state.safety({ type: "computer.safety.finished", check_id: "b", outcome: "blocked" });
+  await click;
+  expect(f.actions).toHaveLength(0);
+  expect(f.reports).toMatchObject([{ status: "skipped", code: "safety_blocked" }]);
+});
+
 test("cancel and disconnect unblock pending safety checks or backend work", async () => {
   const f = await clickWithOverlappingChecks();
   await f.enqueue(cancel("first"));

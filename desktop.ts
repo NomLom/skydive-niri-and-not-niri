@@ -277,13 +277,13 @@ export class Desktop {
   }
 }
 
-async function permission(signal: AbortSignal, checks: Promise<boolean>[]) {
+async function waitForSafety(signal: AbortSignal, gate: Promise<boolean>) {
   if (signal.aborted) return false;
   const stop = Promise.withResolvers<boolean>();
   const abort = () => stop.resolve(false);
   signal.addEventListener("abort", abort, { once: true });
   try {
-    return await Promise.race([stop.promise, Promise.all(checks).then(values => values.every(Boolean))]);
+    return await Promise.race([stop.promise, gate]);
   } finally { signal.removeEventListener("abort", abort); }
 }
 
@@ -300,7 +300,7 @@ export class CommandQueue {
     const updates = this.state.batch(message, incomplete);
     const waiting = this.state.awaitingContext;
     const received = performance.now();
-    const gate = this.state.permission();
+    const denials = this.state.safetyDenials;
     const report = this.batchReporter();
     this.queue = this.queue.then(async () => {
       let skipReason: string | undefined;
@@ -317,10 +317,23 @@ export class CommandQueue {
         if (!signal) continue;
         const stamp = u.input_video_capture_ntp_ms ?? message.input_video_capture_ntp_ms;
         if (stamp != null && !this.stamps.has(id)) this.stamps.set(id, stamp);
-        if (u.op !== "ready") {
-          if (!skipReason && await permission(signal, [gate, this.state.permission()]) && !signal.aborted) {
-            const reference = this.stamps.get(id);
-            if (waiting || this.state.awaitingContext || !this.desktop.frames.current(reference)) {
+        const capture = this.stamps.get(id);
+        const cmd = u.op === "ready" ? object(u.command) : undefined;
+        if (cmd) {
+          if (!this.state.claim(id)) continue;
+          this.stamps.delete(id);
+          await this.desktop.preview(id);
+        }
+        const skip = skipReason && (!cmd || !["confirm.cancel", "release"].includes(commandType(cmd)));
+        // A check can start and finish entirely behind another command, or
+        // a new one can start before the queue resumes from the last gate.
+        let allowed = denials === this.state.safetyDenials;
+        while (!skip && !signal.aborted && allowed && this.state.safetyPending) {
+          allowed = await waitForSafety(signal, this.state.permission()) && denials === this.state.safetyDenials;
+        }
+        if (!cmd) {
+          if (!skip && allowed && !signal.aborted) {
+            if (waiting || this.state.awaitingContext || !this.desktop.frames.current(capture)) {
               await this.desktop.preview(id);
               continue;
             }
@@ -329,18 +342,12 @@ export class CommandQueue {
           }
           continue;
         }
-        if (!this.state.claim(id)) continue;
-        const cmd = object(u.command);
-        const capture = this.stamps.get(id);
-        this.stamps.delete(id);
-        await this.desktop.preview(id);
         let result: CommandResult;
         let started = false;
         try {
-          if (skipReason && !["confirm.cancel", "release"].includes(commandType(cmd))) {
+          if (skip) {
             result = { status: "skipped", code: skipReason };
           } else {
-            const allowed = await permission(signal, [gate, this.state.permission()]);
             signal.throwIfAborted();
             if (!allowed) result = { status: "skipped", code: "safety_blocked" };
             else if ((waiting || this.state.awaitingContext) &&
