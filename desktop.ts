@@ -60,7 +60,8 @@ function confirmationLabel(value: unknown) {
   const action = identifier(value);
   // Check the raw scalar count before trimming the text for display.
   check(!/[\r\n]/.test(action) && action.isWellFormed() && [...action].length <= 32, "Invalid confirmation action");
-  const label = action.trim();
+  // Match Foundation's CharacterSet.whitespaces, including zero-width space.
+  const label = action.replace(/^[\t\p{Zs}\u200b]+|[\t\p{Zs}\u200b]+$/gu, "");
   return /^\p{L}[\p{L}\p{M} '’-]{0,31}$/u.test(label) ? label : "continue";
 }
 

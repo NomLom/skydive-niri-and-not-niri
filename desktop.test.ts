@@ -169,13 +169,16 @@ test("confirm requires an action, a coordinate pair, and a duration of at most t
   expect(f.reports.every(r => r.status === "failed")).toBeTrue();
 });
 
-test("confirmation labels trim surrounding whitespace and fall back to continue for unsupported text", async () => {
+test("confirmation labels trim Foundation whitespaces and fall back to continue for unsupported text", async () => {
   const f = await fixture();
   await f.frame();
   const labels: string[] = [];
   f.backends.overlay.confirm = async (_, __, ___, action) => { labels.push(action); return "continued"; };
   const cases = [
     ["A", "A"], ["\t 送信　", "送信"], ["Re-open l’e\u0301cran", "Re-open l’e\u0301cran"],
+    ["\u200b\u00a0Send\u2009\u200b", "Send"], ["a\u200bb", "continue"],
+    ["\vSend", "continue"], ["Send\f", "continue"], ["\ufeffSend", "continue"],
+    ["\u2028Send", "continue"], ["Send\u2029", "continue"],
     ["C'est bon", "C'est bon"], ["e\u0301".repeat(16), "e\u0301".repeat(16)],
     ["  ", "continue"], ["\u0301Send", "continue"], ["-Send", "continue"], ["Send 1", "continue"],
     ["Go!", "continue"], ["Approve✅", "continue"], ["a\tb", "continue"], ["a\u202eb", "continue"],
