@@ -4,8 +4,8 @@ import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promi
 import { CommandQueue, Desktop, FrameContext, controlLevel, ntpNow,
   type Action, type Backends, type CommandResult, type OverlayBackend } from "./desktop";
 import type { Scene } from "./drawing";
-import { ProcessOverlay } from "./ui/overlay";
-import { SessionState, type Fields } from "./protocol";
+import { ProcessOverlay } from "./overlay";
+import { SessionState, type Fields } from "../protocol";
 
 const ready = (id: string, type: string, fields: Fields = {}) =>
   ({ op: "ready", command_id: id, command: { type: type.startsWith("computer.") ? type : "computer." + type, ...fields } });

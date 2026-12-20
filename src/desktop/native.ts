@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type { Readable } from "node:stream";
 import type { Activity } from "./control";
 import type { Action, Backends, BackendFactory, Display, FrameProof, InputBackend, VideoFrame } from "./desktop";
-import { ProcessOverlay } from "./ui/overlay";
+import { ProcessOverlay } from "./overlay";
 import { BackendError, choices, selectBackends, type Capabilities, type Options, type Role, type Selection } from "./selector";
 
 export function splitAnnexBNalus(buf: Buffer): Buffer[] {
@@ -58,7 +58,7 @@ export class NativeClient {
   private exited = Promise.withResolvers<void>();
   private onActivity?: (event: Activity) => void;
   readonly generation: number;
-  constructor(cmd = [join(import.meta.dir, "native/sdn-native")], generation = 1) {
+  constructor(cmd = [join(import.meta.dir, "../../native/desktop/skydive-native")], generation = 1) {
     if (cmd[0]!.startsWith("/") && !existsSync(cmd[0]!))
       throw new BackendError("Missing native helper. Run bun run build:native");
     this.generation = generation;

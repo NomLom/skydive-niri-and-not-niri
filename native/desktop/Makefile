@@ -11,7 +11,7 @@ PROTOS := $(patsubst protocols/%.xml,build/%,$(wildcard protocols/*.xml))
 OBJECTS := $(patsubst %.c,build/%.o,$(wildcard *.c)) $(addsuffix -protocol.o,$(PROTOS))
 
 .SECONDARY:
-sdn-native: $(OBJECTS)
+skydive-native: $(OBJECTS)
 	$(CC) $^ $(LDFLAGS) $(LDLIBS) -o $@
 build:
 	mkdir -p build

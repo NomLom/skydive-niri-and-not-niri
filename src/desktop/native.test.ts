@@ -6,7 +6,7 @@ import { choices, parseBackends, selectBackends } from "./selector";
 import type { VideoFrame } from "./desktop";
 
 const shared = { ...choices, input: ["notify", "uinput", "libei"] };
-const mock = (mode = "normal") => [process.execPath, join(import.meta.dir, "testing/mock-native.ts"), mode];
+const mock = (mode = "normal") => [process.execPath, join(import.meta.dir, "../../testing/mock-native.ts"), mode];
 
 test("prefer isolated seats, then physical monitoring, metadata and finally basic control", () => {
   expect(selectBackends(choices, {})).toMatchObject({ input: "multi-seat", activity: "none" });

@@ -2,10 +2,10 @@ import { existsSync } from "node:fs";
 import { spawn, type ChildProcess } from "node:child_process";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { MAX_CONFIRMATION_SCALARS, type Display, type OverlayBackend } from "../desktop";
-import type { Point, Scene } from "../drawing";
+import { MAX_CONFIRMATION_SCALARS, type Display, type OverlayBackend } from "./desktop";
+import type { Point, Scene } from "./drawing";
 import { check } from "../protocol";
-import type { Selection } from "../selector";
+import type { Selection } from "./selector";
 
 export class ProcessOverlay implements OverlayBackend {
   constructor(protected backend: Selection["overlay"]) {}
@@ -43,14 +43,14 @@ export class ProcessOverlay implements OverlayBackend {
 
   async start(display: Display, signal: AbortSignal) {
     const { width, height } = display.logical;
-    const bin = this.backend === "gnome" ? "gjs" : join(import.meta.dir, "skydive-ui");
+    const bin = this.backend === "gnome" ? "gjs" : join(import.meta.dir, "../../native/overlay/skydive-ui");
     if (bin !== "gjs" && !existsSync(bin)) throw Error("Overlay executable missing. Run bun run build:ui");
     const args = [String(width), String(height)];
     if (this.backend === "wayland") {
       args.push("--live", "--native", String(display.output ?? 0), String(display.seat ?? 0));
     } else {
       if (this.backend === "x11") args.push("--live", "--x11");
-      else args.unshift("-m", join(import.meta.dir, "..", "gnome", "bridge.js"));
+      else args.unshift("-m", join(import.meta.dir, "../../gnome/bridge.js"));
       args.push(String(display.x ?? 0), String(display.y ?? 0));
     }
     const proc = this.proc = spawn(bin, args, { stdio: ["pipe", "pipe", "inherit"] });

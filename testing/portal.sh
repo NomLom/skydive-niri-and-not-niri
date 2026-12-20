@@ -38,7 +38,7 @@ done
 (
   for i in $(seq 1 200); do
     sink=$(pw-link -iI | awk 'NR==1 {print $1}')
-    if test -n "$sink" && ! pw-link -l | grep -q 'sdn-native:input'; then
+    if test -n "$sink" && ! pw-link -l | grep -q 'skydive-native:input'; then
         pw-link "$source_id" "$sink" || true
     fi
     sleep 0.05

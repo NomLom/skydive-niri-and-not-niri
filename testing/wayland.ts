@@ -1,8 +1,8 @@
 import { strict as assert } from "node:assert";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { Desktop } from "../desktop";
-import { backendFactory, checkOptions } from "../native";
+import { Desktop } from "../src/desktop/desktop";
+import { backendFactory, checkOptions } from "../src/desktop/native";
 
 if (process.env.SDN_TEST_DIR !== process.env.XDG_RUNTIME_DIR || !process.env.SDN_TEST_DIR ||
     process.env.WLR_BACKENDS !== "headless") throw Error("Run via testing/wayland.sh");

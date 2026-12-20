@@ -15,7 +15,7 @@ the cursor, drawings, task, microphone, review and stop controls.
   libdrm, libudev, libsystemd, Wayland, xkbcommon, X11, Xext, Xtst, XRandR,
   x264, libswscale, libavutil, Cairo and PangoCairo. The helper links all
   these backends at build time. The protocol XML files are in
-  [native/protocols](../native/protocols).
+  [native/desktop/protocols](../native/desktop/protocols).
 
 ## Build
 
@@ -24,7 +24,8 @@ bun install
 bun run build
 ```
 
-`bun run build:native` and `bun run build:ui` rebuild each executable separately.
+`bun run build:native` builds `skydive-native` in [native/desktop](../native/desktop).
+`bun run build:ui` builds `skydive-ui` in [native/overlay](../native/overlay).
 
 ## Usage
 
@@ -33,10 +34,10 @@ bun run build
 bun run start
 
 # Or with explicit options
-bun run skydive-niri.ts --mic --repl
-bun run skydive-niri.ts --capture pipewire --input notify --repl
-bun run skydive-niri.ts --input multi-seat --overlay wayland --repl
-bun run skydive-niri.ts --activity evdev --repl
+bun run cli --mic --repl
+bun run cli --capture pipewire --input notify --repl
+bun run cli --input multi-seat --overlay wayland --repl
+bun run cli --activity evdev --repl
 ```
 
 See [REPL commands](../README.md#repl-commands) for the interactive controls.
@@ -157,7 +158,7 @@ X11 UI needs an ARGB visual and X Shape input regions. XWayland stacking
 and scaling depend on the compositor. Check that the control bar and
 review prompt are visible on the shared monitor.
 
-See [protocol notes](../PROTOCOL.md) for frame matching and IPC.
+See [protocol notes](protocol.md) for frame matching and IPC.
 
 ## Verification
 

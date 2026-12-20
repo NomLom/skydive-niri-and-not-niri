@@ -14,7 +14,8 @@ if [ "${1:-}" = "scaled" ]; then
     export WLR_HEADLESS_OUTPUTS=2 SDN_OUTPUT=HEADLESS-2
     printf '%s\n' 'output HEADLESS-1 pos 0 0' 'output HEADLESS-2 mode 2560x1440 scale 2 pos 1280 0' >> "$XDG_RUNTIME_DIR/config"
 fi
-cc -I native/build testing/seat.c native/build/{wlr-virtual-pointer-unstable-v1,virtual-keyboard-unstable-v1}-protocol.o -o "$XDG_RUNTIME_DIR/seat" $(pkg-config --cflags --libs wayland-client xkbcommon)
+build=native/desktop/build
+cc -I "$build" testing/seat.c "$build"/{wlr-virtual-pointer-unstable-v1,virtual-keyboard-unstable-v1}-protocol.o -o "$XDG_RUNTIME_DIR/seat" $(pkg-config --cflags --libs wayland-client xkbcommon)
 cc testing/target.c -o "$XDG_RUNTIME_DIR/target" $(pkg-config --cflags --libs gtk+-3.0)
 sway -c "$XDG_RUNTIME_DIR/config" >"$XDG_RUNTIME_DIR/log" 2>&1 &
 pid=$!

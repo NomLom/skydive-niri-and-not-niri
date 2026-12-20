@@ -1,6 +1,6 @@
-import { NativeClient } from "../native";
+import { NativeClient } from "../src/desktop/native";
 import { strict as assert } from "node:assert";
-import type { VideoFrame } from "../desktop";
+import type { VideoFrame } from "../src/desktop/desktop";
 
 const dir = process.env.SDN_TEST_DIR;
 assert(dir && dir === process.env.HOME && process.env.DBUS_SESSION_BUS_ADDRESS?.startsWith("unix:path=" + dir + "/"));

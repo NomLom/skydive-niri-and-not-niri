@@ -20,10 +20,10 @@ bun run build
 bun run start
 
 # Text only
-bun run skydive-niri.ts --repl
+bun run cli --repl
 
 # Microphone with explicit reasoning effort
-bun run skydive-niri.ts --effort medium --mic --repl
+bun run cli --effort medium --mic --repl
 ```
 
 Type a prompt to connect and send it. Press Ctrl+C to quit.
@@ -41,4 +41,4 @@ Type a prompt to connect and send it. Press Ctrl+C to quit.
 - `/disconnect` — close the session and stay in the REPL
 - `exit` / `quit` — close the session and exit
 
-[User guide](docs/guide.md) · [Protocol notes](PROTOCOL.md)
+[User guide](docs/guide.md) · [Protocol notes](docs/protocol.md)

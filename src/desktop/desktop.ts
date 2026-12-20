@@ -2,7 +2,7 @@ import { category, ControlPolicy, type Activity } from "./control";
 import { setTimeout as delay } from "node:timers/promises";
 import { CanvasLimitError, Drawings, drawingTypes, number, point, type Point, type Renderer, type Size } from "./drawing";
 import { check, cleanupCommands, contextIndependentCommands, identifier, integer, object,
-  SessionState, type Fields } from "./protocol";
+  SessionState, type Fields } from "../protocol";
 
 export type Display = { name: string; logical: Size; picture: Size; x?: number; y?: number; output?: number; seat?: number };
 export type FrameProof = { monotonic: number; id?: number };

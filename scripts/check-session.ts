@@ -1,4 +1,4 @@
-import { check, decode, object, offerBody, openChannel, requestClose, SessionState } from "./protocol";
+import { check, decode, object, offerBody, openChannel, requestClose, SessionState } from "../src/protocol";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";

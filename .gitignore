@@ -33,13 +33,12 @@ report.[0-9]_.[0-9]_.[0-9]_.[0-9]_.json
 # Finder (MacOS) folder config
 .DS_Store
 
-# Compiled native binaries
-ui/skydive-ui
-ui/drawing.test
+# Native build outputs
+native/desktop/build/
+native/desktop/skydive-native
+native/overlay/skydive-ui
+native/overlay/drawing.test
 
 # Local sqlite state
 *.sqlite3
 *.sqlite3-*
-
-native/build/
-native/sdn-native

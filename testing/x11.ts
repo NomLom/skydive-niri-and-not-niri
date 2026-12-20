@@ -2,9 +2,8 @@
 import { strict as assert } from "node:assert";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { NativeClient, backendFactory } from "../native";
-import { Desktop } from "../desktop";
-import type { VideoFrame } from "../desktop";
+import { NativeClient, backendFactory } from "../src/desktop/native";
+import { Desktop, type VideoFrame } from "../src/desktop/desktop";
 
 const xvfb = spawn(process.env.XVFB || "Xvfb",
   ["-displayfd", "1", "-screen", "0", "800x600x24", "-nolisten", "tcp",
@@ -22,7 +21,7 @@ try {
   process.env.XDG_SESSION_TYPE = "x11";
   process.env.DISPLAY = ":" + number;
   for (const arg of ["--repl", "test prompt"]) {
-    const cli = spawnSync(process.execPath, ["skydive-niri.ts", "--input", "libei", arg],
+    const cli = spawnSync(process.execPath, ["run", "cli", "--input", "libei", arg],
       { encoding: "utf8", timeout: 5000, env: { ...process.env, HOME: "/nonexistent" } });
     assert.equal(cli.status, 1);
     assert.match(cli.stderr, /--input libei unavailable/);

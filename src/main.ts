@@ -5,9 +5,9 @@ import { spawnSync, spawn, type ChildProcess } from "node:child_process";
 import { createSocket, type Socket } from "node:dgram";
 import * as readline from "node:readline/promises";
 import { Database } from "bun:sqlite";
-import { CommandQueue, Desktop, commandType, controlLevel, ntpNow, type CommandResult } from "./desktop";
-import { backendFactory, checkOptions } from "./native";
-import { BackendError, parseBackends } from "./selector";
+import { CommandQueue, Desktop, commandType, controlLevel, ntpNow, type CommandResult } from "./desktop/desktop";
+import { backendFactory, checkOptions } from "./desktop/native";
+import { BackendError, parseBackends } from "./desktop/selector";
 import { HistorySync, RestoreRejected, retryRestore, type RestoreMode, type Frame } from "./history-sync";
 import { check, decode, encode, event, identifier, object, offerBody, openChannel, requestClose, selectedDot, SessionState,
   type Fields, type Message } from "./protocol";
