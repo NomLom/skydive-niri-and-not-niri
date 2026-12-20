@@ -497,19 +497,47 @@ test("only a recognized startup failure can downgrade the history offer", () => 
   expect(retryRestore(error, "paged", retry)).toBeUndefined();
 });
 
-test("oversized active state can be committed and resumed using a checkpoint", () => {
-  const large = { ...task, request: "x".repeat(7 * MiB) };
-  expect(apply({ upsert_tasks: [large], next_task_id: 2 }).outcome).toBe("committed");
-  const next = new HistorySync(db, "account").bootstrap();
-  expect(next).toMatchObject({ state_checkpoint: { revision: 1, last_update_id: "u1" } });
-  expect(next).not.toHaveProperty("state_snapshot");
+test("the 7 MiB bootstrap limit counts the envelope, tasks and files but excludes paged items", () => {
+  const large = { ...task, request: "" };
+  const files = [file, { ...file, id: "f2" }];
+  const envelope = { version: 1, revision: 1, last_update_id: "u1", next_task_id: 2,
+    tasks: [large], files, items: [] };
+  large.request = "x".repeat(7 * MiB - Buffer.byteLength(JSON.stringify(envelope)) - 3) + "あ";
+  const update = { ...mutation, upsert_tasks: [large], upsert_files: files };
+  expect(apply({ ...update, update_id: "u10" })).toMatchObject({
+    outcome: "rejected", revision: 0, reason: "storage_failure",
+  });
+  expect(sync.tasks).toEqual([]);
+  expect(apply(update)).toMatchObject({ outcome: "committed", revision: 1 });
+  const boot = new HistorySync(db, "account").bootstrap();
+  expect(Buffer.byteLength(JSON.stringify(boot.state_snapshot))).toBe(7 * MiB);
+  expect(boot.history).toMatchObject({ remaining_items: 1 });
 });
 
-test("a folder grown beyond the transfer limit cannot strand a committed history", () => {
+test("a second file cannot push stored tasks and files over the limit, even before a download", () => {
   const ciphertext = "x".repeat(4 * MiB);
   expect(apply({ upsert_tasks: [task], next_task_id: 2, upsert_files: [{ ...file, ciphertext }] }).outcome).toBe("committed");
-  expect(apply({ update_id: "u2", upsert_files: [{ ...file, ciphertext, id: "f2" }] }).outcome).toBe("committed");
-  expect(new HistorySync(db, "account").bootstrap()).toMatchObject({
-    state_checkpoint: { revision: 2, last_update_id: "u2" },
-  });
+  const media = withAttachment(3);
+  expect(apply({ ...media, update_id: "u2", upsert_files: [...media.upsert_files, { ...file, ciphertext, id: "f2" }] }))
+    .toMatchObject({ outcome: "rejected", revision: 1, reason: "storage_failure" });
+  expect(sync.incomplete).toBeFalse();
+  const saved = new HistorySync(db, "account").bootstrap().state_snapshot as Fields;
+  expect(saved.revision).toBe(1);
+  expect(saved.files).toHaveLength(1);
+  expect(saved.items).toEqual([]);
+  expect(apply({ update_id: "u2", upsert_files: [{ ...file, id: "f2" }] }).outcome).toBe("committed");
+});
+
+test("already-stored oversized active tasks or indivisible file folders resume from a checkpoint", () => {
+  const ciphertext = "x".repeat(4 * MiB);
+  for (const rows of [
+    { tasks: [{ ...task, request: "x".repeat(7 * MiB) }], files: [] },
+    { tasks: [task], files: [{ ...file, ciphertext }, { ...file, ciphertext, id: "f2" }] },
+  ]) {
+    const snapshot = { version: 1, revision: 2, last_update_id: "u2", next_task_id: 2, ...rows, items: [] };
+    db.run("UPDATE sync_state SET revision=?,snapshot=? WHERE scope=?", [2, JSON.stringify(snapshot), "account"]);
+    const next = new HistorySync(db, "account").bootstrap();
+    expect(next).toMatchObject({ state_checkpoint: { revision: 2, last_update_id: "u2" } });
+    expect(next).not.toHaveProperty("state_snapshot");
+  }
 });

@@ -501,6 +501,9 @@ export class HistorySync {
     const changed = new Set(list(update.upsert_files).map(file => object(file).id));
     next.files = next.files.filter(file => !deleted.has(file.owner_task_id) || changed.has(file.id));
     validateRelations(next);
+    // 0x10046885c counts tasks and files inside the empty-items snapshot.
+    // Only restores of already-stored state can defer these rows.
+    check(byteLength({ ...next, items: [] }) <= SNAPSHOT, "Tasks and files exceed the bootstrap limit");
     const cited = citedItems(next);
     const known = attachments(this.snapshot);
     const missing: Attachment[] = [];
