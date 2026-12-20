@@ -555,6 +555,18 @@ test("all drawing kinds, scoped replacement, canvas list and clear", async () =>
   expect(reports.at(-1)?.output?.canvases).toEqual([{ canvas_id: "panel", status: "closed" }]);
 });
 
+test("platter text has a separate foreground when style.color sets the background", async () => {
+  const f = await fixture();
+  await f.frame();
+  for (const [i, style] of [{ color: "#038" }, { color: "white" }, { color: "blue", stroke: "yellow" }].entries())
+    await f.enqueue(ready(String(i), "platter", { at: [10, 10], text: "Hi", style }));
+  expect(f.scenes.at(-1)?.shapes).toMatchObject([
+    { fill: "#003388", stroke: "#ffffff" },
+    { fill: "#ffffff", stroke: "#000000" },
+    { fill: "#0a84ff", stroke: "#ffd60a" },
+  ]);
+});
+
 test("preview changes are reversible and final commands render once", async () => {
   const f = await fixture();
   await f.frame();

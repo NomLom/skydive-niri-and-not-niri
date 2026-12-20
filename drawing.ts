@@ -95,15 +95,18 @@ function extent(cmd: Fields) {
 
 function shape(kind: string, cmd: Fields): Shape {
   const style = object(cmd.style ?? {});
+  const platterText = kind === "platter" && cmd.size == null && cmd.to == null;
   const base = color(style.color ?? cmd.color ?? (kind === "platter" ? "white" : "red"));
-  const fill = kind === "fill" ? base : kind === "platter" ? style.color ?? "#151827dc" : "none";
+  const fill = color(style.fill ?? (kind === "fill" ? base : kind === "platter" ? style.color ?? "#151827dc" : "none"));
+  const stroke = platterText ? cmd.color ?? (fill.startsWith("#ffffff") ? "black" : "white")
+    : kind === "fill" ? "none" : base;
   const s: Shape = {
     kind, points: [], width: number(style.width ?? 3, 0.01, 256),
-    stroke: color(style.stroke ?? (kind === "fill" ? "none" : base)), fill: color(style.fill ?? fill),
+    stroke: color(style.stroke ?? stroke), fill,
     id: cmd.drawing_id == null ? undefined : name(cmd.drawing_id),
     canvas: cmd.canvas_id == null ? undefined : name(cmd.canvas_id),
   };
-  if (kind === "label" || (kind === "platter" && cmd.size == null && cmd.to == null)) {
+  if (kind === "label" || platterText) {
     s.points = [point(cmd.at ?? cmd.origin ?? cmd)];
     s.text = text(cmd.text ?? cmd.title);
     s.size = number(sizes[String(style.text_style ?? "body")] ?? 17, 1, 160);
