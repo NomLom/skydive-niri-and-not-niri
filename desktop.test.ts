@@ -82,6 +82,37 @@ test("stale, future and invalidated contexts never reach input", async () => {
   expect(f.actions).toHaveLength(1);
 });
 
+test("split commands keep their first frame reference across back-to-back batches after interruption", async () => {
+  const f = await fixture();
+  const frames = f.desktop.frames;
+  frames.sent(frames.generation, 1000, 1000);
+  void f.enqueue({ op: "begin", command_id: "old", input_video_capture_ntp_ms: 1000 });
+  f.queue.interrupt();
+  frames.sent(frames.generation, 2000, 2000);
+  void f.enqueue({ op: "begin", command_id: "a", input_video_capture_ntp_ms: 2000 },
+    { op: "begin", command_id: "b" }, { op: "begin", command_id: "c", input_video_capture_ntp_ms: 1000 });
+  void f.enqueue({ op: "delta", command_id: "b", input_video_capture_ntp_ms: 2000 });
+  await f.enqueue(ready("a", "click"), ready("b", "click"));
+  await f.enqueue({ ...ready("c", "click"), input_video_capture_ntp_ms: 2000 });
+  await f.enqueue(ready("old", "click"));
+  expect(f.actions).toHaveLength(2);
+  expect(f.reports.map(r => [r.id, r.code])).toEqual([
+    ["a", undefined], ["b", undefined], ["c", "stale_context"], ["old", "stale_context"],
+  ]);
+});
+
+test("a later ready stamp cannot authorize an earlier unstamped preview", async () => {
+  const f = await fixture();
+  const frames = f.desktop.frames;
+  frames.sent(frames.generation, 1000, 1000);
+  f.queue.interrupt();
+  frames.sent(frames.generation, 2000, 2000);
+  void f.enqueue({ op: "begin", command_id: "a", command_type: "computer.label",
+    preview: { at: [1, 1], text: "draft" } });
+  await f.enqueue({ ...ready("a", "label", { at: [1, 1], text: "final" }), input_video_capture_ntp_ms: 2000 });
+  expect(f.scenes.map(s => s.shapes[0]?.text)).toEqual(["final"]);
+});
+
 test("in-flight capture cannot revoke a user interruption", async () => {
   const f = await fixture();
   const pending = f.frame();

@@ -92,6 +92,7 @@ type PendingCommand = {
   type: string;
   turn: number;
   denialsAtStart: number;
+  capture?: number;
   readyOrder?: number;
   blockedByReview?: boolean;
 };
@@ -198,17 +199,18 @@ export class SessionState {
     const seq = integer(message.batch_seq, 1);
     check(seq === this.nextBatch, "Command batch gap or duplicate");
     check(!incomplete, "Command inside an incomplete Skydive state edit");
-    const updates = message.updates.map(object);
-    if (message.input_video_capture_ntp_ms != null) integer(message.input_video_capture_ntp_ms);
-    check(this.pending.size + updates.length <= 4096, "Desktop queue full");
-    for (const u of updates) {
+    const batchCapture = message.input_video_capture_ntp_ms == null ? undefined : integer(message.input_video_capture_ntp_ms);
+    check(this.pending.size + message.updates.length <= 4096, "Desktop queue full");
+    const updates = message.updates.map(value => {
+      const u = object(value);
       check(["ready", "begin", "delta", "cancelled"].includes(String(u.op)), "Invalid command update");
-      identifier(u.command_id);
+      const id = identifier(u.command_id);
       const type = u.op === "ready" ? object(u.command).type : u.command_type;
       if (u.op === "ready" || type != null)
         check(identifier(type).startsWith("computer."), "Invalid command prefix");
-      if (u.input_video_capture_ntp_ms != null) integer(u.input_video_capture_ntp_ms);
-    }
+      const capture = u.input_video_capture_ntp_ms == null ? batchCapture : integer(u.input_video_capture_ntp_ms);
+      return { id, update: u, capture };
+    });
     this.nextBatch = seq + 1;
     // Only the first ready update fixes a command's position in the execution
     // queue. A preview can arrive earlier, or never become executable at all.
@@ -218,8 +220,8 @@ export class SessionState {
       if (entry.readyOrder != null) cancelFrom = Math.min(cancelFrom, entry.readyOrder);
       entry.controller.abort("review_cancelled");
     };
-    for (const u of updates) {
-      const id = identifier(u.command_id);
+    for (const item of updates) {
+      const { id, update: u } = item;
       const pending = this.pending.get(id);
       if (u.op === "cancelled") {
         if (pending) cancelReview(pending);
@@ -231,7 +233,13 @@ export class SessionState {
       if (pending?.readyOrder != null || this.terminal.has(id) || !this.active(id)) continue;
       const command = u.op === "ready" ? object(u.command) : undefined;
       const type = String(command?.type ?? u.command_type ?? "").replace(/^computer\./, "");
-      const entry = pending ?? { controller: new AbortController(), type, turn: this.turn, denialsAtStart: this.denials };
+      const entry: PendingCommand = pending ?? {
+        controller: new AbortController(), type, turn: this.turn, denialsAtStart: this.denials,
+      };
+      // Snapshot the first reference on receipt. A later stamp cannot
+      // retroactively authorize an earlier preview waiting in the queue.
+      entry.capture ??= item.capture;
+      item.capture = entry.capture;
       if (type) entry.type = type;
       if (command) {
         entry.readyOrder = this.nextReady++;
@@ -262,6 +270,7 @@ export class SessionState {
         continue;
       }
       if (reason !== "closed" && entry.readyOrder != null && exempt.has(entry.type)) continue;
+      entry.capture = undefined;
       entry.controller.abort(reason);
     }
   }
