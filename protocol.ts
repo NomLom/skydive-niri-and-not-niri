@@ -102,7 +102,8 @@ export class SessionState {
   private cancelled = new Set<string>();
   private pending = new Map<string, PendingCommand>();
   private nextReady = 0;
-  private safetyChecks = new Map<string, PromiseWithResolvers<boolean>>();
+  private safetyChecks = new Set<string>();
+  private safetyGate?: PromiseWithResolvers<boolean>;
 
   get ready() { return this.phase === "ready"; }
 
@@ -248,20 +249,23 @@ export class SessionState {
     const id = identifier(message.check_id);
     if (message.type === "computer.safety.started") {
       check(!this.safetyChecks.has(id), "Duplicate safety check");
-      this.safetyChecks.set(id, Promise.withResolvers<boolean>());
+      this.safetyChecks.add(id);
       return;
     }
-    const gate = this.safetyChecks.get(id);
-    check(gate, "Unknown safety check");
-    this.safetyChecks.delete(id);
-    gate.resolve(message.outcome === "allowed");
+    check(this.safetyChecks.delete(id), "Unknown safety check");
+    const allowed = message.outcome === "allowed";
+    if (allowed && this.safetyChecks.size) return;
+    // Deny all current waiters immediately. Later commands still have to
+    // wait for any remaining checks, but do not inherit this denial.
+    this.safetyGate?.resolve(allowed);
+    this.safetyGate = undefined;
   }
 
-  // Capture checks already pending at enqueue time, even if they finish
-  // before an earlier command releases the queue.
-  permission() {
-    const checks = Array.from(this.safetyChecks.values(), gate => gate.promise);
-    return Promise.all(checks).then(results => this.ready && results.every(Boolean));
+  // Checks that start while a command is waiting share the same gate.
+  async permission() {
+    if (this.safetyChecks.size) this.safetyGate ??= Promise.withResolvers<boolean>();
+    const allowed = await (this.safetyGate?.promise ?? true);
+    return this.ready && allowed;
   }
 
   active(id: string) { return this.ready && !this.cancelled.has(id); }
@@ -287,7 +291,8 @@ export class SessionState {
     this.acceptedUserIds.clear();
     this.cancelled.clear();
     this.terminal.clear();
-    for (const gate of this.safetyChecks.values()) gate.resolve(false);
+    this.safetyGate?.resolve(false);
+    this.safetyGate = undefined;
     this.safetyChecks.clear();
   }
 }

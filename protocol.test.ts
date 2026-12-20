@@ -164,6 +164,42 @@ describe("Skydive v1", () => {
     expect(await interrupted).toBeFalse();
   });
 
+  test("a denial applies to all current waiters, including those waiting before the check started", async () => {
+    const state = opened();
+    const start = (check_id: string) => state.safety({ type: "computer.safety.started", check_id });
+    const finish = (check_id: string, outcome: string) =>
+      state.safety({ type: "computer.safety.finished", check_id, outcome });
+    start("a");
+    const first = state.permission();
+    start("b");
+    const both = state.permission();
+    finish("b", "blocked");
+    const next = state.permission();
+    start("c");
+    finish("a", "allowed");
+    finish("c", "blocked");
+    expect(await first).toBeFalse();
+    expect(await both).toBeFalse();
+    expect(await next).toBeFalse();
+    expect(await state.permission()).toBeTrue();
+  });
+
+  test("invalid safety IDs cannot release overlapping checks, and closing denies pending commands", async () => {
+    const state = opened();
+    const start = { type: "computer.safety.started", check_id: "a" };
+    const finish = { type: "computer.safety.finished", check_id: "a", outcome: "allowed" };
+    state.safety(start);
+    const waiting = state.permission();
+    state.safety({ ...start, check_id: "b" });
+    expect(() => state.safety(start)).toThrow("Duplicate safety check");
+    expect(() => state.safety({ ...finish, check_id: "unknown" })).toThrow("Unknown safety check");
+    state.safety(finish);
+    expect(() => state.safety(finish)).toThrow("Unknown safety check");
+    state.closed();
+    expect(await waiting).toBeFalse();
+    expect(await state.permission()).toBeFalse();
+  });
+
   test("batch gap, repeated command and cancellation", () => {
     const state = opened();
     const updates = [{ op: "ready", command_id: "cmd1", command: { type: "computer.wait" } }];
