@@ -1,0 +1,315 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { gunzipSync } from "node:zlib";
+import { randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { HistorySync, historyPage } from "./history-sync";
+import { decode, KiB, MiB, type Fields } from "./protocol";
+
+let db: Database;
+let sync: HistorySync;
+
+beforeEach(() => {
+  db = new Database(":memory:");
+  sync = new HistorySync(db, "account");
+  sync.confirm();
+});
+afterEach(() => db.close());
+
+function replies(ev: Fields, from = sync) {
+  return [...from.handle(ev)].map(decode);
+}
+function apply(change: Fields, from = sync) {
+  return replies({ type: "memory.update", update: { base_revision: from.revision, update_id: "u1", ...change } }, from)[0]!;
+}
+function chunk(id: string, data: Buffer, index: number, count = 2) {
+  return replies({ type: "memory.update", chunk: { update_id: id, index, count, data: data.toString("base64") } });
+}
+const task = { id: 1, request: "first", source: "typed", state: "active" };
+const item = { id: "a", kind: "user_text", text: "hello" };
+const file = { id: "f", owner_task_id: 1, ciphertext: "opaque" };
+const mutation = { base_revision: 0, update_id: "u1", upsert_tasks: [task], upsert_files: [file],
+  upsert_items: [item], next_task_id: 2 };
+function withAttachment(size: number) {
+  return { upsert_items: [{ ...item, attachments: [{ id: "blob", media_type: "image/jpeg", byte_count: size }] }] };
+}
+
+describe("revisioned memory", () => {
+  test("restart persists all collections independently of legacy logs", () => {
+    const dir = mkdtempSync(join(tmpdir(), "skydive-sync-test-"));
+    const filePath = join(dir, "state.db");
+    try {
+      const db1 = new Database(filePath);
+      const first = new HistorySync(db1, "account");
+      first.confirm();
+      expect(apply(mutation, first)).toMatchObject({ type: "memory.updated", outcome: "committed", revision: 1 });
+      db1.close();
+      const db2 = new Database(filePath);
+      const resumed = new HistorySync(db2, "account");
+      expect(resumed.bootstrap()).toMatchObject({
+        history: { id: first.history.id, number: 1, resume: true },
+        state_snapshot: { revision: 1, last_update_id: "u1", tasks: [task], files: [file], items: [item], next_task_id: 2 },
+      });
+      resumed.confirm();
+      expect(apply(mutation, resumed)).toMatchObject({ outcome: "committed", revision: 1 });
+      expect(apply({ update_id: "u2", delete_file_ids: ["f"], delete_task_ids: [1], delete_item_ids: ["a"] }, resumed))
+        .toMatchObject({ revision: 2 });
+      expect(new HistorySync(db2, "account").bootstrap().state_snapshot).toMatchObject({ tasks: [], files: [], items: [] });
+      db2.close();
+    } finally { rmSync(dir, { recursive: true }); }
+  });
+
+  test("revision mismatch and ID reuse do not mutate state", () => {
+    expect(apply({ base_revision: 3 })).toMatchObject({ outcome: "rejected", reason: "revision_conflict", revision: 0 });
+    apply(mutation);
+    expect(apply(mutation)).toMatchObject({ outcome: "committed", revision: 1 });
+    expect(apply({ ...mutation, next_task_id: 9 })).toMatchObject({ outcome: "rejected", reason: "revision_conflict" });
+    expect(sync.revision).toBe(1);
+  });
+
+  test("writer conflict and failed startup do not replace a committed history", () => {
+    const other = new HistorySync(db, "account");
+    other.confirm();
+    const attempt = new HistorySync(db, "account", true);
+    expect(attempt.history.id).not.toBe(sync.history.id);
+    expect(new HistorySync(db, "account").history.id).toBe(sync.history.id);
+    apply(mutation);
+    expect(apply({ update_id: "race" }, other)).toMatchObject({ outcome: "rejected", reason: "revision_conflict" });
+    expect(() => attempt.confirm()).toThrow();
+    expect(new HistorySync(db, "different").revision).toBe(0);
+    const fresh = new HistorySync(db, "account", true);
+    fresh.confirm();
+    expect(fresh.history.number).toBe(2);
+    expect(new HistorySync(db, "account").revision).toBe(0);
+  });
+
+  test("chunked mutation applies only once, after its last fragment", () => {
+    const raw = Buffer.from(JSON.stringify(mutation));
+    expect(chunk("u1", raw.subarray(0, 20), 0)).toEqual([]);
+    expect(sync.revision).toBe(0);
+    expect(sync.incomplete).toBeTrue();
+    expect(chunk("u1", raw.subarray(20), 1)[0]).toMatchObject({ outcome: "committed", revision: 1 });
+    expect(sync.incomplete).toBeFalse();
+    expect(sync.tasks).toEqual([task]);
+  });
+
+  test("wrong order, sizes, IDs and ambiguous bodies fail closed", () => {
+    const data = Buffer.from(JSON.stringify(mutation));
+    expect(chunk("u1", data, 1)[0]?.outcome).toBe("rejected");
+    expect(chunk("u1", Buffer.alloc(32769), 0)[0]?.outcome).toBe("rejected");
+    expect(chunk("u1", data, 0, 257)[0]?.outcome).toBe("rejected");
+    expect(chunk("other", data, 0, 1)[0]?.outcome).toBe("rejected");
+    expect(replies({ type: "memory.update", update: mutation, chunk: {} })[0]?.outcome).toBe("rejected");
+    expect(chunk("u1", data, 0)).toEqual([]);
+    expect(() => chunk("u2", data, 1)).toThrow("Interleaved");
+    expect(sync.revision).toBe(0);
+  });
+
+  test("invalid operations and excessive manifests are rejected", () => {
+    expect(apply({ upsert_tasks: [task], delete_task_ids: [1] }).outcome).toBe("rejected");
+    expect(apply(withAttachment(8 * MiB + 1)).outcome).toBe("rejected");
+    const attachments = Array.from({ length: 5 }, (_, i) =>
+      ({ id: String(i), media_type: "audio/wav", byte_count: 8 * MiB }));
+    expect(apply({ upsert_items: [{ ...item, attachments }] }).outcome).toBe("rejected");
+    expect(sync.revision).toBe(0);
+  });
+});
+
+describe("history transfers", () => {
+  const request = { type: "memory.attachment.request", transfer_id: "t1", attachment_id: "blob" };
+  const piece = (transfer_id: unknown, bytes: Buffer, index = 0, count = 1) => ({
+    type: "memory.attachment.chunk", index, count, data: bytes.toString("base64"),
+    transfer_id, attachment_id: "blob",
+  });
+
+  test("attachment round trip, isolation and deletion", () => {
+    const blob = randomBytes(32 * KiB + 5);
+    const incoming = apply(withAttachment(blob.length));
+    expect(incoming).toMatchObject({ type: "memory.attachment.request", update_id: "u1", attachment_id: "blob" });
+    expect(replies(piece(incoming.transfer_id, blob.subarray(0, 32768), 0, 2))).toHaveLength(0);
+    expect(new HistorySync(db, "account").revision).toBe(0);
+    expect(replies(piece(incoming.transfer_id, blob.subarray(32768), 1, 2))[0]).toMatchObject({ outcome: "committed" });
+    const chunks = replies(request, new HistorySync(db, "account"));
+    expect(chunks).toHaveLength(2);
+    expect(chunks[1]).toMatchObject({ index: 1, count: 2, transfer_id: "t1", attachment_id: "blob" });
+    expect(Buffer.concat(chunks.map(c => Buffer.from(String(c.data), "base64")))).toEqual(blob);
+    expect(replies(request, new HistorySync(db, "other"))[0]!.type).toBe("memory.attachment.unavailable");
+    apply({ update_id: "u2", delete_item_ids: [item.id] });
+    expect(replies(request)[0]!.type).toBe("memory.attachment.unavailable");
+  });
+
+  test("storage failure rolls back the revision and the blob together", () => {
+    db.exec("CREATE TRIGGER broken BEFORE INSERT ON sync_attachments BEGIN SELECT RAISE(ABORT,'test'); END;");
+    const incoming = apply(withAttachment(3));
+    const result = replies(piece(incoming.transfer_id, Buffer.from("abc")));
+    expect(result[0]).toMatchObject({ outcome: "rejected", reason: "storage_failure", revision: 0 });
+    expect(new HistorySync(db, "account").revision).toBe(0);
+    expect(replies(request)[0]!.type).toBe("memory.attachment.unavailable");
+  });
+
+  test("wrong transfer, unavailable blob and truncated attachment never commit", () => {
+    apply(withAttachment(3));
+    expect(replies(piece("wrong", Buffer.from("abc")))[0]?.outcome).toBe("rejected");
+    const unavailable = apply(withAttachment(3));
+    expect(replies({ ...unavailable, type: "memory.attachment.unavailable" })[0]?.outcome).toBe("rejected");
+    const retry = apply(withAttachment(3));
+    expect(replies(piece(retry.transfer_id, Buffer.from("a")))[0]?.outcome).toBe("rejected");
+    expect(sync.revision).toBe(0);
+  });
+
+  test("page requests use the frozen bootstrap revision", () => {
+    apply(mutation);
+    const resumed = new HistorySync(db, "account");
+    resumed.confirm();
+    apply({ update_id: "u2", delete_item_ids: [item.id] }, resumed);
+    const read = { type: "memory.history.request", origin_revision: 1, page_index: 0 };
+    const page = replies(read, resumed)[0]!;
+    expect(page).toMatchObject({ type: "memory.history.page", origin_revision: 1, page_index: 0, chunk_index: 0, chunk_count: 1 });
+    expect(JSON.parse(Buffer.from(String(page.data), "base64").toString())).toEqual([item]);
+    expect(() => replies({ ...read, origin_revision: 2 }, resumed)).toThrow();
+    expect(() => replies({ ...read, page_index: 1 }, resumed)).toThrow();
+    expect(() => replies({ ...read, stream: "other" }, resumed)).toThrow();
+  });
+
+  test("gzip-binary-v1 has big endian header per fragment and one gzip stream", () => {
+    const records = [{ ...item, text: randomBytes(90_000).toString("base64") }];
+    const chunks = [...historyPage(records, 2 ** 35, 3, true)];
+    expect(chunks.length).toBeGreaterThan(1);
+    const parts = chunks.map((frame, i) => {
+      if (typeof frame === "string") throw new Error("Expected binary");
+      expect(frame.readBigUInt64BE(0)).toBe(2n ** 35n);
+      expect(frame.readBigUInt64BE(8)).toBe(3n);
+      expect(frame.readUInt32BE(16)).toBe(i);
+      expect(frame.readUInt32BE(20)).toBe(chunks.length);
+      expect(frame.length).toBeLessThanOrEqual(32 * KiB + 24);
+      return frame.subarray(24);
+    });
+    expect(JSON.parse(gunzipSync(Buffer.concat(parts)).toString())).toEqual(records);
+  });
+});
+
+test("oversized restore sends a bounded snapshot then streams all remaining pages", () => {
+  const snapshot = {
+    version: 1, revision: 10, last_update_id: "prev", next_task_id: 2,
+    tasks: [task], files: [],
+    items: Array.from({ length: 32 }, (_, i) => ({
+      id: String(i), created: i, kind: "user_text", text: "A".repeat(256 * KiB),
+    })),
+  };
+  db.run("UPDATE sync_state SET revision=?,snapshot=? WHERE scope=?", [10, JSON.stringify(snapshot), "account"]);
+  const from = new HistorySync(db, "account");
+  const boot = from.bootstrap();
+  const inline = boot.state_snapshot as { items: Fields[] };
+  expect(inline.items.length).toBe(27);
+  expect(Buffer.byteLength(JSON.stringify(inline))).toBeLessThanOrEqual(7 * MiB);
+  expect(boot.history).toMatchObject({ remaining_items: 5, resume: true });
+  const request = { type: "memory.history.request", origin_revision: 10, page_index: 0, stream: "gzip-binary-v1" };
+  const frames = [...from.handle(request)];
+  expect(frames).toHaveLength(5);
+  const paged = frames.flatMap((frame, page) => {
+    expect(Buffer.isBuffer(frame)).toBeTrue();
+    const bytes = Buffer.from(frame);
+    expect(bytes.readBigUInt64BE(8)).toBe(BigInt(page));
+    return JSON.parse(gunzipSync(bytes.subarray(24)).toString());
+  });
+  expect([...inline.items, ...paged]).toEqual([...snapshot.items].reverse());
+  expect(replies({ ...request, page_index: 1 }, from)[0]).toMatchObject({ type: "memory.history.page", page_index: 1 });
+});
+
+test("abandoned transfers release the pending update and can be retried", () => {
+  const pending = apply(withAttachment(3));
+  expect(sync.incomplete).toBeTrue();
+  expect(decode(sync.expire()!)).toMatchObject({
+    outcome: "rejected", reason: "storage_failure", revision: 0, update_id: "u1",
+  });
+  expect(sync.incomplete).toBeFalse();
+  expect(sync.expire()).toBeUndefined();
+  expect(apply(withAttachment(3)).transfer_id).not.toBe(pending.transfer_id);
+});
+
+test("stale writer cannot acknowledge a replay after another writer advanced", () => {
+  apply(mutation);
+  const other = new HistorySync(db, "account");
+  other.confirm();
+  apply({ update_id: "u2" }, other);
+  expect(apply(mutation)).toMatchObject({ outcome: "rejected", reason: "revision_conflict" });
+});
+
+test("a rejected transfer keeps the preceding tasks and files intact", () => {
+  apply(mutation);
+  const request = apply({ update_id: "u2", delete_task_ids: [1], delete_file_ids: ["f"], ...withAttachment(4) });
+  const result = replies({ ...request, type: "memory.attachment.unavailable" });
+  expect(result[0]).toMatchObject({ outcome: "rejected", revision: 1 });
+  expect(new HistorySync(db, "account").bootstrap().state_snapshot).toMatchObject({
+    tasks: [task], files: [file], items: [item],
+  });
+});
+
+test("record revisions reject stale and conflicting writes atomically", () => {
+  expect(apply({ upsert_files: [{ ...file, revision: 8 }], upsert_items: [{ ...item, revision: 4 }] })
+    .outcome).toBe("committed");
+  for (const change of [
+    { upsert_files: [{ ...file, revision: 7 }] },
+    { upsert_items: [{ ...item, revision: 4, text: "conflict" }] },
+    { upsert_items: [item] },
+    { upsert_items: [{ ...item, revision: 3 }] },
+  ]) {
+    expect(apply({ update_id: "bad", ...change })).toMatchObject({
+      outcome: "rejected", revision: 1, reason: "revision_conflict",
+    });
+  }
+  expect(apply({ update_id: "new", upsert_files: [{ ...file, revision: 9 }] }).outcome).toBe("committed");
+});
+
+test("resume derives the sequence only from this session's item namespace", () => {
+  const items = ["session1/window0/item000104", "session1/window0/item000003",
+    "session2/window0/item999999", "session1/window0/itemfoo999"].map(id => ({ ...item, id }));
+  expect(apply({ upsert_items: items }).outcome).toBe("committed");
+  expect(new HistorySync(db, "account").bootstrap().history).toMatchObject({
+    remaining_items: 0, last_item_sequence: 104,
+  });
+});
+
+test("a frozen archive keeps its own attachments during live deletion", () => {
+  const pending = apply(withAttachment(3));
+  replies({ type: "memory.attachment.chunk", attachment_id: "blob", transfer_id: pending.transfer_id,
+    data: "YWJj", count: 1, index: 0 });
+  const resumed = new HistorySync(db, "account");
+  resumed.confirm();
+  expect(apply({ update_id: "u2", delete_item_ids: ["a"] }, resumed).outcome).toBe("committed");
+  const request = { type: "memory.attachment.request", transfer_id: "test", attachment_id: "blob" };
+  expect(replies(request, resumed)[0]?.data).toBe("YWJj");
+  expect(replies(request, new HistorySync(db, "account"))[0]?.type).toBe("memory.attachment.unavailable");
+});
+
+test("oversized task metadata is paged before complete file folders", () => {
+  const tasks = Array.from({ length: 32 }, (_, i) => ({
+    ...task, id: i + 1, state: i === 0 ? "active" : "done", request: "X".repeat(235 * KiB),
+  }));
+  const files = [1, 2].map(id => ({ ...file, id: String(id), ciphertext: "Y".repeat(160 * KiB) }));
+  const snapshot = { version: 1, revision: 2, last_update_id: "u2", next_task_id: 33,
+    tasks, files, items: [item] };
+  db.run("UPDATE sync_state SET revision=?,snapshot=? WHERE scope=?", [2, JSON.stringify(snapshot), "account"]);
+  const from = new HistorySync(db, "account");
+  const boot = from.bootstrap().state_snapshot as Fields;
+  expect(boot.tasks).toEqual([tasks[0]]);
+  expect(boot.deferred_tasks).toMatchObject({ visible_count: 31 });
+  expect(boot.deferred_files).toMatchObject([{ task_id: 1, count: 2 }]);
+  expect(boot.items).toEqual([item]);
+  const request = { type: "memory.history.request", origin_revision: 2, page_index: 0, stream: "gzip-binary-v1" };
+  const pages = [...from.handle(request)].map(frame => JSON.parse(gunzipSync(Buffer.from(frame).subarray(24)).toString()));
+  expect(pages.pop()).toEqual(files);
+  expect(pages.flat()).toEqual(tasks.slice(1).reverse());
+});
+
+test("page boundaries count UTF-8, commas and array delimiters", () => {
+  const a = { id: "a", text: "あ" }, b = { id: "b", text: "" }, c = { id: "c" };
+  b.text = "x".repeat(256 * KiB - Buffer.byteLength(JSON.stringify([a, b])));
+  expect(apply({ upsert_items: [c, a, b] }).outcome).toBe("committed");
+  const from = new HistorySync(db, "account");
+  const pages = [...from.handle({ type: "memory.history.request", origin_revision: 1, page_index: 0,
+    stream: "gzip-binary-v1" })].map(frame => JSON.parse(gunzipSync(Buffer.from(frame).subarray(24)).toString()));
+  expect(pages).toEqual([[a, b], [c]]);
+});
