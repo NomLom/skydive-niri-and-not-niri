@@ -168,6 +168,10 @@ test("all drawing kinds, scoped replacement, canvas list and clear", async () =>
   await f.frame();
   const { enqueue, scenes, reports } = f;
   await enqueue(ready("create", "computer.canvas", { origin: [10, 10], size: [500, 300], canvas_id: "panel" }));
+  expect(reports[0]!.output).toBeUndefined();
+  let eventId: unknown;
+  f.state.result("create", reports[0]!, false, [], message => { eventId = message.event_id; });
+  expect(() => f.state.receipt({ client_event_id: eventId, delivery: "inference_transport" })).toThrow();
   await enqueue(ready("list", "canvas.list"));
   expect(reports.at(-1)?.output?.canvases).toEqual([{ canvas_id: "panel", status: "open" }]);
   for (const type of ["box", "fill", "rect", "platter", "line", "arc", "circle", "polyline", "label"]) {
@@ -300,14 +304,25 @@ test("a bad drawing or unsupported angle cannot alter the displayed scene", asyn
   expect(f.reports.every(r => r.status === "failed")).toBeTrue();
 });
 
-test("the canvas limit produces the native error code", async () => {
+test("canvas.list enforces its output limit without dropping open canvases", async () => {
   const f = await fixture();
   await f.frame();
   for (let i = 0; i < 33; i++) {
-    await f.enqueue(ready(String(i), "canvas", { origin: [1, 2], size: [300, 300] }));
+    await f.enqueue(ready(String(i), "canvas", { origin: [1, 2], size: [300, 300], canvas_id: String(i) }));
   }
+  expect(f.reports.every(r => r.status === "succeeded" && r.output == null)).toBeTrue();
+  for (const id of ["list", "retry"]) {
+    await f.enqueue(ready(id, "canvas.list"));
+    expect(f.reports.at(-1)).toMatchObject({ status: "failed", code: "too_many_canvases" });
+    expect(f.scenes.at(-1)?.canvases).toHaveLength(33);
+  }
+  await f.enqueue(ready("clear", "annotations.clear"), ready("closed", "canvas.list"));
+  expect(f.reports.at(-1)?.output?.canvases).toEqual(
+    Array.from({ length: 32 }, (_, i) => ({ canvas_id: String(i + 1), status: "closed" })));
+  await f.enqueue(ready("new", "canvas", { origin: [1, 2], size: [300, 300], canvas_id: "new" }),
+    ready("mixed", "canvas.list"));
   expect(f.reports.at(-1)).toMatchObject({ status: "failed", code: "too_many_canvases" });
-  expect(f.scenes.at(-1)?.canvases.length).toBe(32);
+  expect(f.scenes.at(-1)?.canvases).toHaveLength(1);
 });
 
 test("cancellation restores the committed scene while an ink path is being drawn", async () => {

@@ -69,6 +69,7 @@ function text(value: unknown) {
   return value;
 }
 export class CanvasLimitError extends Error {}
+const MAX_CANVAS_RESULTS = 32;
 function extent(cmd: Fields) {
   const start = point(cmd.origin ?? cmd.from ?? cmd.at ?? cmd);
   if (cmd.to != null) {
@@ -289,25 +290,26 @@ export class Drawings {
   }
   async execute(kind: string, cmd: Fields, signal: AbortSignal) {
     check(this.renderer.drawing, "Drawing UI unavailable");
-    if (kind === "canvas.list") return { canvases: [
-      ...this.scene.canvases.map(c => ({ canvas_id: c.id, status: "open" })),
-      ...Array.from(this.closed, canvas_id => ({ canvas_id, status: "closed" })),
-    ] };
+    if (kind === "canvas.list") {
+      if (this.scene.canvases.length + this.closed.size > MAX_CANVAS_RESULTS)
+        throw new CanvasLimitError("Canvas list exceeds 32 entries");
+      return { canvases: [
+        ...this.scene.canvases.map(c => ({ canvas_id: c.id, status: "open" })),
+        ...Array.from(this.closed, canvas_id => ({ canvas_id, status: "closed" })),
+      ] };
+    }
     const next = { ...this.scene, shapes: [...this.scene.shapes], canvases: [...this.scene.canvases] };
     let clipboard = this.clipboard;
     const id = cmd.drawing_id == null ? undefined : name(cmd.drawing_id);
     const canvas = cmd.canvas_id == null ? undefined : name(cmd.canvas_id);
     const match = (s: Shape) => s.canvas === canvas && s.id === id;
-    let result: Fields | undefined;
     if (kind === "canvas") {
       const cid = canvas ?? crypto.randomUUID();
       const [a, b] = extent(cmd);
       const panel = { ...a, id: cid, title: text(cmd.title ?? "Canvas"),
         width: number(b.x - a.x, 1), height: number(b.y - a.y, 1) };
       next.canvases = next.canvases.filter(c => c.id !== cid);
-      if (next.canvases.length >= 32) throw new CanvasLimitError("Canvas list exceeds 32 entries");
       next.canvases.push(panel);
-      result = { canvas_id: cid };
     } else if (kind === "annotations.clear") {
       next.shapes = [];
       next.textBackground = undefined;
@@ -343,12 +345,13 @@ export class Drawings {
       if ((animate || signal.aborted) && this.renderer.drawing) await this.paint(this.scene);
       throw error;
     }
-    if (kind === "annotations.clear")
+    if (kind === "annotations.clear") {
       for (const canvas of this.scene.canvases) this.closed.add(canvas.id);
+      // Keep one list's worth of recently closed canvases after a clear.
+      while (this.closed.size > MAX_CANVAS_RESULTS) this.closed.delete(this.closed.values().next().value!);
+    }
     if (kind === "canvas" && canvas) this.closed.delete(canvas);
-    while (this.closed.size + next.canvases.length > 32) this.closed.delete(this.closed.values().next().value!);
     this.scene = next;
     this.clipboard = clipboard;
-    return result;
   }
 }
