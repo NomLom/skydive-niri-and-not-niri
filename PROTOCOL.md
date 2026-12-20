@@ -66,11 +66,35 @@ A standard page response is a `memory.history.page` JSON event carrying a Base64
 - A queued task command keeps the task mapping from the batch that made it ready. If an edit activates a new task while the previous command waits, completion of the older command must not change the new selection or end its turn.
 - On startup Linux selects the first active task. On later edits it looks for the first newly active task or active task assigned to another submission, even if an earlier row is still active. A missing `submission_id` and JSON `null` both mean no submission, matching the native optional string decoder (`0x100e43ae0`, `0x100b7c2f8`).
 - During a pending user or review acknowledgment, Linux suppresses drawing previews and skips commands received as `ready` except for `release`, `confirm.cancel`, `annotations.clear` and `canvas.list`. It checks a later `ready` independently of a suppressed preview. Whether macOS carries a preview's acknowledgment state forward remains unverified.
-- In `desktop.ts`, `FrameContext` accepts reference timestamps from the start of capture through the handoff to the RTP sender, with a 50 ms tolerance at each end. The local limits are 64 frames and a maximum frame age of five seconds. User input invalidates both earlier frames and any frame being captured. Once earlier frames have been invalidated, the client also skips commands without timestamps. The macOS client has a branch that compares capture timestamps directly. The difference between werift's time estimates and the live server's estimates has not been measured.
+- In `desktop.ts`, `FrameContext` accepts reference timestamps from the start of capture through the handoff to the RTP sender, with a 50 ms tolerance at each end. The local limits are 64 frames and a maximum frame age of five seconds. User submissions and monitor loss invalidate earlier frames and any frame being captured. Physical activity also sets a per-action capture-time threshold. The 50 ms timestamp tolerance never applies to that threshold. Once earlier frames have been invalidated, the client also skips commands without timestamps. The macOS client has a branch that compares capture timestamps directly. The difference between werift's time estimates and the live server's estimates has not been measured.
 - As soon as a cancellation arrives, the client signals the `AbortController` to interrupt waits, confirmation prompts, input processes, and drawing. Canceling a confirmation also cancels commands that arrived in other batches while the prompt was open. The UI types 16 characters at a time. Keystrokes already delivered remain in effect after an interruption. The client sends text to the desktop only from the finalized command, ignoring partial input strings.
-- `drawing.ts` validates drawing commands and renders them to a Cairo layer before responding. Canvases appear as regions of the existing Wayland overlay. Clearing the overlay closes its canvases. The Linux client remembers the last 32 closed IDs and includes them in the list limit. The macOS client uses separate windows and glass effects, and its selection hit testing differs from the Linux client's. The client interprets signed ink coordinates as offsets from the previous position. Drawings with a specified speed take at most five seconds. A scene is limited to 1 MiB and 1,024 shapes, with up to 8,192 points per path.
-- `CaptureBackend`, `InputBackend`, `OverlayBackend`, and the optional `ActivityMonitor` can each be replaced independently. Only the existing niri configuration is currently supported. The client does not implement a dedicated seat or monitor physical input.
+- `drawing.ts` validates drawing commands and sends a shared scene to the selected overlay. Canvases appear as regions of that overlay. Clearing the overlay closes its canvases. The Linux client remembers the last 32 closed IDs and includes them in the list limit. The macOS client uses separate windows and glass effects, and its selection hit testing differs from the Linux client's. The client interprets signed ink coordinates as offsets from the previous position. Drawings with a specified speed take at most five seconds. A scene is limited to 1 MiB and 1,024 shapes, with up to 8,192 points per path.
+- `CaptureBackend`, `InputBackend`, `OverlayBackend`, and the optional `ActivityMonitor` can each be replaced independently. The native adapters and legacy niri mode are listed in [README.md](README.md).
+
+## Local native IPC
+
+`native.ts` launches `native/sdn-native` for a desktop connection. Standard
+input and output carry one JSON object per line. Each request has an integer
+`id`, an `op` and a `generation`. The first `probe` establishes the generation.
+`open` fixes the output and logical and encoded sizes for the connection.
+A new connection uses a new generation. `input` includes the action and the
+ID of a previously sent capture. `cancel` uses the original request ID.
+`release` and `close` can run during encoding or backpressure on the video pipe.
+
+Responses echo `id` and `generation`. An initial unsupported capability can
+include `unsupported` with the failed role. A failed permission request is
+terminal. Unsolicited messages have ID 0, monotonic milliseconds in `at`, and
+a `kind` of `pointer`, `keyboard`, `click`, `lost`, `restored` or `revoked`.
+Physical keyboard codes are never sent over this channel.
+
+A successful `capture` returns on fd 3 alone. Its 32-byte little-endian header
+contains the four ASCII bytes `SDN1`, then three uint32 values for request ID,
+payload length and generation, then two float64 values for monotonic acquisition
+milliseconds and NTP milliseconds. The payload is one Annex B H.264 access unit
+of at most 16 MiB. The worker owns encoding and video writes. The control thread
+rechecks freshness and held state immediately before input and releases owned
+presses on interruption or EOF.
 
 ## Reproducing the checks
 
-Run `bun run typecheck`, `bun run build:ui`, `bun run build:overlay`, and `bun run test:ui` in order. Then run `bun test protocol.test.ts desktop.test.ts history-sync.test.ts session.test.ts` to check the protocol, mock input, and SQLite behavior. Run `bun test loopback.test.ts` where local UDP sockets are available. None of these checks use a live account, a microphone, or actual screen capture.
+See [Verification](README.md#verification) for the regression and isolated display tests.

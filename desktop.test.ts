@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import type { Activity } from "./control";
 import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import { CommandQueue, Desktop, FrameContext, controlLevel, ntpNow,
   type Action, type Backends, type CommandResult } from "./desktop";
@@ -11,7 +12,7 @@ const ready = (id: string, type: string, fields: Fields = {}) =>
 const cancel = (id: string) => ({ op: "cancelled", command_id: id });
 const reviewFields = { action: "Review", at: [32, 12], ms: 5000 };
 
-async function fixture() {
+async function fixture(physical = false) {
   const state = new SessionState();
   state.answer({ session: { id: "local" }, transport: { type: "webrtc", sdp: "local" } });
   state.created({ id: "local", state_revision: 0 }, undefined, 0);
@@ -19,7 +20,13 @@ async function fixture() {
   const actions: Action[] = [], scenes: Scene[] = [];
   const display = { name: "fake", logical: { width: 1920, height: 1080 }, picture: { width: 1280, height: 720 } };
   let releases = 0, seq = 1;
+  let notify: (event?: Activity) => void = () => {};
   const backends: Backends = {
+    activity: physical ? {
+      detection: "physical",
+      async start(_, observer) { notify = observer; },
+      stop() {},
+    } : undefined,
     capture: {
       async open() { return display; }, close() {},
       async capture() { return { nalus: [Buffer.from("frame")], capturedAt: ntpNow(), monotonic: performance.now() }; },
@@ -34,11 +41,65 @@ async function fixture() {
   };
   const desktop = new Desktop(backends);
   const queue = new CommandQueue(state, desktop, () => (id, _, result) => reports.push({ ...result, id }), e => { throw e; });
-  await desktop.open(new AbortController().signal, () => queue.interrupt());
+  await desktop.open(new AbortController().signal, e => queue.interrupt(e));
   const enqueue = (...updates: Fields[]) => queue.enqueue({ batch_seq: seq++, updates });
   const frame = () => desktop.frame(() => {});
-  return { state, queue, desktop, backends, reports, actions, scenes, enqueue, frame, releases: () => releases };
+  return { state, queue, desktop, backends, reports, actions, scenes, enqueue, frame, notify, releases: () => releases };
 }
+
+test("physical input uses acquisition time and cancels a pending drag without cancelling typing", async () => {
+  const f = await fixture(true);
+  const stamp = ntpNow();
+  const frame = (at: number) => f.desktop.frames.sent(f.desktop.frames.generation, stamp + at, stamp + at,
+    performance.now(), { monotonic: at, id: at });
+  frame(99);
+  const stale = f.enqueue({ ...ready("one", "click"), input_video_capture_ntp_ms: stamp + 99 });
+  f.notify({ kind: "pointer", at: 100 });
+  await stale;
+  expect(f.actions).toEqual([]);
+  frame(100);
+  await f.enqueue({ ...ready("two", "click"), input_video_capture_ntp_ms: stamp + 100 });
+  expect(f.actions).toEqual([]);
+  await f.enqueue(ready("three", "press", {key: "k"}));
+  frame(101);
+  await f.enqueue({ ...ready("four", "click"), input_video_capture_ntp_ms: stamp + 101 });
+  expect(f.actions.map(a => a.type)).toEqual(["press", "click"]);
+  Object.assign(f.backends.input, { buttonHeld: true });
+  const pending = f.enqueue(ready("five", "move", {x: 20, y: 60}));
+  f.notify({kind: "pointer", at: 102});
+  await pending;
+  expect(f.actions).toHaveLength(2);
+  expect(f.reports.at(-1)?.code).toBe("stale_context");
+});
+
+test("monitor recovery discards in-flight frames and commands accepted while paused", async () => {
+  const f = await fixture(true);
+  const stamp = ntpNow();
+  await f.frame();
+  const captured = Promise.withResolvers<void>();
+  f.backends.capture.capture = async () => {
+    await captured.promise;
+    return {id: 1, nalus: [Buffer.of(1)], capturedAt: stamp, monotonic: 99};
+  };
+  let sent = 0;
+  const old = f.desktop.frame(() => sent++);
+  f.notify({ kind: "lost", at: 100 });
+  const stale = f.enqueue(ready("one", "press", {key: "k"}));
+  f.notify({ kind: "restored", at: 101 });
+  captured.resolve();
+  await Promise.all([old, stale]);
+  expect(sent).toBe(0);
+  expect(f.actions).toEqual([]);
+  expect(f.releases()).toBeGreaterThan(0);
+  expect(f.desktop.policy.level).toBe(2);
+  // A cached PipeWire frame can be returned again even on a new request.
+  await f.desktop.frame(() => sent++);
+  expect(sent).toBe(0);
+  const next = ntpNow() + 100;
+  f.desktop.frames.sent(f.desktop.frames.generation, next, next, performance.now(), {id: 2, monotonic: 102});
+  await f.enqueue({ ...ready("two", "press", {key: "a"}), input_video_capture_ntp_ms: next });
+  expect(f.actions).toHaveLength(1);
+});
 
 test("desktop backend capabilities and picture-to-logical scaling", async () => {
   const f = await fixture();

@@ -1,17 +1,20 @@
+import { category, ControlPolicy, type Activity } from "./control";
 import { setTimeout as delay } from "node:timers/promises";
 import { CanvasLimitError, Drawings, drawingTypes, number, point, type Point, type Renderer, type Size } from "./drawing";
 import { check, cleanupCommands, contextIndependentCommands, identifier, integer, object,
   SessionState, type Fields } from "./protocol";
 
-export type Display = { name: string; logical: Size; picture: Size };
-export type VideoFrame = { nalus: Buffer[]; capturedAt: number; monotonic: number };
+export type Display = { name: string; logical: Size; picture: Size; x?: number; y?: number; output?: number; seat?: number };
+export type FrameProof = { monotonic: number; id?: number };
+export type VideoFrame = FrameProof & { nalus: Buffer[]; capturedAt: number };
 export interface CaptureBackend {
   open(signal: AbortSignal): Promise<Display>;
   capture(display: Display, signal: AbortSignal): Promise<VideoFrame>;
-  close(): void;
+  close(): void | Promise<void>;
 }
 export interface OverlayBackend extends Renderer {
   readonly confirmation: boolean;
+  move?(p: Point, click?: boolean): void;
   angle(degrees: number): void;
   start(display: Display, signal: AbortSignal): Promise<void>;
   stop(): void;
@@ -30,18 +33,20 @@ export type Action = PointerAction | { type: "scroll"; dx: number; dy: number } 
   { type: "press" | "hold" | "hotkey"; keys: string[] } | { type: "text"; text: string };
 export interface InputBackend {
   readonly isolated: boolean;
+  readonly rendersPointer?: boolean;
   readonly heldModifiers: string[];
   readonly buttonHeld?: boolean;
   // Without a name, include held non-modifier keys too.
   isKeyHeld?(name?: string): boolean;
-  perform(action: Action, display: Display, signal: AbortSignal): Promise<void>;
+  perform(action: Action, display: Display, signal: AbortSignal, frame?: FrameProof): Promise<void>;
   release(): Promise<void>;
 }
 export interface ActivityMonitor {
-  readonly detection: "cursor" | "physical";
-  start(display: Display, interrupt: () => void, signal: AbortSignal): Promise<void>;
+  readonly detection: "cursor" | "physical" | "none";
+  start(display: Display, interrupt: (event?: Activity) => void, signal: AbortSignal): Promise<void>;
   stop(): void;
 }
+export type BackendFactory = (signal: AbortSignal) => Promise<Backends>;
 export interface Backends {
   capture: CaptureBackend;
   input: InputBackend;
@@ -50,7 +55,7 @@ export interface Backends {
 }
 export function controlLevel(backends: Backends): 0 | 1 | 2 | 3 {
   if (backends.input.isolated) return 3;
-  return backends.activity?.detection === "physical" ? 2 : backends.activity ? 1 : 0;
+  return backends.activity?.detection === "physical" ? 2 : backends.activity?.detection === "cursor" ? 1 : 0;
 }
 
 export function commandType(cmd: Fields) {
@@ -70,7 +75,7 @@ function confirmationLabel(value: unknown) {
 
 export const ntpNow = () => Date.now() + 2_208_988_800_000;
 export class FrameContext {
-  private recent: { capture: number; sent: number; at: number }[] = [];
+  private recent: { capture: number; sent: number; at: number; proof?: FrameProof }[] = [];
   private retired?: number;
   private epoch = 0;
   private readonly tolerance = 50;
@@ -87,22 +92,30 @@ export class FrameContext {
     this.epoch++;
   }
   get generation() { return this.epoch; }
-  sent(generation: number, capture: number, sent = ntpNow(), now = performance.now()) {
+  sent(generation: number, capture: number, sent = ntpNow(), now = performance.now(), proof?: FrameProof) {
     if (generation !== this.epoch || capture > sent || sent - capture > this.lifetime) return;
     this.recent = this.recent.filter(frame => now - frame.at <= this.lifetime).slice(-63);
-    this.recent.push({ capture, sent, at: now });
+    this.recent.push({ capture, sent, at: now, proof });
   }
   // The sender's clock is anchored when werift sends RTP. Treat the interval
   // between grabbing and handing off a picture as the possible reference range.
-  current(stamp: unknown, now = performance.now()) {
+  reference(stamp: unknown, now = performance.now()) {
     const latest = this.recent.at(-1);
-    if (!latest || now - latest.at > this.lifetime) return false;
-    if (stamp == null) return this.retired == null;
-    if (typeof stamp !== "number" || !Number.isSafeInteger(stamp) || stamp < 1) return false;
-    if (this.retired != null && stamp <= this.retired) return false;
-    return this.recent.some(frame => now - frame.at <= this.lifetime &&
-      stamp >= frame.capture - this.tolerance && stamp <= frame.sent + this.tolerance);
+    if (!latest || now - latest.at > this.lifetime) return;
+    if (stamp == null) return this.retired == null ? latest : undefined;
+    if (typeof stamp !== "number" || !Number.isSafeInteger(stamp) || stamp < 1) return;
+    if (this.retired != null && stamp <= this.retired) return;
+    let best: typeof latest | undefined, distance = Infinity;
+    for (const frame of this.recent) {
+      const d = Math.max(frame.capture - stamp, stamp - frame.sent, 0);
+      if (now - frame.at <= this.lifetime && d <= this.tolerance && d < distance) {
+        best = frame;
+        distance = d;
+      }
+    }
+    return best;
   }
+  current(stamp: unknown, now = performance.now()) { return !!this.reference(stamp, now); }
 }
 
 function coords(value: unknown, display: Display, previous?: Point): Point {
@@ -165,7 +178,11 @@ export class Desktop {
   private drawings?: Drawings;
   private cursor?: Point;
   private lifetime = new AbortController();
-  constructor(readonly backends: Backends) {}
+  backends!: Backends;
+  policy = new ControlPolicy(0);
+  constructor(private source: Backends | BackendFactory) {
+    if (typeof source !== "function") this.backends = source;
+  }
   get overlay() { return this.backends.overlay; }
   get input() { return this.backends.input; }
   private keyHeld(name?: string) {
@@ -180,9 +197,11 @@ export class Desktop {
       timing: { sleep_mode: "elapsed_credit", client_monotonic: true, client_action_freshness: true },
     };
   }
-  async open(signal: AbortSignal, interrupt: () => void) {
+  async open(signal: AbortSignal, interrupt: (event?: Activity) => void) {
     this.lifetime = new AbortController();
     const lifetime = AbortSignal.any([signal, this.lifetime.signal]);
+    if (typeof this.source === "function") this.backends = await this.source(lifetime);
+    this.policy = new ControlPolicy(controlLevel(this.backends));
     const display = await this.backends.capture.open(lifetime);
     lifetime.throwIfAborted();
     this.display = display;
@@ -190,27 +209,32 @@ export class Desktop {
     await this.overlay.start(display, lifetime);
     lifetime.throwIfAborted();
     this.drawings = new Drawings(this.overlay, display.picture);
-    await this.backends.activity?.start(display, interrupt, lifetime);
+    await this.backends.activity?.start(display, event => {
+      if (lifetime.aborted) return;
+      if (event) this.policy.observe(event);
+      interrupt(event);
+    }, lifetime);
     lifetime.throwIfAborted();
     return display;
   }
   async frame(send: (frame: VideoFrame) => void) {
     const generation = this.frames.generation;
     const display = this.display;
-    if (!display) return;
+    if (!display || this.policy.paused) return;
     const frame = await this.backends.capture.capture(display, this.lifetime.signal);
-    if (display !== this.display || generation !== this.frames.generation) return;
+    if (!this.policy.acceptsFrame(frame.monotonic) || display !== this.display || generation !== this.frames.generation) return;
     check(frame.nalus.length > 0, "No video data");
     send(frame);
-    this.frames.sent(generation, frame.capturedAt);
+    this.frames.sent(generation, frame.capturedAt, ntpNow(), performance.now(), { monotonic: frame.monotonic, id: frame.id });
   }
   stop() {
     this.frames.reset();
     this.lifetime.abort();
-    this.backends.activity?.stop();
-    this.backends.capture.close();
     this.display = this.drawings = undefined;
+    if (!this.backends) return;
+    this.backends.activity?.stop();
     this.overlay.stop();
+    return this.backends.capture.close();
   }
   invalidate() {
     this.frames.invalidate();
@@ -220,6 +244,12 @@ export class Desktop {
   async preview(id: string, update?: Fields) {
     if (!update) return this.drawings?.discard(id);
     if (this.overlay.drawing) await this.drawings?.update(id, update);
+  }
+  allows(type: string, stamp: unknown) {
+    const kind = category(type, this.input.buttonHeld);
+    if (!kind) return true;
+    const ref = this.frames.reference(stamp);
+    return !!ref && this.policy.permits(kind, ref.proof?.monotonic);
   }
   async execute(cmd: Fields, signal: AbortSignal, stamp?: unknown, received = performance.now()): Promise<CommandResult> {
     const type = commandType(cmd);
@@ -269,7 +299,9 @@ export class Desktop {
         if (action.type === "press") check(!this.keyHeld(action.keys[0]), "Key already held");
         if (action.type === "hotkey" && action.keys.length === 1)
           check(!this.keyHeld() && !this.input.buttonHeld, "Cannot invoke a shortcut while holding keys or buttons");
-        await this.input.perform(action, display, signal);
+        if (!this.allows(type, stamp)) return { status: "skipped", code: "stale_context" };
+        if (this.input.rendersPointer !== true && "at" in action && action.at) this.overlay.move?.(action.at, action.type !== "move");
+        await this.input.perform(action, display, signal, this.frames.reference(stamp)?.proof);
         if ("at" in action && action.at && !signal.aborted) this.cursor = action.at;
       }
     }
@@ -300,6 +332,9 @@ export class CommandQueue {
   enqueue(message: Fields, incomplete = false) {
     const updates = this.state.batch(message, incomplete);
     const waiting = this.state.awaitingContext;
+    const blocked = new Set(updates.filter(u => u.op === "ready" && !this.desktop.allows(
+      commandType(object(u.command)), u.input_video_capture_ntp_ms ?? message.input_video_capture_ntp_ms ??
+        this.stamps.get(identifier(u.command_id)))).map(u => u.command_id));
     const received = performance.now();
     const report = this.batchReporter();
     this.queue = this.queue.then(async () => {
@@ -350,7 +385,7 @@ export class CommandQueue {
           } else {
             signal.throwIfAborted();
             if (!allowed) result = { status: "skipped", code: "safety_blocked" };
-            else if ((waiting || this.state.awaitingContext) && !contextIndependentCommands.has(commandType(cmd)))
+            else if ((blocked.has(id) || waiting || this.state.awaitingContext) && !contextIndependentCommands.has(commandType(cmd)))
               result = { status: "skipped", code: "stale_context" };
             else {
               started = true;
@@ -373,7 +408,13 @@ export class CommandQueue {
     }).catch(this.failed);
     return this.queue;
   }
-  interrupt() {
+  interrupt(event?: Activity) {
+    if (event && (event.kind === "pointer" || event.kind === "keyboard" || event.kind === "click")) {
+      const kind = event.kind;
+      this.state.interrupt("stale_context", 0, type =>
+        this.desktop.policy.conflicts(kind, category(type, this.desktop.input.buttonHeld)));
+      return;
+    }
     this.desktop.invalidate();
     this.state.interrupt("stale_context");
     this.queue = this.queue.then(async () => {
@@ -384,7 +425,7 @@ export class CommandQueue {
   }
   clear() {
     this.queue = this.queue.then(async () => {
-      if (this.state.ready) await this.desktop.execute({ type: "annotations.clear" }, new AbortController().signal);
+      if (this.state.ready && this.desktop.overlay.drawing) await this.desktop.execute({ type: "annotations.clear" }, new AbortController().signal);
     }).catch(this.failed);
     return this.queue;
   }

@@ -41,3 +41,6 @@ overlay/skydive-pointer-overlay
 # Local sqlite state
 *.sqlite3
 *.sqlite3-*
+
+native/build/
+native/sdn-native

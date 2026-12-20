@@ -1,0 +1,12 @@
+{
+  "uuid": "sdn-controls@local",
+  "name": "SDN Controls",
+  "description": "Show an interactive desktop control bar, annotations and confirmation prompts during a local sdn-controls session.",
+  "shell-version": [
+    "46",
+    "47",
+    "48",
+    "49",
+    "50"
+  ]
+}

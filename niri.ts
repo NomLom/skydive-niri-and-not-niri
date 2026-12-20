@@ -20,7 +20,7 @@ interface NiriOutput {
 }
 
 // Linux input-event-codes.h keycodes for `ydotool key <code:1> <code:0>`
-const LINUX_KEYCODES: Record<string, number> = {
+export const LINUX_KEYCODES: Record<string, number> = {
   escape: 1, esc: 1,
   "1": 2, "2": 3, "3": 4, "4": 5, "5": 6, "6": 7, "7": 8, "8": 9, "9": 10, "0": 11,
   minus: 12, "-": 12, equal: 13, "=": 13, backspace: 14, tab: 15,
@@ -57,39 +57,19 @@ function detectYdotoolEnv(): NodeJS.ProcessEnv {
   return process.env;
 }
 
-function splitAnnexBNalus(buf: Buffer): Buffer[] {
+export function splitAnnexBNalus(buf: Buffer): Buffer[] {
   const nalus: Buffer[] = [];
   let i = 0;
-  const starts: number[] = [];
-  while (i < buf.length - 3) {
-    if (buf[i] === 0 && buf[i + 1] === 0 && buf[i + 2] === 1) {
-      starts.push(i + 3);
-      i += 3;
-    } else if (
-      i < buf.length - 4 &&
-      buf[i] === 0 &&
-      buf[i + 1] === 0 &&
-      buf[i + 2] === 0 &&
-      buf[i + 3] === 1
-    ) {
-      starts.push(i + 4);
-      i += 4;
-    } else {
-      i++;
-    }
-  }
-  for (let idx = 0; idx < starts.length; idx++) {
-    const start = starts[idx]!;
-    let end = idx + 1 < starts.length ? starts[idx + 1]! : buf.length;
+  let start = -1;
+  // The separator belongs to the next NAL. A payload may itself end in 0x01.
+  while (i + 3 <= buf.length) {
+    if (buf[i] !== 0 || buf[i + 1] !== 0 || buf[i + 2] !== 1) { i++; continue; }
+    let end = i;
     while (end > start && buf[end - 1] === 0) end--;
-    if (end > start && buf[end - 1] === 1) {
-      end--;
-      while (end > start && buf[end - 1] === 0) end--;
-    }
-    if (end > start) {
-      nalus.push(buf.subarray(start, end));
-    }
+    if (start >= 0 && end > start) nalus.push(buf.subarray(start, end));
+    start = i += 3;
   }
+  if (start >= 0 && start < buf.length) nalus.push(buf.subarray(start));
   return nalus;
 }
 
@@ -137,7 +117,8 @@ class NiriCapture implements CaptureBackend {
   close() {}
 }
 
-class WaylandOverlay implements OverlayBackend {
+export class ProcessOverlay implements OverlayBackend {
+  constructor(protected backend: "wayland" | "gnome" | "x11" = "wayland", private legacy = false) {}
   private proc?: ChildProcess;
   private serial = 0;
   private pending = new Map<string, (line?: string) => void>();
@@ -176,12 +157,21 @@ class WaylandOverlay implements OverlayBackend {
     const { width, height } = display.logical;
     this.cursor = { x: Math.round(width / 2), y: Math.round(height / 2) };
     const ui = join(import.meta.dir, "ui", "skydive-ui");
-    const unified = existsSync(ui);
-    const bin = unified ? ui : join(import.meta.dir, "overlay", "skydive-pointer-overlay");
-    if (!existsSync(bin)) return;
-    const proc = this.proc = spawn(bin, [String(width), String(height), ...(unified ? ["--live"] : [])],
-      { stdio: ["pipe", "pipe", "inherit"] });
-    const lost = () => { if (this.proc === proc) this.stop(); };
+    const unified = !this.legacy || existsSync(ui);
+    const bin = this.backend === "gnome" ? "gjs" : unified ? ui : join(import.meta.dir, "overlay", "skydive-pointer-overlay");
+    if (bin !== "gjs" && !existsSync(bin)) {
+      if (this.legacy) return;
+      throw Error("Overlay executable missing. Run bun run build:ui");
+    }
+    const args = [String(width), String(height), ...unified ? ["--live"] : []];
+    if (!this.legacy) args.push("--native", String(display.output ?? 0), String(display.seat ?? 0));
+    if (this.backend === "x11") args.push("--x11", String(display.x ?? 0), String(display.y ?? 0));
+    if (this.backend === "gnome") {
+      args.push(String(display.x ?? 0), String(display.y ?? 0));
+      args.unshift("-m", join(import.meta.dir, "gnome", "bridge.js"));
+    }
+    const proc = this.proc = spawn(bin, args, { stdio: ["pipe", "pipe", "inherit"] });
+    const lost = () => { if (this.proc === proc) { const active = this.drawing; this.stop(); if (active) this.onUiClose?.(); } };
     proc.once("error", lost);
     proc.once("exit", lost);
     proc.stdin.on("error", lost);
@@ -200,6 +190,7 @@ class WaylandOverlay implements OverlayBackend {
       const hello = await this.request("ui_ready", "", 2000, signal);
       this.drawing = !!hello?.startsWith("ui_ready 1 ");
       this.keyboard = hello === "ui_ready 1 1";
+      if (!this.legacy && !this.drawing) { this.stop(); throw Error(this.backend + " overlay failed to initialize"); }
     }
   }
   async render(scene: Scene) {
@@ -263,6 +254,7 @@ class WaylandOverlay implements OverlayBackend {
 
 class NiriInput implements InputBackend {
   readonly isolated = false;
+  readonly rendersPointer = true;
   private held = new Map<number, string>();
   private button?: number;
   get buttonHeld() { return this.button != null; }
@@ -274,7 +266,7 @@ class NiriInput implements InputBackend {
   get heldModifiers() {
     return [...this.held].filter(([code]) => [29, 42, 56, 125].includes(code)).map(([, name]) => name);
   }
-  constructor(private ui: WaylandOverlay, private scale: number) {}
+  constructor(private ui: ProcessOverlay, private scale: number) {}
 
   async release() {
     const release = [];
@@ -361,6 +353,6 @@ class NiriInput implements InputBackend {
 }
 
 export function niriBackends(scale = 0.5): Backends {
-  const overlay = new WaylandOverlay();
+  const overlay = new ProcessOverlay("wayland", true);
   return { capture: new NiriCapture(), overlay, input: new NiriInput(overlay, scale) };
 }

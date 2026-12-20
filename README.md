@@ -1,30 +1,45 @@
-# skydive-niri
+# sdn-controls
 
-Unofficial Linux / Wayland (`niri`) client for OpenAI Skydive (`POST /realtime/sd`), with a native C Wayland overlay UI (`zwlr_layer_shell_v1` + `ext_background_effect_manager_v1` + `zwp_virtual_keyboard_manager_v1` + Cairo/PangoCairo).
+Unofficial Linux client for OpenAI Skydive. Bun handles the session, protocol
+and command queue. A native helper captures a single monitor, encodes H.264,
+sends desktop input and reports local activity. An independent process displays
+the cursor, drawings, task, microphone, review and stop controls.
 
 ## Requirements
 
-- [Bun](https://bun.sh/)
-- `niri`, `grim`, `ffmpeg`, `pw-record`, `pw-play`, `ydotool` (`ydotoold` running)
-- `gcc`, `pkg-config`, `cairo`, `pangocairo`, `json-c` (for building the native Wayland UI)
-- `~/.codex/auth.json` with valid ChatGPT OAuth tokens (`tokens.access_token` / `tokens.account_id`)
+- Linux, Bun, a running Wayland or X11 session, and existing access to Skydive.
+  The client uses the ChatGPT sign-in in `~/.codex/auth.json`.
+- For audio, install `pw-record`, `pw-play` and `ffmpeg`.
+- Build tools include GNU Make, a C11 compiler, pkg-config and wayland-scanner.
+  Install the development files for GLib/GIO, json-c, PipeWire, libei,
+  libdrm, libudev, libsystemd, Wayland, xkbcommon, X11, Xext, Xtst, XRandR,
+  x264, libswscale, libavutil, Cairo and PangoCairo. The helper links all
+  these backends at build time. The protocol XML files are in
+  [native/protocols](native/protocols).
+- The legacy niri adapter additionally uses `niri`, `grim`, `ffmpeg` and
+  `ydotool` with a running ydotoold.
 
 ## Setup & Build
 
 ```bash
 bun install
-bun run build:ui
+bun run build
 ```
+
+`bun run build:native` and `bun run build:ui` rebuild each executable separately.
 
 ## Usage
 
 ```bash
-# Interactive REPL with live microphone + native Wayland UI
+# Interactive REPL with live microphone and automatic backend selection
 bun run start
 
 # Or with explicit options
 bun run skydive-niri.ts --mic --repl
-bun run skydive-niri.ts --effort medium --mic --repl
+bun run skydive-niri.ts --capture pipewire --input notify --repl
+bun run skydive-niri.ts --input multi-seat --overlay wayland --repl
+bun run skydive-niri.ts --activity evdev --repl
+bun run skydive-niri.ts --legacy-niri --repl
 ```
 
 ### REPL Commands
@@ -42,7 +57,8 @@ bun run skydive-niri.ts --effort medium --mic --repl
 ## Session and history behavior
 
 The client opens a negotiated, ordered DataChannel with ID 0. It checks the answer against
-`session.created` before starting desktop capture. Disconnecting cancels queued work,
+`session.created` before transmitting desktop frames. The desktop helper can
+open a local stream earlier to verify access and dimensions. Disconnecting cancels queued work,
 stops media and gives the peer up to one second to acknowledge `session.close`.
 
 The client resumes the last confirmed history for the current account ID. After
@@ -77,29 +93,117 @@ a reduced offer and use a checkpoint when task metadata exceeds the budget.
 
 ## Desktop control
 
-`desktop.ts` separates screen capture, input, the overlay and optional user activity
-detection. `niri.ts` wires up the existing niri, grim, ffmpeg, ydotool and Wayland
-components. The current adapter shares the user's seat and reports Level 0.
-The model cursor is visual. Clicks and drags move the shared pointer.
-There is no independent physical-input monitor in this adapter.
+At startup, each supplied flag is required. If the requested backend is
+missing or incompatible, both single-shot mode and the REPL exit with an
+error. Unspecified roles are selected automatically, including on reconnect.
+The log lines beginning with `[desktop]` show the selection, display and
+control level. A Portal refusal or revocation ends the attempt.
 
-Rebuild the UI with `bun run build:ui` after updating. Its startup handshake enables
-drawing previews, canvases and confirmation prompts. The pointer-only fallback
-cannot render drawings or reviews. `ui/drawing.h` caches a Cairo layer for the
-current scene and uses Pango for labels.
+| Flag | Choices in preference order |
+| --- | --- |
+| `--capture` | `pipewire`, `ext-image-copy`, `wlr-screencopy`, `x11`, `drm` |
+| `--input` | `multi-seat`, `libei`, `notify`, `xtest`, `uinput` |
+| `--activity` | `evdev`, `cursor`, `none` |
+| `--overlay` | `wayland`, `gnome`, `x11` |
 
-See [protocol notes](PROTOCOL.md) for native evidence, limits, and unverified
-interoperability details.
+The selector chooses the highest compatible level before using the table
+order to break ties. DRM is reserved for the last resort or explicit selection.
+Already authorized device access can be selected automatically. Run as the
+desktop user. The program never grants itself device permissions. Stop with
+the bar's close button, Ctrl+C, or `/disconnect` from the REPL.
+
+| Level | Behavior |
+| --- | --- |
+| 3 | A separate Wayland seat has its own pointer and keyboard focus. |
+| 2 | Shared input yields to physical devices on the active logind seat. |
+| 1 | Unexpected movement in PipeWire cursor metadata interrupts input. This cannot detect typing or stationary clicks. |
+| 0 | The pointer and keyboard are shared with no automatic activity detection. Keep the stop control accessible. |
+
+For Level 3 provision a separate **empty** seat first. For example, Sway can
+use `seat seat0 fallback true` and `seat sdn-ai fallback false`. The helper
+checks that the human seat retains both capabilities and that attaching its
+two virtual devices gives the empty seat both capabilities. Set
+`SDN_AI_SEAT` to select another reserved seat name. Verify independent
+focus on your compositor before relying on it. Applications may share
+state even when their input seats are separate.
+
+Level 2 keeps only the event category, monotonic time and held state for
+activity reporting. It excludes virtual input nodes. Movement blocks clicks
+and drags, typing also blocks keyboard actions, and physical clicks, drags
+and scrolling block all input. There is no extra delay. Each affected action
+needs a frame captured strictly after the latest relevant event, with the
+relevant buttons and keys released. Monitoring loss pauses control and
+discards outstanding work. Resuming requires the same level and a new frame.
+Disconnect, permission loss and an ambiguous output change end the session.
+
+### Display and backend limits
+
+- Select one monitor in the Portal. RemoteDesktop and ScreenCast share the
+  session. The helper tries ConnectToEIS first. Automatic selection can use
+  Notify when the method is unsupported. An explicit `--input libei` requires
+  EIS. PipeWire currently needs mappable, packed 32-bit RGB/BGR buffers
+  with a recent monotonic presentation timestamp. DMA-BUF-only streams and
+  relative timestamps are unsupported.
+- Set `SDN_OUTPUT` to an output name for direct Wayland or native X11 capture.
+  It also checks the monitor selected in the Portal when set. Direct Wayland
+  copy uses shared memory and requires a normal output transform. X11 uses
+  XShm with an XGetImage fallback. XWayland is eligible for overlay only.
+- Direct evdev, uinput and DRM access require an active unlocked local session.
+  uinput needs a single mapped screen on seat0. DRM requires one active CRTC
+  and a readable linear XRGB/ARGB primary plane with no other content planes.
+  Hardware cursors are omitted. Do not elevate the client to enable these paths.
+- The dedicated keyboard supports Unicode. libei can send UTF-8 when built
+  with libei 1.6+ and the peer offers a text device. Other native paths map
+  printable US keyboard characters, tab and newline. Unrepresentable text
+  fails before sending a partial string.
+- `--legacy-niri` selects the previous Level 0 adapter. It accepts
+  `--mouse-scale` and cannot be combined with backend flags.
+
+### Overlay setup
+
+Layer Shell v4 is detected through the Wayland registry, including on KDE.
+On GNOME, install the included Shell extension and GJS. Copy
+`gnome/extension.js` and `gnome/metadata.json` into
+`~/.local/share/gnome-shell/extensions/sdn-controls@local/`, then sign
+out and back in if needed and run `gnome-extensions enable sdn-controls@local`.
+The extension exports a session bus service only while enabled. The local
+bridge stays in this repository. Without Layer Shell or the extension, the
+X11 UI needs an ARGB visual and X Shape input regions. XWayland stacking
+and scaling depend on the compositor. Check that the control bar and
+review prompt are visible on the shared monitor.
+
+See [protocol notes](PROTOCOL.md) for frame matching and IPC.
 
 ## Verification
 
 ```bash
+bun run build
 bun run typecheck
 bun run test:ui
-bun test protocol.test.ts desktop.test.ts history-sync.test.ts session.test.ts
-bun test loopback.test.ts
+bun test
+bun run test:x11
+bun run test:wayland
+bun run test:xwayland
+bun run test:portal
 ```
 
-The last test uses two local WebRTC peers bound to IPv4 loopback with public STUN
-disabled. It requires local UDP sockets. The tests do not use desktop capture,
-microphone input, account credentials or remote services.
+Bun tests include mock IPC and two local WebRTC peers. They require local
+sockets. The integration suites use disposable displays or generated pixels,
+without a live account, microphone or interaction with the user's desktop.
+
+- `test:x11` needs Xvfb and xdotool. It checks actual H.264 and XTEST,
+  missing explicit options, overlay reviews, and the MIT-SHM-disabled path.
+- `test:wayland` needs Sway, swaymsg and GTK 3 development files. Two GTK
+  windows and simulated seats check pointer and keyboard isolation, Unicode,
+  Layer Shell, both direct capture protocols and a second monitor at 2×.
+- `test:xwayland` adds XWayland to the Sway fixture. It checks the X11
+  overlay over GTK windows, including click-through and rejection of XTEST
+  and X11 capture in the Wayland session.
+- `test:portal` needs Python with PyGObject, dbus-daemon, PipeWire, pw-cli and
+  pw-link and libeis development files. A private mock Portal, synthetic
+  PipeWire source and libeis test server exercise cancellation, EIS region
+  mapping, device pause and resume, Notify fallback, cursor takeover and
+  revocation.
+
+The isolated tests do not cover a production Portal or EIS server, physical evdev or uinput,
+DRM hardware, KDE, GNOME Shell, stacking on other compositors or a live Skydive connection.

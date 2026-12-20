@@ -6,8 +6,14 @@
   "private": true,
   "scripts": {
     "start": "bun run skydive-niri.ts --mic --repl",
-    "build:ui": "gcc -O3 -Wall -o ui/skydive-ui ui/skydive-ui.c overlay/pointer_sprite.c $(pkg-config --cflags --libs pangocairo cairo json-c) -lm",
+    "build": "bun run build:native && bun run build:ui",
+    "build:native": "make -C native -j4",
+    "build:ui": "gcc -O3 -Wall -o ui/skydive-ui ui/skydive-ui.c overlay/pointer_sprite.c $(pkg-config --cflags --libs pangocairo cairo json-c x11 xext) -lm",
     "build:overlay": "gcc -O2 -Wall -o overlay/skydive-pointer-overlay overlay/skydive-pointer-overlay.c overlay/pointer_sprite.c -lm",
+    "test:x11": "bun testing/x11.ts && bun testing/x11.ts --no-shm",
+    "test:wayland": "bash testing/wayland.sh && bash testing/wayland.sh scaled",
+    "test:xwayland": "bash testing/wayland.sh xwayland",
+    "test:portal": "bash testing/portal.sh",
     "test:ui": "gcc -O2 -Wall -Wextra -o ui/drawing.test ui/drawing.test.c $(pkg-config --cflags --libs pangocairo cairo json-c) -lm && ./ui/drawing.test",
     "typecheck": "bun x tsc --noEmit"
   },

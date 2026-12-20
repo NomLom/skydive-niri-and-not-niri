@@ -249,11 +249,12 @@ export class SessionState {
   signal(id: string) { return this.pending.get(id)?.controller.signal; }
   previewBlocked(id: string) { return this.pending.get(id)?.blockedByReview; }
   finish(id: string) { this.pending.delete(id); }
-  interrupt(reason: string, fromReady = 0) {
+  interrupt(reason: string, fromReady = 0, matches?: (type: string) => boolean) {
     // A safety denial prevented the prompt from opening. Independent ready
     // commands still check for denials since their first update arrived.
     const exempt = reason === "safety_blocked" ? contextIndependentCommands : cleanupCommands;
     for (const entry of this.pending.values()) {
+      if (matches && !matches(entry.type)) continue;
       if (entry.readyOrder != null && entry.readyOrder < fromReady) continue;
       // A preview can omit or change its type. Suppress it now and apply
       // the review block to the final command when it becomes ready.
