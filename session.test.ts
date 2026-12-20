@@ -308,9 +308,63 @@ test("queued activation and stop share a selection without replacing a newer act
   const pending = f.commands({ type: "computer.task.activate", task_id: f.first.id }, { type: "computer.stop" });
   const active = { ...f.second, id: 73, title: "new selection" };
   f.update({ delete_task_ids: [f.second.id], upsert_tasks: [active] });
+  const turn = f.session.waitTurn(1);
   await pending;
   expect(f.tasks()).toEqual([["two", "active"], ["one", "done"]]);
   expect(f.title()).toBe("new selection");
+  await f.commands({ type: "computer.finish" });
+  expect(await turn).toBe("finish");
+  expect(f.errors).toEqual([]);
+});
+
+test("a queued activation survives removal of the previous task", async () => {
+  const f = await taskFixture();
+  const activate = f.commands({ type: "computer.task.activate", task_id: f.first.id });
+  f.update({ delete_task_ids: [f.second.id] });
+  expect(f.title()).toBeNull();
+  await activate;
+  expect(f.title()).toBe("one");
+  await f.commands({ type: "computer.stop" });
+  expect(f.tasks()).toEqual([["two", "active"], ["one", "done"]]);
+  expect(f.errors).toEqual([]);
+});
+
+for (const change of ["deleted", "done"]) {
+  test(`a later stop follows a pending activation when the previous task is ${change}`, async () => {
+    const f = await taskFixture();
+    const activate = f.commands({ type: "computer.task.activate", task_id: f.first.id });
+    f.update(change === "deleted" ? { delete_task_ids: [f.second.id] }
+      : { upsert_tasks: [{ ...f.second, state: "done" }] });
+    const stop = f.commands({ type: "computer.stop" });
+    await Promise.all([activate, stop]);
+    expect(f.tasks()).toEqual([["two", "active"], ["one", "done"]]);
+    expect(f.title()).toBeNull();
+    expect(f.errors).toEqual([]);
+  });
+}
+
+test("deleting a task while its stop waits still ends the turn", async () => {
+  const f = await taskFixture();
+  const turn = f.session.waitTurn(1);
+  const stop = f.commands({ type: "computer.stop" });
+  f.update({ delete_task_ids: [f.second.id] });
+  expect(f.title()).toBeNull();
+  await stop;
+  expect(await turn).toBe("stop");
+  expect(f.tasks()).toEqual([["two", "done"], ["one", "active"]]);
+  expect(f.errors).toEqual([]);
+});
+
+test("reusing a deleted task ID cannot revive a pending activation", async () => {
+  const f = await taskFixture();
+  const activate = f.commands({ type: "computer.task.activate", task_id: f.first.id });
+  f.update({ delete_task_ids: [f.first.id] });
+  f.update({ upsert_tasks: [f.first] });
+  await activate;
+  f.addItem();
+  expect(f.title()).toBeNull();
+  await f.commands({ type: "computer.stop" });
+  expect(f.tasks()).toEqual([["two", "active"], ["one", "active"]]);
   expect(f.errors).toEqual([]);
 });
 

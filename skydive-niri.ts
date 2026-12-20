@@ -507,10 +507,16 @@ class MicStreamer {
   }
 }
 
-type TaskSelection = { local: number | null; remote?: Fields };
+type RemoteTask = { row: Fields; sinceRevision: number };
+type TaskSnapshot = ReadonlyMap<unknown, RemoteTask>;
+type TaskSelection = { local: number | null; remote?: RemoteTask };
 
-function matchingTask(selected: Fields, tasks: readonly Fields[]) {
-  return tasks.find(t => t.id === selected.id && t.state === selected.state && t.submission_id === selected.submission_id);
+// A turn's commands share a selection in execution order. A removal only
+// hides it from snapshots taken after the edit, including the live overlay.
+function selectionAt(turn: TaskSelection, tasks: TaskSnapshot): TaskSelection {
+  if (!turn.remote) return turn;
+  const remote = tasks.get(turn.remote.row.id);
+  return remote?.sinceRevision === turn.remote.sinceRevision ? { remote, local: turn.local } : { local: null };
 }
 
 export class SkydiveSession {
@@ -523,7 +529,9 @@ export class SkydiveSession {
   private micStreamer = new MicStreamer();
   readonly history: HistoryStore;
   private sessionId = "unknown";
-  private selection: TaskSelection = { local: null };
+  private turn: TaskSelection = { local: null };
+  private tasks: TaskSnapshot = new Map();
+  private get selection() { return selectionAt(this.turn, this.tasks); }
   private state = new SessionState();
   private opening?: AbortController;
   private closing?: Promise<void>;
@@ -847,33 +855,39 @@ export class SkydiveSession {
   private send(message: Message) { this.write(encode(message)); }
 
   private updateTask(sync: HistorySync, previous?: readonly Fields[]) {
-    const active = sync.tasks.find(task => task.state === "active");
+    const { tasks: rows, revision } = sync;
+    if (previous?.length === rows.length && previous.every((row, i) => row === rows[i])) return;
+    const shown = this.selection.remote?.row;
+    const tasks = new Map<unknown, RemoteTask>();
+    for (const row of rows) {
+      const old = this.tasks.get(row.id);
+      // Title edits keep the mapping. Reusing an ID after deletion, a state
+      // change or reassignment must not revive an earlier activation.
+      const same = old && old.row.state === row.state && old.row.submission_id === row.submission_id;
+      tasks.set(row.id, old?.row === row ? old : { row, sinceRevision: same ? old.sinceRevision : revision });
+    }
+    this.tasks = tasks;
+    const active = rows.find(task => task.state === "active");
     const prior = previous?.find(task => task.state === "active");
     if (!previous || (active && (active.id !== prior?.id || active.submission_id !== prior?.submission_id))) {
-      this.selectTask(active);
-      return;
+      this.selectTask(active && tasks.get(active.id));
+    } else if (shown !== this.selection.remote?.row) {
+      this.refreshTask();
     }
-    // Commands and new input can move the selection ahead of the snapshot.
-    // Without a new activation, follow edits to the selected row only.
-    if (this.selection.remote && !sync.tasks.includes(this.selection.remote)) this.refreshTask();
   }
 
-  private selectTask(remote?: Fields, local = this.history.localTask(remote?.submission_id), selection?: TaskSelection) {
-    if (!selection) this.selection = { remote, local };
+  private selectTask(remote?: RemoteTask, local = this.history.localTask(remote?.row.submission_id), turn?: TaskSelection) {
+    if (!turn) this.turn = { remote, local };
     else {
-      selection.remote = remote;
-      selection.local = local;
-      if (selection !== this.selection) return;
+      turn.remote = remote;
+      turn.local = local;
+      if (turn !== this.turn) return;
     }
     this.refreshTask();
   }
 
   private refreshTask() {
-    // A queued activation can finish after a rename, removal or reassignment.
-    const selected = this.selection.remote;
-    const remote = selected && matchingTask(selected, this.sync?.tasks ?? []);
-    if (selected && !remote) this.selection = { local: null };
-    else this.selection.remote = remote;
+    const remote = this.selection.remote?.row;
     this.desktop.overlay.setTask(remote ? String(remote.title ?? remote.request ?? "") : null);
   }
 
@@ -925,25 +939,16 @@ export class SkydiveSession {
   }
 
   private batchReporter() {
-    // Keep the immutable task rows as of receipt. Earlier commands can still
-    // change the shared selection before this batch starts reporting.
-    const selection = this.selection, initial = selection.remote, tasks = this.sync?.tasks ?? [];
-    let first = true;
-    return (id: string, command: Fields, result: CommandResult) => {
-      if (first && selection.remote && selection.remote !== initial && !matchingTask(selection.remote, tasks)) {
-        selection.remote = undefined;
-        selection.local = null;
-      }
-      first = false;
-      this.report(id, command, result, selection, tasks);
-    };
+    const turn = this.turn, tasks = this.tasks;
+    return (id: string, command: Fields, result: CommandResult) => this.report(id, command, result, turn, tasks);
   }
 
-  private report(id: string, command: Fields, result: CommandResult, selection: TaskSelection, tasks: readonly Fields[]) {
+  private report(id: string, command: Fields, result: CommandResult, turn: TaskSelection, tasks: TaskSnapshot) {
+    const selection = selectionAt(turn, tasks);
     const type = commandType(command);
     const targeted = ["task.activate", "task.dismiss", "task.finish"].includes(type);
-    const remote = targeted ? tasks.find(t => t.id === command.task_id) : undefined;
-    const task = targeted ? this.history.localTask(remote?.submission_id) : selection.local;
+    const remote = targeted ? tasks.get(command.task_id) : undefined;
+    const task = targeted ? this.history.localTask(remote?.row.submission_id) : selection.local;
     this.history.append(this.sessionId, "command", command, task);
     this.history.append(this.sessionId, "command_result", { command_id: id, ...result }, task);
     if (result.status === "failed") this.send(event("client.error", {
@@ -960,12 +965,12 @@ export class SkydiveSession {
     if (type === "task.activate") {
       if (!remote) return;
       if (task != null) this.history.activateTask(task);
-      this.selectTask(remote, task, selection);
+      this.selectTask(remote, task, turn);
     } else if (targeted || type === "finish" || type === "stop") {
       if (task != null) this.history.finishTask(task, type === "task.dismiss" ? "dismissed" : "done");
-      if (targeted && command.task_id !== selection.remote?.id && (task == null || task !== selection.local)) return;
-      this.selectTask(undefined, null, selection);
-      if (selection === this.selection) this.onTurnEnd?.(type);
+      if (targeted && command.task_id !== selection.remote?.row.id && (task == null || task !== selection.local)) return;
+      this.selectTask(undefined, null, turn);
+      if (turn === this.turn) this.onTurnEnd?.(type);
     }
   }
 
@@ -1079,7 +1084,8 @@ export class SkydiveSession {
     this.audioPayloadType = undefined;
     const commands = this.commands;
     this.commands = undefined;
-    this.selection = { local: null };
+    this.turn = { local: null };
+    this.tasks = new Map();
     clearTimeout(this.historyTimer);
     this.sync = undefined;
     this.opening?.abort();
