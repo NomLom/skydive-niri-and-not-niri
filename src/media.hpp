@@ -20,13 +20,13 @@ struct Audio {
   Audio(const Audio &) = delete;
   Audio &operator=(const Audio &) = delete;
   GstElement *mic{}, *sink{}, *play{}, *source{};
-  string target, file;
+  string inputFactory = "pipewiresrc", target;
   unsigned packets{}, peak{};
   double last{}, retry{};
   bool enabled = false;
   uint32_t ts = g_random_int();
   ~Audio();
-  void start(string name, string path = {});
+  void start(string name);
   void stop();
   void receive(const rtc::binary &data, int pt);
   void tick(rtc::Track &track);

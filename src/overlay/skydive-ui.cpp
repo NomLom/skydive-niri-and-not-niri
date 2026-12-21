@@ -107,7 +107,7 @@ struct View {
     guint animation{};
     UiPhase phase = STATE_LISTENING;
     double phase_t{};
-    bool mic_on = true;
+    bool mic_on{};
     string task_title, confirm_action;
     double confirm_x{}, confirm_y{}, confirm_rem{}, confirm_total = 5;
     double ax{}, ay{}, avx{}, avy{}, atx{}, aty{};
@@ -769,6 +769,7 @@ static bool open_window(Geometry g) {
     view.width = g.width;
     view.height = g.height;
     view.live = !g.demo;
+    view.mic_on = g.demo;
     view.x11 = g.x11;
     auto window = view.window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     g_signal_connect(window, "destroy", G_CALLBACK(destroyed), nullptr);

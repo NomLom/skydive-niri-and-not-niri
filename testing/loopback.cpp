@@ -1,9 +1,7 @@
 #include "media.hpp"
 #include "protocol.hpp"
 #include <gtest/gtest.h>
-#include <fstream>
 #include <future>
-#include <filesystem>
 
 static void waitUntil(std::function<bool()> done) {
   auto end = now_ms() + 5000;
@@ -63,12 +61,8 @@ TEST(Media, LocalPeer) {
   auto result = future.get();
   ASSERT_GE(result.size(), 4095u);
   EXPECT_EQ(result.back(), std::byte{42});
-  g_autofree char *file = nullptr;
-  auto fd = g_file_open_tmp("skydive-XXXXXX", &file, nullptr);
-  ASSERT_GE(fd, 0);
-  close(fd);
-  std::ofstream(file, std::ios::binary) << string(48000, 0);
-  client.sound.start("", file);
+  client.sound.inputFactory = "audiotestsrc";
+  client.sound.start("");
   auto packet = audio.get_future();
   waitUntil([&] {
     client.sound.tick(*client.audio);
@@ -76,7 +70,6 @@ TEST(Media, LocalPeer) {
   });
   EXPECT_GT(packet.get(), 0);
   client.sound.stop();
-  std::filesystem::remove(file);
   Database db(":memory:");
   History history(db, "test");
   Controls control;

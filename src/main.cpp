@@ -4,9 +4,10 @@
 #include <readline/readline.h>
 #include <readline/history.h>
 #include <sys/stat.h>
+#include <utility>
 struct Settings {
   Options options;
-  string effort = "xlow", target, file, prompt;
+  string effort = "xlow", target, prompt;
   bool mic{}, fresh{}, diagnostic{}, repl{}, demo{};
   double timeout = 25;
 };
@@ -35,17 +36,20 @@ static Settings parse(int argc, char **argv) {
       else if (arg == "--mic-target") {
         s.target = value();
         s.mic = true;
-      } else if (arg == "--audio-file")
-        s.file = value();
-      else if (arg == "--timeout") {
+      } else if (arg == "--timeout") {
         s.timeout = std::stod(value());
         check(std::isfinite(s.timeout) && s.timeout > 0);
       } else if (arg == "--effort")
         s.effort = value();
       else if (arg == "--help") {
         std::cout << "skydive-niri [--mic] [--mic-target NAME] [--repl] [--new] [--effort LEVEL]\n"
-                     "             [--timeout SECONDS] [--audio-file PCM] [--check-session] "
-                     "[--overlay-demo] [--] [PROMPT]\n";
+                     "             [--timeout SECONDS] [--check-session] [--overlay-demo] [--] [PROMPT]\n"
+                     "  By default, open the overlay and connect immediately with the microphone off.\n"
+                     "  Screen sharing starts once connected.\n"
+                     "  PROMPT             Send one prompt and exit after the reply or timeout.\n"
+                     "  --repl             Start the terminal REPL. Mic flags connect immediately.\n"
+                     "  --mic              Connect with the microphone on.\n"
+                     "  --mic-target NAME  Enable the microphone using the specified source.\n";
         for (auto &[role, names] : choices) {
           std::cout << "  --" << role;
           for (auto &n : names)
@@ -249,11 +253,10 @@ struct Connection {
         mic = *on;
     std::erase_if(controls->ui.events, [](auto &event) { return std::holds_alternative<bool>(event); });
     if (mic)
-      microphone(true, settings.file);
+      microphone(true);
   }
-  void microphone(bool enable, string file = {}) {
+  void microphone(bool enable) {
     if (enable && peer.opus < 0) {
-      check(file.empty(), "Opus unavailable");
       std::cerr << "[mic] Opus unavailable\n";
       enable = false;
     }
@@ -261,9 +264,9 @@ struct Connection {
       protocol->invalidate();
     if (peer.sound.enabled)
       peer.send({encode(Object{{"type", "audio_clear"}})});
-    if (enable) {
-      peer.sound.start(settings.target, file);
-    } else
+    if (enable)
+      peer.sound.start(settings.target);
+    else
       peer.sound.stop();
     controls->ui.microphone(enable);
   }
@@ -386,12 +389,16 @@ static int run(Settings s) {
       }
     }
   };
-  if (!s.file.empty() || (!s.repl && !s.prompt.empty())) {
-    connect(s.mic || !s.file.empty());
-    if (s.file.empty())
+  if (!s.repl) {
+    connect(s.mic);
+    if (s.prompt.empty()) {
+      while (client->tick()) {
+      }
+    } else {
       client->protocol->submit(s.prompt);
-    auto end = now_ms() + s.timeout * 1000;
-    while (now_ms() < end && !client->protocol->finished && client->tick()) {
+      auto end = now_ms() + s.timeout * 1000;
+      while (now_ms() < end && !client->protocol->finished && client->tick()) {
+      }
     }
     return 0;
   }
@@ -401,8 +408,11 @@ static int run(Settings s) {
   struct Cleanup {
     ~Cleanup() { rl_callback_handler_remove(); }
   } cleanup;
+  bool startMic = s.mic;
   while (!interrupted && !eof) {
     try {
+      if (std::exchange(startMic, false))
+        connect(true);
       if (client && !client->tick())
         client.reset();
       pollfd fd{0, POLLIN, 0};

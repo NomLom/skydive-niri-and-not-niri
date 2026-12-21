@@ -262,7 +262,7 @@ static void wayland() {
           c.ui.poll();
           return !c.ui.events.empty();
         });
-        check(std::holds_alternative<bool>(c.ui.events.front()));
+        check(std::get<bool>(c.ui.events.front()), "The first mic click should enable the microphone");
       }
       c.ui.render(c.drawings.scene(), pump);
       check(c.ui.confirm(200, 200, 300, "Continue", pump) == "elapsed");

@@ -89,24 +89,19 @@ void Audio::stop() {
   retry = 0;
   halt(mic, sink);
 }
-void Audio::start(string name, string path) {
+void Audio::start(string name) {
   stop();
-  target = name;
-  file = path;
-  string input = "pipewiresrc name=input ! audioconvert ! audioresample";
-  if (!file.empty())
-    input = "filesrc name=input ! rawaudioparse format=pcm pcm-format=s16le sample-rate=48000 "
-            "num-channels=2 ! concat name=mix audiotestsrc wave=silence ! "
-            "audio/x-raw,format=S16LE,rate=48000,channels=2 ! mix. mix. ! identity single-segment=true";
-  mic = pipeline(
-      input + " ! audio/x-raw,format=S16LE,rate=48000,channels=2 ! level interval=100000000 ! opusenc "
-              "bitrate=32000 audio-type=voice frame-size=20 ! appsink name=out sync=true max-buffers=10");
-  auto src = gst_bin_get_by_name(GST_BIN(mic), "input");
-  if (!file.empty())
-    g_object_set(src, "location", file.c_str(), nullptr);
-  else if (!target.empty())
+  target = std::move(name);
+  mic =
+      pipeline(inputFactory + " name=input ! audioconvert ! audioresample ! "
+                              "audio/x-raw,format=S16LE,rate=48000,channels=2 ! level interval=100000000 ! "
+                              "opusenc bitrate=32000 audio-type=voice frame-size=20 ! "
+                              "appsink name=out sync=true max-buffers=10");
+  if (!target.empty()) {
+    auto src = gst_bin_get_by_name(GST_BIN(mic), "input");
     g_object_set(src, "target-object", target.c_str(), nullptr);
-  gst_object_unref(src);
+    gst_object_unref(src);
+  }
   sink = gst_bin_get_by_name(GST_BIN(mic), "out");
   check(gst_element_set_state(mic, GST_STATE_PLAYING) != GST_STATE_CHANGE_FAILURE,
         "Microphone unavailable");
@@ -163,7 +158,6 @@ void Audio::tick(rtc::Track &track) {
     gst_message_unref(m);
   }
   if (error || now_ms() - last > 4000) {
-    check(file.empty(), "Audio file failed");
     halt(mic, sink);
     retry = now_ms() + 500;
     return;

@@ -18,8 +18,7 @@ worker waits for a reply. GNOME Shell can also host the controls.
   libsystemd, Wayland, xkbcommon, X11, Xext, Xtst, XRandR, x264, libswscale
   and libavutil.
 - For live audio, install the GStreamer PipeWire, Opus, level, RTP and
-  rtpmanager plugins. File input also uses rawaudioparse. The optional
-  `/mic-list` command uses `pactl`.
+  rtpmanager plugins. The optional `/mic-list` command uses `pactl`.
 - Tests require GoogleTest, Fontconfig and libeis development files. Pass
   `-DBUILD_TESTING=OFF` to CMake for an application-only build.
 - The native overlay also needs GTK 3.24 with the Wayland and X11 backends
@@ -59,8 +58,14 @@ the catalogs and English coverage.
 ## Usage
 
 ```bash
-# Interactive REPL with live microphone and automatic backend selection
-./build/skydive-niri --mic --repl
+# Open the overlay and connect
+./build/skydive-niri
+./build/skydive-niri --mic
+./build/skydive-niri --mic-target NAME
+
+# Use the terminal REPL
+./build/skydive-niri --repl
+./build/skydive-niri --repl --mic --effort medium
 
 # Or with explicit options
 ./build/skydive-niri --timeout 25 "Describe the active window"
@@ -69,9 +74,21 @@ the catalogs and English coverage.
 ./build/skydive-niri --activity evdev --repl
 ```
 
-See [REPL commands](../README.md#repl-commands) for the interactive controls.
+With no prompt or `--repl`, the client opens the overlay immediately and
+starts sharing the selected screen once connected. Type in the overlay and
+press Enter to send. It stays open across turns until you close it, press
+Ctrl+C or the session ends. The microphone starts off. Use `--mic` for the
+default microphone or `--mic-target NAME` for a specific PipeWire source.
 
-`--audio-file` takes signed 16-bit little-endian stereo PCM at 48 kHz.
+`--repl` enables [terminal commands](../README.md#repl-commands). The first
+prompt or `/mic` opens the overlay and connects. Either microphone flag starts
+the connection immediately. After `/disconnect` or `/new`, the REPL waits for
+another prompt or `/mic`.
+
+Passing a prompt without `--repl` runs a single turn. The client exits after
+the reply or after `--timeout` seconds (default 25). This timeout only applies
+to single turns.
+
 `--check-session` contacts the service with the current sign-in to verify
 session creation and close it without opening the desktop or microphone.
 
@@ -116,7 +133,7 @@ a reduced offer and use a checkpoint when task metadata exceeds the budget.
 
 The client automatically selects a backend for each role, including on
 reconnect. If you specify a backend and it is unavailable or incompatible,
-the client exits with an error in both single-shot mode and the REPL.
+the client exits with an error in all session modes.
 The log lines beginning with `[desktop]` show the selection, display and
 control level. A Portal refusal or revocation ends the attempt.
 
@@ -221,7 +238,7 @@ ctest --test-dir build -LE integration --output-on-failure
 ctest --test-dir build -L integration --output-on-failure
 ```
 
-The first group covers protocol state, task selection, history, desktop
+The first group covers CLI startup, protocol state, task selection, history, desktop
 commands, drawing and translations. Integration tests require local sockets
 and use disposable displays or generated media. They run without a live
 account, microphone or interaction with the user's desktop.

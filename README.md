@@ -16,17 +16,18 @@ cmake --build build
 ## Usage
 
 ```sh
-# Interactive REPL with microphone
-./build/skydive-niri --mic --repl
+# Start with the microphone on
+./build/skydive-niri --mic
 
-# Text only
+# Use the terminal REPL with the microphone off
 ./build/skydive-niri --repl
 
-# Microphone with explicit reasoning effort
-./build/skydive-niri --effort medium --mic --repl
+# Send one prompt and exit
+./build/skydive-niri "Describe the active window"
 ```
 
-Type a prompt to connect and send it. Press Ctrl+C to quit.
+By default the client opens the overlay and connects immediately. Screen
+sharing starts once the session is ready.
 
 ### REPL Commands
 
