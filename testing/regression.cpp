@@ -1,0 +1,853 @@
+#include "protocol.hpp"
+#include <gtest/gtest.h>
+#include <fstream>
+#include <sstream>
+#include <zlib.h>
+namespace {
+Array load(string name) {
+  std::ifstream file("testing/" + name + ".json");
+  std::ostringstream s;
+  s << file.rdbuf();
+  return js::parse(s.str()).as_array();
+}
+Object edit(int revision = 0) {
+  return {{"update_id", "update" + std::to_string(revision)},
+          {"base_revision", revision},
+          {"next_task_id", 100},
+          {"upsert_files", Array{}},
+          {"upsert_tasks", Array{}},
+          {"delete_task_ids", Array{}},
+          {"delete_file_ids", Array{}}};
+}
+Object item(string id = "session1/window0/item000001") {
+  return {{"id", id},     {"kind", "command"},          {"revision", 1},         {"task_ids", Array{}},
+          {"created", 1}, {"expires_at", 4000000000LL}, {"ciphertext", "opaque"}};
+}
+Object task() {
+  return {{"id", 1},           {"title", "first"}, {"request", "One"}, {"source", "typed"},
+          {"state", "active"}, {"hidden", false},  {"created", 1}};
+}
+Object fileRow() {
+  return {{"id", "f"},
+          {"revision", 1},
+          {"ciphertext", "bytes"},
+          {"referenced_task_ids", Array{}},
+          {"referenced_item_ids", Array{"session1/window0/item000001"}}};
+}
+Object attachment() {
+  auto i = item();
+  i["kind"] = "observation";
+  i["attachments"] = Array{Object{{"id", sha("abc")}, {"media_type", "image/jpeg"}, {"byte_count", 3}}};
+  auto u = edit();
+  u["upsert_items"] = Array{i};
+  u["upsert_files"] = Array{fileRow()};
+  return u;
+}
+Object requestBlob() {
+  return {
+      {"type", "memory.attachment.request"}, {"attachment_id", sha("abc")}, {"transfer_id", "transfer"}};
+}
+Object chunk(const Object &request, string bytes = "YWJj") {
+  return {{"type", "memory.attachment.chunk"},
+          {"attachment_id", sha("abc")},
+          {"transfer_id", request.at("transfer_id")},
+          {"index", 0},
+          {"count", 1},
+          {"data", bytes}};
+}
+Object handle(History &h, Object m) {
+  Object response;
+  for (auto &&packet : h.handle(m))
+    response = js::parse(packet.data).as_object();
+  return response;
+}
+Object apply(History &h, Object u) {
+  return handle(h, {{"type", "memory.update"}, {"update", u}});
+}
+struct Scenario : testing::TestWithParam<Json> {};
+struct DrawingCase : Scenario {};
+TEST_P(DrawingCase, Scene) {
+  auto &example = GetParam();
+  SCOPED_TRACE(field(example, "title"));
+  Drawings d{int(integer(example.at("w"))), int(integer(example.at("h")))};
+  for (auto &step : example.at("ops").as_array()) {
+    SCOPED_TRACE(js::serialize(step));
+    auto next = d;
+    if (step.at(2) == "disconnected") {
+      Controls c;
+      c.drawings = d;
+      c.frames.sent(0, ntp_ms(), now_ms());
+      EXPECT_ANY_THROW(c.execute(str(step.at(0)), step.at(1).as_object(), nil, now_ms(), [] {}));
+      EXPECT_EQ(c.drawings.shapes, d.shapes);
+      continue;
+    }
+    auto run = [&] {
+      auto output = next.edit(str(step.at(0)), step.at(1).as_object());
+      next.scene();
+      return output;
+    };
+    if (step.at(2) == false) {
+      EXPECT_ANY_THROW(run());
+    } else {
+      EXPECT_EQ(run(), step.at(2));
+      d = std::move(next);
+    }
+  }
+  EXPECT_EQ(canonical(d.shapes), canonical(example.at("shapes")));
+}
+INSTANTIATE_TEST_SUITE_P(Compatibility, DrawingCase, testing::ValuesIn(load("drawing")));
+struct Session : testing::Test {
+  Database db{":memory:"};
+  History h{db, "local"};
+  Controls ctl;
+  std::vector<Object> responses;
+  std::function<void(Packet)> send = [this](Packet p) {
+    responses.push_back(js::parse(p.data).as_object());
+  };
+  Protocol p{db,
+             h,
+             ctl,
+             send,
+             [this](Replies replies) {
+               for (auto &&p : replies)
+                 send(std::move(p));
+             },
+             "local"};
+  void SetUp() override {
+    p.receive({{"type", "session.created"},
+               {"session",
+                Object{{"id", "local"}, {"history", h.restore.at("history")}, {"state_revision", 0}}}});
+  }
+  void batch(Array updates) { p.enqueue({{"batch_seq", p.batch + 1}, {"updates", updates}}); }
+  Object ready(string id, string t, Object fields = {}) {
+    fields["type"] = "computer." + t;
+    return {{"op", "ready"}, {"command_id", id}, {"command", fields}};
+  }
+  void accept(string id, bool user = true) {
+    Object m{{"type", "input.accepted"}, {"delivery", "inference_transport"}, {"client_event_id", id}};
+    if (user)
+      m["submission_id"] = id;
+    p.receive(m);
+  }
+  void dispatch() {
+    p.dispatch([] {});
+  }
+  void stamp() { ctl.frames.sent(ctl.frames.generation, ntp_ms(), now_ms()); }
+  Json last() { return responses.back().at("results").at(0); }
+};
+struct Tasks : Session, testing::WithParamInterface<Json> {};
+TEST_P(Tasks, Replay) {
+  auto &example = GetParam();
+  SCOPED_TRACE(field(example, "name"));
+  std::map<string, string> submissions;
+  auto title = [&]() -> Json {
+    auto s = p.selected(*p.selection, *p.tasks);
+    return s.task ? s.task->row.at("title") : nil;
+  };
+  for (auto &step : example.at("steps").as_array()) {
+    SCOPED_TRACE(js::serialize(step));
+    string op = str(step.at(0));
+    if (op == "submit") {
+      p.submit(str(step.at(1)));
+      submissions[str(step.at(1))] = field(responses.back(), "submission_id");
+    } else if (op == "accept")
+      accept(submissions.at(str(step.at(1))));
+    else if (op == "edit") {
+      auto u = edit(h.revision());
+      auto tasks = step.at(1).as_array();
+      for (auto &row : tasks) {
+        auto &o = row.as_object();
+        o["created"] = 1;
+        o["hidden"] = false;
+        if (submissions.contains(field(o, "submission_id")))
+          o["submission_id"] = submissions.at(field(o, "submission_id"));
+      }
+      u["upsert_tasks"] = tasks;
+      u["delete_task_ids"] = step.at(2);
+      if (step.at(3) == true)
+        u["upsert_items"] = Array{item()};
+      p.receive({{"type", "memory.update"}, {"update", u}});
+      ASSERT_EQ(get(responses.back(), "outcome"), "committed");
+    } else if (op == "batch") {
+      Array updates;
+      for (size_t i = 1; i < step.as_array().size(); ++i) {
+        auto &c = step.at(i);
+        updates.emplace_back(ready(uuid(), str(c.at(0)), {{"task_id", c.at(1)}}));
+      }
+      batch(updates);
+    } else if (op == "dispatch") {
+      dispatch();
+      EXPECT_EQ(last().at("status"), step.at(1));
+    } else if (op == "title")
+      EXPECT_EQ(title(), step.at(1));
+    else
+      FAIL() << "Unknown replay step";
+  }
+  EXPECT_EQ(title(), example.at("title"));
+  auto rows = db.query("SELECT request,state FROM tasks ORDER BY id DESC");
+  Array actual;
+  for (auto &r : rows)
+    actual.emplace_back(Array{r.at("request"), r.at("state")});
+  EXPECT_EQ(actual, example.at("tasks"));
+}
+INSTANTIATE_TEST_SUITE_P(Compatibility, Tasks, testing::ValuesIn(load("tasks")));
+} // namespace
+namespace {
+struct Memory : testing::Test {
+  Database db{":memory:"};
+  int64_t now = time(nullptr);
+  History h{db, "account", false, 0, [&] { return now; }};
+  void SetUp() override { h.confirm(); }
+  void reject(Object u) {
+    EXPECT_EQ(apply(h, u).at("outcome"), "rejected");
+    auto buffer = js::serialize(u);
+    for (int n = 0; n < 2; n++) {
+      auto bytes = n ? buffer.substr(12) : buffer.substr(0, 12);
+      g_autofree auto data = g_base64_encode((const guchar *)bytes.data(), bytes.size());
+      auto reply = handle(
+          h, {{"type", "memory.update"},
+              {"chunk",
+               Object{{"update_id", u.at("update_id")}, {"data", data}, {"index", n}, {"count", 2}}}});
+      if (n == 0)
+        EXPECT_TRUE(reply.empty());
+      else
+        EXPECT_EQ(get(reply, "outcome"), "rejected");
+    }
+    EXPECT_EQ(h.revision(), 0);
+    EXPECT_FALSE(h.incomplete());
+    EXPECT_EQ(db.first("SELECT revision FROM sync_state").at("revision"), 0);
+  }
+};
+TEST_F(Memory, MutationShape) {
+  for (auto k : {"upsert_tasks", "delete_task_ids", "upsert_files", "delete_file_ids", "next_task_id"}) {
+    auto u = edit();
+    u.erase(k);
+    reject(u);
+    u[k] = nullptr;
+    reject(u);
+  }
+  for (auto k : {"upsert_items", "delete_item_ids", "origin_event_id"}) {
+    auto u = edit();
+    u[k] = false;
+    reject(u);
+  }
+  auto u = edit();
+  u["upsert_items"] = nullptr;
+  u["delete_item_ids"] = nullptr;
+  EXPECT_EQ(apply(h, u).at("revision"), 1);
+}
+TEST_F(Memory, Tasks) {
+  auto invalid = [&](Object r) {
+    auto u = edit();
+    u["upsert_tasks"] = Array{r};
+    reject(u);
+  };
+  auto valid = task();
+  for (auto &entry : valid) {
+    auto r = valid;
+    r.erase(entry.key());
+    invalid(r);
+  }
+  Object bad{{"id", 1.5},
+             {"title", nullptr},
+             {"source", "spoken"},
+             {"state", "dismissed"},
+             {"created", false},
+             {"request", 2},
+             {"hidden", 0},
+             {"changed", "1"},
+             {"activated", false},
+             {"deactivated", false},
+             {"last_accessed", false},
+             {"reason", Object{}},
+             {"submission_id", 0},
+             {"origin_item_id", Array{}}};
+  for (auto &entry : bad) {
+    auto r = valid;
+    r[entry.key()] = entry.value();
+    invalid(r);
+  }
+  auto u = edit();
+  u["next_task_id"] = 1;
+  u["upsert_tasks"] = Array{valid};
+  EXPECT_EQ(apply(h, u).at("reason"), "revision_conflict");
+}
+TEST_F(Memory, FilesAndCitations) {
+  Object bad{{"id", ""},
+             {"revision", 0},
+             {"ciphertext", false},
+             {"referenced_task_ids", nullptr},
+             {"referenced_item_ids", "invalid"},
+             {"owner_task_id", "1"}};
+  for (auto &entry : bad) {
+    auto u = attachment();
+    u.at("upsert_files").at(0).as_object()[entry.key()] = entry.value();
+    reject(u);
+  }
+  auto u = attachment();
+  u["upsert_files"] = Array{};
+  reject(u);
+  u = edit();
+  u["upsert_files"] = Array{fileRow()};
+  reject(u);
+  u["upsert_items"] = Array{item()};
+  u.at("upsert_files").at(0).as_object()["owner_task_id"] = 1;
+  reject(u);
+  u["upsert_tasks"] = Array{task()};
+  EXPECT_EQ(apply(h, u).at("outcome"), "committed");
+  auto del = edit(1);
+  del["delete_task_ids"] = Array{1};
+  apply(h, del);
+  EXPECT_TRUE(h.snapshot.at("files").as_array().empty());
+}
+TEST_F(Memory, Identities) {
+  for (auto id :
+       {"v", "session0/window0/item000001", "session1/window0/item000000", "session1/window01/item000123",
+        "session9223372036854775808/window0/item000001", "session1/window9223372036854775808/item000001"}) {
+    auto u = edit();
+    u["upsert_items"] = Array{item(id)};
+    reject(u);
+  }
+  for (auto ids : {Array{1, 1}, Array{0}, Array{1.5}, Array{"1"}}) {
+    auto u = edit(), r = item();
+    r["task_ids"] = ids;
+    u["upsert_items"] = Array{r};
+    reject(u);
+  }
+  auto u = edit();
+  u["upsert_items"] = Array{item("session9223372036854775807/window9223372036854775807/item000001")};
+  EXPECT_EQ(apply(h, u).at("outcome"), "committed");
+}
+TEST_F(Memory, RecordRevisions) {
+  auto u = edit();
+  u["upsert_items"] = Array{item()};
+  apply(h, u);
+  auto v = edit(1);
+  auto r = item();
+  v["upsert_items"] = Array{r};
+  EXPECT_EQ(apply(h, v).at("reason"), "revision_conflict");
+  r["revision"] = 2;
+  r["created"] = 3;
+  v["upsert_items"] = Array{r};
+  EXPECT_EQ(apply(h, v).at("reason"), "revision_conflict");
+  r["created"] = 1;
+  v["upsert_items"] = Array{r};
+  EXPECT_EQ(apply(h, v).at("outcome"), "committed");
+}
+TEST_F(Memory, ItemBodies) {
+  for (auto kind : {"assistant_text", "reasoning", "command", "command_result", "image_header",
+                    "system_prompt", "user_text", "observation", "unknown"}) {
+    auto u = edit(), r = item();
+    r["kind"] = kind;
+    u["upsert_files"] = Array{fileRow()};
+    r["text"] = "bad";
+    u["upsert_items"] = Array{r};
+    reject(u);
+    if (!one(kind, {"user_text", "observation"})) {
+      r.erase("text");
+      r.erase("ciphertext");
+      u["upsert_items"] = Array{r};
+      reject(u);
+    }
+  }
+  for (auto name : {"created", "expires_at", "task_ids"}) {
+    auto u = edit(), r = item();
+    r.erase(name);
+    u["upsert_items"] = Array{r};
+    reject(u);
+  }
+}
+TEST_F(Memory, RetryAndStoredDigest) {
+  auto u = edit();
+  u["meta"] = js::parse(R"({"__proto__":"one","constructor":2,"inner":[{"a":1,"b":2},1.25]})");
+  EXPECT_EQ(apply(h, u).at("revision"), 1);
+  History r(db, "account");
+  r.confirm();
+  u["meta"] = js::parse(R"({"constructor":2,"inner":[{"b":2,"a":1},1.25],"__proto__":"one"})");
+  EXPECT_EQ(apply(r, u).at("outcome"), "committed");
+  u.at("meta").at("__proto__") = "two";
+  EXPECT_EQ(apply(r, u).at("reason"), "revision_conflict");
+  EXPECT_EQ(canonical(js::parse(R"({"zz":2,"2":1,"10":0,"a":1e-6})")),
+            R"({"2":1,"10":0,"a":0.000001,"zz":2})");
+}
+TEST_F(Memory, ChunkSequence) {
+  auto send = [&](int i, string d) {
+    return handle(h, {{"type", "memory.update"},
+                      {"chunk", Object{{"index", i}, {"count", 2}, {"update_id", "u"}, {"data", d}}}});
+  };
+  EXPECT_EQ(send(1, "YWJj").at("outcome"), "rejected");
+  for (auto v : {"", "YWJj!", "YQ", "%2A"})
+    EXPECT_EQ(send(0, v).at("outcome"), "rejected");
+  EXPECT_TRUE(send(0, "YWJj").empty());
+  EXPECT_TRUE(h.incomplete());
+  EXPECT_EQ(send(0, "YWJj").at("outcome"), "rejected");
+  EXPECT_TRUE(send(0, "YWJj").empty());
+  EXPECT_ANY_THROW(apply(h, edit()));
+  EXPECT_EQ(js::parse(h.expire().data).at("outcome"), "rejected");
+  EXPECT_EQ(apply(h, edit()).at("revision"), 1);
+}
+TEST_F(Memory, StreamLosesOwnershipBetweenPages) {
+  h.pages = {Array{"first"}, Array{"second"}};
+  auto pages = h.handle({{"type", "memory.history.request"},
+                         {"origin_revision", 0},
+                         {"page_index", 0},
+                         {"stream", "gzip-binary-v1"}});
+  auto it = pages.begin();
+  ASSERT_NE(it, pages.end());
+  ASSERT_TRUE((*it).binary);
+  History(db, "account").confirm();
+  EXPECT_ANY_THROW(++it);
+}
+TEST_F(Memory, EditPrecedesDelivery) {
+  auto replies = h.handle({{"type", "memory.update"}, {"update", edit()}});
+  EXPECT_EQ(h.revision(), 1);
+  EXPECT_EQ(db.first("SELECT revision FROM sync_state").at("revision"), 1);
+  auto it = replies.begin();
+  ASSERT_NE(it, replies.end());
+  EXPECT_EQ(js::parse((*it).data).at("outcome"), "committed");
+}
+TEST_F(Memory, ConcurrentWriters) {
+  History pending(db, "account", true), next(db, "account");
+  next.confirm();
+  EXPECT_ANY_THROW(pending.confirm());
+  EXPECT_EQ(apply(h, edit()).at("reason"), "revision_conflict");
+  auto req = apply(next, attachment());
+  History replacement(db, "account");
+  replacement.confirm();
+  EXPECT_EQ(handle(next, chunk(req)).at("reason"), "revision_conflict");
+  EXPECT_EQ(apply(replacement, edit()).at("revision"), 1);
+  EXPECT_EQ(History(db, "different").revision(), 0);
+}
+TEST_F(Memory, IdleRotation) {
+  auto open = [&] { return History(db, "account", false, 0, [&] { return now; }); };
+  now += 28799;
+  EXPECT_EQ(open().id, h.id);
+  now++;
+  auto rotated = open();
+  EXPECT_NE(rotated.id, h.id);
+  EXPECT_EQ(rotated.restore.at("history").at("number"), 2);
+  db.query("UPDATE sync_state SET last_activity=NULL");
+  EXPECT_EQ(open().id, h.id);
+}
+TEST_F(Memory, PruneAfterConfirmation) {
+  auto u = edit();
+  auto r = item();
+  r["kind"] = "user_text";
+  r["text"] = "old";
+  r.erase("ciphertext");
+  u["upsert_items"] = Array{r};
+  apply(h, u);
+  History other(db, "account");
+  EXPECT_TRUE(other.snapshot.at("items").as_array().empty());
+  EXPECT_TRUE(field(db.first("SELECT snapshot FROM sync_state"), "snapshot").contains("old"));
+  other.confirm();
+  EXPECT_FALSE(field(db.first("SELECT snapshot FROM sync_state"), "snapshot").contains("old"));
+  EXPECT_EQ(apply(other, u).at("revision"), 1);
+}
+TEST_F(Memory, Manifest) {
+  for (auto bad : {"", "not-a-digest", "ABC", "1234"}) {
+    auto u = attachment();
+    u.at("upsert_items").at(0).at("attachments").at(0).at("id") = bad;
+    reject(u);
+  }
+  for (auto k : {"kind", "media_type", "byte_count", "duplicate"}) {
+    auto u = attachment();
+    auto &obs = u.at("upsert_items").at(0);
+    auto &a = obs.at("attachments").as_array();
+    if (string(k) == "kind")
+      obs.at("kind") = "command";
+    else if (string(k) == "duplicate") {
+      auto copy = a.front();
+      a.push_back(copy);
+    } else
+      a.front().at(k) = string(k) == "byte_count" ? Json(8388609) : Json("text/plain");
+    reject(u);
+  }
+}
+TEST_F(Memory, AttachmentRollback) {
+  for (auto data : {"YWJk", "YQ==", "YWJjZA=="}) {
+    auto req = apply(h, attachment());
+    ASSERT_EQ(req.at("type"), "memory.attachment.request");
+    EXPECT_EQ(handle(h, chunk(req, data)).at("outcome"), "rejected");
+  }
+  auto req = apply(h, attachment());
+  auto m = chunk(req);
+  m["transfer_id"] = "bad";
+  EXPECT_EQ(handle(h, m).at("outcome"), "rejected");
+  req = apply(h, attachment());
+  m = chunk(req);
+  m["type"] = "memory.attachment.unavailable";
+  EXPECT_EQ(handle(h, m).at("outcome"), "rejected");
+  db.query("CREATE TRIGGER full BEFORE INSERT ON sync_attachments BEGIN SELECT RAISE(ABORT,'full'); END");
+  EXPECT_EQ(handle(h, chunk(apply(h, attachment()))).at("outcome"), "rejected");
+  EXPECT_EQ(h.revision(), 0);
+  EXPECT_EQ(db.first("SELECT revision FROM sync_state").at("revision"), 0);
+}
+TEST_F(Memory, FrozenArchive) {
+  auto req = apply(h, attachment());
+  EXPECT_TRUE(h.incomplete());
+  EXPECT_EQ(handle(h, chunk(req)).at("revision"), 1);
+  EXPECT_EQ(handle(h, requestBlob()).at("type"), "memory.attachment.unavailable");
+  History reader(db, "account");
+  reader.confirm();
+  EXPECT_EQ(handle(reader, requestBlob()).at("data"), "YWJj");
+  auto del = edit(1);
+  del["delete_file_ids"] = Array{"f"};
+  EXPECT_EQ(apply(reader, del).at("revision"), 2);
+  EXPECT_TRUE(reader.snapshot.at("items").as_array().empty());
+  EXPECT_TRUE(db.query("SELECT bytes FROM sync_attachments").empty());
+  EXPECT_EQ(handle(reader, requestBlob()).at("data"), "YWJj");
+  History(db, "account").confirm();
+  EXPECT_EQ(handle(reader, requestBlob()).at("type"), "memory.attachment.unavailable");
+}
+TEST_F(Memory, CorruptAttachment) {
+  handle(h, chunk(apply(h, attachment())));
+  History r(db, "account");
+  r.confirm();
+  db.query("UPDATE sync_attachments SET bytes=x'616264'");
+  EXPECT_EQ(handle(r, requestBlob()).at("type"), "memory.attachment.unavailable");
+  db.query("DELETE FROM sync_attachments");
+  auto u = attachment();
+  u["update_id"] = "replacement";
+  u["base_revision"] = 1;
+  u["upsert_files"] = Array{};
+  u.at("upsert_items").at(0).at("revision") = 2;
+  auto req = apply(r, u);
+  EXPECT_EQ(handle(r, chunk(req)).at("revision"), 2);
+  EXPECT_EQ(handle(r, requestBlob()).at("type"), "memory.attachment.unavailable");
+}
+TEST_F(Memory, DeferredRestore) {
+  auto snapshot = h.snapshot;
+  snapshot["revision"] = 10;
+  for (int i = 1; i <= 32; i++) {
+    auto row = item("session1/window0/item0000" + string(i < 10 ? "0" : "") + std::to_string(i));
+    row["created"] = i;
+    row["text"] = string(256 * 1024, 'x');
+    snapshot.at("items").as_array().emplace_back(row);
+  }
+  db.query("UPDATE sync_state SET revision=10,snapshot=?", {js::serialize(snapshot)});
+  History r(db, "account");
+  r.confirm();
+  EXPECT_EQ(r.restore.at("history").at("remaining_items"), 5);
+  EXPECT_EQ(r.restore.at("history").at("last_item_sequence"), 32);
+  Object request{{"type", "memory.history.request"},
+                 {"origin_revision", 10},
+                 {"page_index", 1},
+                 {"stream", "gzip-binary-v1"}};
+  EXPECT_ANY_THROW(handle(r, request));
+  request["page_index"] = 0;
+  int n = 0;
+  for (auto &&p : r.handle(request)) {
+    EXPECT_TRUE(p.binary);
+    ASSERT_GT(p.data.size(), 24u);
+    EXPECT_EQ(p.data[7], 10);
+    EXPECT_EQ(p.data[15], n++);
+    EXPECT_EQ(p.data[23], 1);
+    string out(300000, 0);
+    z_stream z{};
+    ASSERT_EQ(inflateInit2(&z, 31), Z_OK);
+    z.next_in = (Bytef *)p.data.data() + 24;
+    z.avail_in = p.data.size() - 24;
+    z.next_out = (Bytef *)out.data();
+    z.avail_out = out.size();
+    ASSERT_EQ(inflate(&z, Z_FINISH), Z_STREAM_END);
+    out.resize(z.total_out);
+    inflateEnd(&z);
+    EXPECT_EQ(js::parse(out).at(0).at("created"), 6 - n);
+  }
+  EXPECT_EQ(n, 5);
+  History(db, "account").confirm();
+  EXPECT_ANY_THROW(handle(r, request));
+}
+TEST_F(Memory, DeferredTaskAndFolderOrder) {
+  Object snapshot = h.snapshot;
+  snapshot["revision"] = 2;
+  snapshot["next_task_id"] = 33;
+  for (int i = 1; i <= 32; i++) {
+    auto t = task();
+    t["id"] = i;
+    t["request"] = string(235 * 1024, 'x');
+    if (i > 1)
+      t["state"] = "done";
+    snapshot.at("tasks").as_array().emplace_back(t);
+  }
+  for (auto name : {"x", "y"})
+    snapshot.at("files").as_array().emplace_back(
+        Object{{"id", name}, {"owner_task_id", 1}, {"ciphertext", string(160 * 1024, 'y')}});
+  db.query("UPDATE sync_state SET revision=2,snapshot=?", {js::serialize(snapshot)});
+  History r(db, "account");
+  EXPECT_EQ(r.restore.at("state_snapshot").at("deferred_tasks").at("visible_count"), 31);
+  EXPECT_EQ(r.pages.back().size(), 2u);
+  Object error{{"code", "invalid_session"}, {"message", "Unsupported field in session.state_snapshot."}};
+  EXPECT_THROW(retry(error, 0, r.restore), Retry);
+  EXPECT_NO_THROW(retry(error, 1, r.restore));
+  History reduced(db, "account", false, 1);
+  EXPECT_EQ(reduced.restore.at("state_checkpoint").at("revision"), 2);
+}
+} // namespace
+namespace {
+TEST(Protocol, Handshake) {
+  Object history{{"id", "h"},
+                 {"resume", true},
+                 {"number", 1},
+                 {"retention_days", 30},
+                 {"remaining_items", 0},
+                 {"last_item_sequence", 42}};
+  Object s{{"id", "s"}, {"history", history}, {"state_revision", 3}};
+  EXPECT_NO_THROW(verify(s, "s", history, 3));
+  EXPECT_ANY_THROW(verify(s, "s", history, 4));
+  EXPECT_ANY_THROW(verify(s, "t", history, 3));
+  EXPECT_ANY_THROW(verify(s, "s", nullptr, 3));
+  for (auto &e : history) {
+    auto bad = s;
+    bad.at("history").as_object().erase(e.key());
+    EXPECT_ANY_THROW(verify(bad, "s", history, 3));
+  }
+  Object error{{"code", "invalid_session"}, {"message", "Unsupported field in session.history."}};
+  EXPECT_THROW(retry(error, 1, s), Retry);
+  EXPECT_NO_THROW(retry(error, 2, s));
+  error["code"] = "other";
+  EXPECT_NO_THROW(retry(error, 1, s));
+  EXPECT_EQ(js::parse(offerBody({}, "sdp")).at("transport").at("dcid"), 0);
+  EXPECT_ANY_THROW(offerBody({{"state_snapshot", Object{{"text", string(7 << 20, 'x')}}}}, "x"));
+  EXPECT_ANY_THROW(offerBody({{"x", string(8 << 20, 'y')}}, "x"));
+  EXPECT_ANY_THROW(offerBody({}, string(10 << 20, 'x')));
+  EXPECT_ANY_THROW(encode(Json(string(65536, 'z'))));
+}
+TEST(Desktop, Frames) {
+  Frames f;
+  EXPECT_FALSE(f.match(nullptr, 0));
+  f.sent(0, 100, 9, 105, 10);
+  EXPECT_EQ(f.match(50, 10), 9);
+  EXPECT_EQ(f.match(155, 10), 9);
+  EXPECT_FALSE(f.match(49, 10));
+  EXPECT_FALSE(f.match(156, 10));
+  EXPECT_FALSE(f.match(100, 5011));
+  f.invalidate();
+  f.sent(0, 120, 11, 125, 12);
+  EXPECT_FALSE(f.match(120, 12));
+  f.sent(1, 110, 10, 120, 11);
+  EXPECT_FALSE(f.match(nullptr, 12));
+  EXPECT_FALSE(f.match(105, 12));
+  EXPECT_EQ(f.match(110, 12), 10);
+  for (int i = 0; i < 65; i++)
+    f.sent(1, 200 + i, 20, 200 + i, 30);
+  EXPECT_EQ(f.recent.size(), 64u);
+}
+TEST(Desktop, UserActivity) {
+  Controls c;
+  c.frames.sent(0, 100, 99, 100, now_ms());
+  app.after[CLICK] = 100;
+  EXPECT_FALSE(c.allows("click", 100));
+  EXPECT_TRUE(c.allows("press", 100));
+  c.frames.sent(0, 200, 100, 200);
+  EXPECT_FALSE(c.allows("click", 200));
+  c.frames.sent(0, 300, 101, 300);
+  EXPECT_TRUE(c.allows("click", 300));
+  app.held[KEYBOARD] = true;
+  EXPECT_FALSE(c.allows("click", 300));
+  EXPECT_TRUE(c.allows("move", 300));
+  app.held[CLICK] = true;
+  EXPECT_FALSE(c.allows("move", 300));
+  app = {};
+}
+TEST(Desktop, Selection) {
+  auto all = choices;
+  EXPECT_EQ(select_backends(all, {}).at("input"), "multi-seat");
+  all["input"] = {"libei", "notify", "xtest", "uinput"};
+  EXPECT_EQ(select_backends(all, {}).at("activity"), "evdev");
+  EXPECT_EQ(select_backends(all, {}).at("input"), "libei");
+  EXPECT_EQ(select_backends(all, {{"activity", "cursor"}}).at("capture"), "pipewire");
+  EXPECT_ANY_THROW(select_backends(all, {{"input", "multi-seat"}}));
+  EXPECT_ANY_THROW(select_backends(all, {{"input", "notify"}, {"capture", "x11"}}));
+  EXPECT_ANY_THROW(select_backends(all, {{"input", "xtest"}, {"capture", "wlr-screencopy"}}));
+  all["capture"] = {"drm", "wlr-screencopy"};
+  EXPECT_EQ(select_backends(all, {}).at("capture"), "wlr-screencopy");
+}
+TEST(Desktop, ConfirmLabels) {
+  EXPECT_EQ(confirmation("\t　実行　"), "実行");
+  EXPECT_EQ(confirmation("Review ‘42’"), "continue");
+  EXPECT_EQ(confirmation("​Confirm​"), "Confirm");
+  EXPECT_ANY_THROW(confirmation("new\nline"));
+  string label;
+  for (int i = 0; i < 32; i++)
+    label += "𐐀";
+  EXPECT_EQ(confirmation(label), label);
+  EXPECT_ANY_THROW(confirmation(label + "a"));
+}
+TEST_F(Session, Receipts) {
+  p.submit("one");
+  auto id = field(responses.back(), "event_id");
+  stamp();
+  EXPECT_TRUE(p.waiting());
+  EXPECT_ANY_THROW(accept(id, false));
+  EXPECT_TRUE(p.waiting());
+  accept(id);
+  EXPECT_FALSE(ctl.frames.match(nullptr));
+  EXPECT_FALSE(p.waiting());
+  stamp();
+  accept(id);
+  EXPECT_FALSE(ctl.frames.match(nullptr));
+  EXPECT_EQ(ctl.frames.recent.size(), 1u);
+  batch({ready("a", "canvas.list")});
+  dispatch();
+  auto reply = field(responses.back(), "event_id");
+  EXPECT_FALSE(p.waiting());
+  accept(reply, false);
+  EXPECT_ANY_THROW(accept(reply, false));
+  EXPECT_ANY_THROW(accept("other"));
+  EXPECT_ANY_THROW(p.submit(""));
+  EXPECT_ANY_THROW(p.submit(string(8193, 'a')));
+}
+TEST_F(Session, ErrorsAcrossTurns) {
+  p.submit("one");
+  auto first = field(responses.back(), "event_id");
+  p.submit("two");
+  auto second = field(responses.back(), "event_id");
+  p.receive({{"type", "error"}, {"error", Object{{"client_event_id", first}}}});
+  EXPECT_FALSE(p.finished);
+  EXPECT_TRUE(p.waiting());
+  EXPECT_EQ(db.first("SELECT state FROM tasks WHERE request='one'").at("state"), "dismissed");
+  accept(second);
+  EXPECT_FALSE(p.waiting());
+  p.receive({{"type", "error"}, {"error", Object{{"message", "server error"}}}});
+  EXPECT_TRUE(p.finished);
+}
+TEST_F(Session, OverlappingSafety) {
+  auto start = [&](string id) { p.receive({{"type", "computer.safety.started"}, {"check_id", id}}); };
+  auto finish = [&](string id, string result) {
+    p.receive({{"type", "computer.safety.finished"}, {"check_id", id}, {"outcome", result}});
+  };
+  start("a");
+  start("b");
+  EXPECT_ANY_THROW(start("a"));
+  EXPECT_ANY_THROW(finish("c", "allowed"));
+  batch({ready("x", "confirm"), ready("y", "click")});
+  dispatch();
+  EXPECT_TRUE(responses.empty());
+  finish("a", "blocked");
+  dispatch();
+  EXPECT_EQ(last().at("code"), "safety_blocked");
+  dispatch();
+  EXPECT_EQ(last().at("code"), "safety_blocked");
+  batch({ready("list", "canvas.list")});
+  auto n = responses.size();
+  dispatch();
+  EXPECT_EQ(responses.size(), n);
+  finish("b", "allowed");
+  dispatch();
+  EXPECT_EQ(last().at("status"), "succeeded");
+}
+TEST_F(Session, BatchValidation) {
+  EXPECT_ANY_THROW(p.enqueue({{"batch_seq", 2}, {"updates", Array{}}}));
+  EXPECT_ANY_THROW(
+      batch({Object{{"op", "ready"}, {"command_id", "a"}, {"command", Object{{"type", "click"}}}}}));
+  batch({ready("a", "release"), ready("a", "release")});
+  dispatch();
+  EXPECT_TRUE(p.queue.empty());
+  EXPECT_EQ(responses.size(), 1u);
+  EXPECT_ANY_THROW(p.enqueue({{"batch_seq", 1}, {"updates", Array{}}}));
+  EXPECT_ANY_THROW(p.receive({{"type", "session.created"}}));
+}
+TEST_F(Session, IncompleteEdit) {
+  p.receive({{"type", "memory.update"}, {"update", attachment()}});
+  EXPECT_TRUE(h.incomplete());
+  EXPECT_ANY_THROW(batch({ready("a", "release")}));
+  auto r = js::parse(h.expire().data);
+  EXPECT_EQ(r.at("reason"), "storage_failure");
+  EXPECT_FALSE(h.incomplete());
+}
+TEST_F(Session, CancelledSleep) {
+  batch({ready("a", "sleep", {{"ms", 60000}}), ready("b", "stop"), ready("c", "release")});
+  p.dispatch([&] { batch({Object{{"op", "cancelled"}, {"command_id", "a"}}}); });
+  EXPECT_EQ(last().at("status"), "interrupted");
+  dispatch();
+  EXPECT_EQ(last().at("status"), "skipped");
+  dispatch();
+  EXPECT_EQ(last().at("status"), "succeeded");
+}
+TEST_F(Session, ReviewOrder) {
+  batch({Object{{"op", "begin"}, {"command_id", "review"}, {"command_type", "computer.confirm"}}});
+  batch({ready("before", "stop"), ready("review", "confirm")});
+  batch({ready("after", "click")});
+  batch({ready("cancel", "confirm.cancel")});
+  EXPECT_TRUE(p.pending.at("before")->cancel.empty());
+  EXPECT_EQ(p.pending.at("after")->cancel, "review_cancelled");
+  EXPECT_EQ(p.pending.at("review")->cancel, "review_cancelled");
+  EXPECT_TRUE(p.pending.at("cancel")->cancel.empty());
+}
+TEST_F(Session, ReviewReceiptBlocksDependentWork) {
+  batch({ready("r", "confirm"), ready("next", "click")});
+  dispatch();
+  EXPECT_TRUE(p.waiting());
+  auto reply = field(responses.back(), "event_id");
+  EXPECT_EQ(last().at("code"), "stale_context");
+  accept(reply, false);
+  EXPECT_FALSE(p.waiting());
+  dispatch();
+  EXPECT_EQ(last().at("status"), "skipped");
+}
+TEST_F(Session, SafetyDuringPreview) {
+  for (string op : {"begin", "delta"}) {
+    auto id = uuid();
+    batch({Object{{"op", op},
+                  {"command_id", id},
+                  {"command_type", "computer.click"},
+                  {"input_video_capture_ntp_ms", 42}}});
+    dispatch();
+    p.receive({{"type", "computer.safety.started"}, {"check_id", "one"}});
+    p.receive({{"type", "computer.safety.finished"}, {"check_id", "one"}, {"outcome", "rejected"}});
+    batch({ready(id, "click"), ready(uuid(), "canvas.list")});
+    EXPECT_EQ(p.pending.at(id)->stamp, 42);
+    dispatch();
+    EXPECT_EQ(last().at("code"), "safety_blocked");
+    dispatch();
+    EXPECT_EQ(last().at("code"), "safety_blocked");
+  }
+}
+TEST_F(Session, PhysicalMovementDuringDrag) {
+  stamp();
+  batch({ready("motion", "move", {{"to", Array{10, 20}}})});
+  p.activity({"pointer", now_ms(), false, {}, true});
+  dispatch();
+  EXPECT_EQ(last().at("code"), "stale_context");
+}
+TEST_F(Session, QueuedReceipt) {
+  p.submit("one");
+  auto id = field(responses.back(), "event_id");
+  stamp();
+  batch({ready("one", "stop")});
+  accept(id);
+  stamp();
+  dispatch();
+  EXPECT_EQ(last().at("code"), "stale_context");
+}
+TEST_F(Session, WaitAndSleep) {
+  batch({ready("a", "wait", {{"timestamp", now_ms() / 1000}}), ready("b", "sleep", {{"ms", 1}}),
+         ready("c", "wait", {{"timestamp", now_ms() / 1000 + 61}})});
+  dispatch();
+  EXPECT_EQ(last().at("status"), "succeeded");
+  dispatch();
+  EXPECT_EQ(last().at("status"), "succeeded");
+  dispatch();
+  EXPECT_EQ(last().at("status"), "failed");
+}
+TEST_F(Session, Hangup) {
+  stamp();
+  batch({ready("a", "hangup"), ready("b", "stop")});
+  dispatch();
+  EXPECT_TRUE(p.closing);
+  dispatch();
+  EXPECT_FALSE(p.finished);
+}
+TEST(Desktop, ShapeAndGuideLimits) {
+  Drawings d{800, 600};
+  d.shapes.resize(1024);
+  EXPECT_NO_THROW(d.scene());
+  d.polygon.emplace_back(xy(0, 0));
+  EXPECT_ANY_THROW(d.scene());
+  d.shapes.clear();
+  d.shapes.emplace_back(string(1 << 20, 'a'));
+  EXPECT_ANY_THROW(d.scene());
+}
+} // namespace

@@ -67,34 +67,34 @@ A standard page response is a `memory.history.page` JSON event carrying a Base64
 - A queued task command keeps the task mapping from the batch that made it ready. If an edit activates a new task while the previous command waits, completion of the older command must not change the new selection or end its turn.
 - On startup Linux selects the first active task. On later edits it looks for the first newly active task or active task assigned to another submission, even if an earlier row is still active. A missing `submission_id` and JSON `null` both mean no submission, matching the native optional string decoder (`0x100e43ae0`, `0x100b7c2f8`).
 - During a pending user or review acknowledgment, Linux suppresses drawing previews and skips commands received as `ready` except for `release`, `confirm.cancel`, `annotations.clear` and `canvas.list`. It checks a later `ready` independently of a suppressed preview. Whether macOS carries a preview's acknowledgment state forward remains unverified.
-- In [`desktop.ts`](../src/desktop/desktop.ts), `FrameContext` accepts reference timestamps from the start of capture through the handoff to the RTP sender, with a 50 ms tolerance at each end. The local limits are 64 frames and a maximum frame age of five seconds. User submissions and monitor loss invalidate earlier frames and any frame being captured. Physical activity also sets a per-action capture-time threshold. The 50 ms timestamp tolerance never applies to that threshold. Once earlier frames have been invalidated, the client also skips commands without timestamps. The macOS client has a branch that compares capture timestamps directly. The difference between werift's time estimates and the live server's estimates has not been measured.
-- As soon as a cancellation arrives, the client signals the `AbortController` to interrupt waits, confirmation prompts, input processes, and drawing. Canceling a confirmation also cancels commands that arrived in other batches while the prompt was open. The UI types 16 characters at a time. Keystrokes already delivered remain in effect after an interruption. The client sends text to the desktop only from the finalized command, ignoring partial input strings.
-- [`drawing.ts`](../src/desktop/drawing.ts) validates drawing commands and sends a shared scene to the selected overlay. Canvases appear as regions of that overlay. Clearing the overlay closes its canvases. The Linux client remembers the last 32 closed IDs and includes them in the list limit. The macOS client uses separate windows and glass effects, and its selection hit testing differs from the Linux client's. The client interprets signed ink coordinates as offsets from the previous position. Drawings with a specified speed take at most five seconds. A scene is limited to 1 MiB and 1,024 shapes, with up to 8,192 points per path.
-- `CaptureBackend`, `InputBackend`, `OverlayBackend`, and the optional `ActivityMonitor` can each be replaced independently. See the [backend options](guide.md#desktop-control) in the user guide.
+- In [`controls.cpp`](../src/controls.cpp), `Frames` accepts reference timestamps from the start of capture through the handoff to the RTP sender, with a 50 ms tolerance at each end. The local limits are 64 frames and a maximum frame age of five seconds. User submissions and monitor loss invalidate earlier frames and any frame being captured. Physical activity also sets a per-action capture-time threshold. The 50 ms timestamp tolerance never applies to that threshold. Once earlier frames have been invalidated, the client also skips commands without timestamps. The macOS client has a branch that compares capture timestamps directly. The difference between libdatachannel's time estimates and the live server's estimates has not been measured.
+- The session worker checks for cancellation during waits, confirmation prompts, input and drawing. Canceling a confirmation also cancels commands that arrived in other batches while the prompt was open. The client types 16 characters at a time. Keystrokes already delivered remain in effect after an interruption. The client sends text to the desktop only from the finalized command, ignoring partial input strings.
+- [`drawing.cpp`](../src/drawing.cpp) validates drawing commands and sends a shared scene to the selected overlay. Canvases appear as regions of that overlay. Clearing the overlay closes its canvases. The Linux client remembers the last 32 closed IDs and includes them in the list limit. The macOS client uses separate windows and glass effects, and its selection hit testing differs from the Linux client's. The client interprets signed ink coordinates as offsets from the previous position. Drawings with a specified speed take at most five seconds. A scene is limited to 1 MiB and 1,024 shapes, with up to 8,192 points per path.
+- Capture, input, activity and overlay backends are selected together. See the [backend options](guide.md#desktop-control) in the user guide.
 
-## Local native IPC
+## Desktop and media lifecycle
 
-[`native.ts`](../src/desktop/native.ts) launches `native/desktop/skydive-native` for a desktop connection. Standard
-input and output carry one JSON object per line. Each request has an integer
-`id`, an `op` and a `generation`. The first `probe` establishes the generation.
-`open` fixes the output and logical and encoded sizes for the connection.
-A new connection uses a new generation. `input` includes the action and the
-ID of a previously sent capture. `cancel` uses the original request ID.
-`release` and `close` can run during encoding or backpressure on the video pipe.
+[`skydive-niri`](../src/main.cpp) owns a [desktop session](../src/desktop/desktop.cpp).
+The session worker handles protocol events, local activity and input using
+its own thread-default GLib context. Each capture
+produces one Annex B H.264 access unit of at most 16 MiB, a monotonic acquisition
+time and an NTP timestamp. The client allows one capture in flight, checks its
+generation before sending, and waits for capture to finish before closing the display.
+The input backend checks freshness and held state immediately before injecting input.
 
-Responses echo `id` and `generation`. An initial unsupported capability can
-include `unsupported` with the failed role. A failed permission request is
-terminal. Unsolicited messages have ID 0, monotonic milliseconds in `at`, and
-a `kind` of `pointer`, `keyboard`, `click`, `lost`, `restored` or `revoked`.
-Physical keyboard codes are never sent over this channel.
+[libdatachannel](../src/media.cpp) negotiates WebRTC, packetizes H.264 and
+Opus, and manages RTCP. Its callbacks queue incoming messages for the session
+worker. GStreamer handles the audio pipelines. libportal manages RemoteDesktop
+and ScreenCast sessions, opening the PipeWire connection and connecting to
+EIS. Capability probes and Notify calls with checked replies use GDBus.
 
-A successful `capture` returns on fd 3 alone. Its 32-byte little-endian header
-contains the four ASCII bytes `SDN1`, then three uint32 values for request ID,
-payload length and generation, then two float64 values for monotonic acquisition
-milliseconds and NTP milliseconds. The payload is one Annex B H.264 access unit
-of at most 16 MiB. The worker owns encoding and video writes. The control thread
-rechecks freshness and held state immediately before input and releases owned
-presses on interruption or EOF.
+The [GTK overlay](../src/overlay/gtk-overlay.hpp) owns the default GLib
+context on the main thread. The worker posts updates to that context and
+passes drawing scenes as C++ values. It checks for cancellation while waiting
+for the first draw, scene updates or a review decision. Each overlay has its
+own queue for text and microphone events. Closing the window cancels any
+pending review. The GNOME Shell extension communicates over D-Bus. Loss of
+the active overlay ends the connection.
 
 ## Reproducing the checks
 

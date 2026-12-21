@@ -1,0 +1,317 @@
+#include "media.hpp"
+#include <libsoup/soup.h>
+#include <gst/app/gstappsink.h>
+#include <gst/app/gstappsrc.h>
+#include <fstream>
+#include <sstream>
+
+Auth::Auth() {
+  std::ifstream in(string(g_get_home_dir()) + "/.codex/auth.json");
+  check(in.good(), "Cannot open ~/.codex/auth.json");
+  std::ostringstream data;
+  data << in.rdbuf();
+  auto auth = js::parse(data.str());
+  auto &tokens = auth.at("tokens");
+  token = field(tokens, "access_token");
+  account = field(tokens, "account_id");
+  check(!token.empty(), "Missing Codex access token");
+}
+Response request(const Auth &auth, string path, const Pump &pump, string data) {
+  g_autoptr(SoupSession) session = soup_session_new();
+  g_autoptr(SoupMessage) m =
+      soup_message_new(data.empty() ? "GET" : "POST", ("https://chatgpt.com" + path).c_str());
+  soup_message_set_flags(m, SOUP_MESSAGE_NO_REDIRECT);
+  auto h = soup_message_get_request_headers(m);
+  soup_message_headers_replace(h, "Authorization", ("Bearer " + auth.token).c_str());
+  if (!auth.account.empty())
+    soup_message_headers_replace(h, "ChatGPT-Account-ID", auth.account.c_str());
+  soup_message_headers_replace(h, "User-Agent", "Skydive/1.0 (macOS) SkydiveEvents/1");
+  soup_message_headers_replace(h, "OAI-Client-Version", "26.1217.1002610");
+  soup_message_headers_replace(h, "X-Skydive-Preview", "1");
+  if (!data.empty()) {
+    g_autoptr(GBytes) b = g_bytes_new(data.data(), data.size());
+    soup_message_set_request_body_from_bytes(m, "application/json", b);
+  }
+  g_autoptr(GCancellable) cancel = g_cancellable_new();
+  GAsyncResult *result = nullptr;
+  soup_session_send_and_read_async(
+      session, m, 0, cancel,
+      [](GObject *, GAsyncResult *r, void *user) {
+        *static_cast<GAsyncResult **>(user) = G_ASYNC_RESULT(g_object_ref(r));
+      },
+      &result);
+  auto end = now_ms() + (data.empty() ? 10000 : 20000);
+  try {
+    while (!result) {
+      pump();
+      check(now_ms() < end, "HTTP timeout");
+    }
+  } catch (...) {
+    g_cancellable_cancel(cancel);
+    while (!result)
+      g_main_context_iteration(g_main_context_get_thread_default(), true);
+    g_object_unref(result);
+    throw;
+  }
+  g_autoptr(GError) err = nullptr;
+  g_autoptr(GBytes) b = soup_session_send_and_read_finish(session, result, &err);
+  g_object_unref(result);
+  if (!b)
+    throw std::runtime_error(err->message);
+  gsize len;
+  auto p = (const char *)g_bytes_get_data(b, &len);
+  boost::system::error_code ec;
+  auto body = js::parse(string_view(p ? p : "", len), ec);
+  return {soup_message_get_status(m), body.is_object() ? body.as_object() : Object{}};
+}
+static GstElement *pipeline(string spec) {
+  g_autoptr(GError) err = nullptr;
+  auto p = gst_parse_launch(spec.c_str(), &err);
+  if (err || !p) {
+    if (p)
+      gst_object_unref(p);
+    throw std::runtime_error(err ? err->message : "GStreamer unavailable");
+  }
+  return p;
+}
+static void halt(GstElement *&p, GstElement *&child) {
+  if (p)
+    gst_element_set_state(p, GST_STATE_NULL);
+  gst_clear_object(&child);
+  gst_clear_object(&p);
+}
+Audio::~Audio() {
+  stop();
+  halt(play, source);
+}
+void Audio::stop() {
+  enabled = false;
+  retry = 0;
+  halt(mic, sink);
+}
+void Audio::start(string name, string path) {
+  stop();
+  target = name;
+  file = path;
+  string input = "pipewiresrc name=input ! audioconvert ! audioresample";
+  if (!file.empty())
+    input = "filesrc name=input ! rawaudioparse format=pcm pcm-format=s16le sample-rate=48000 "
+            "num-channels=2 ! concat name=mix audiotestsrc wave=silence ! "
+            "audio/x-raw,format=S16LE,rate=48000,channels=2 ! mix. mix. ! identity single-segment=true";
+  mic = pipeline(
+      input + " ! audio/x-raw,format=S16LE,rate=48000,channels=2 ! level interval=100000000 ! opusenc "
+              "bitrate=32000 audio-type=voice frame-size=20 ! appsink name=out sync=true max-buffers=10");
+  auto src = gst_bin_get_by_name(GST_BIN(mic), "input");
+  if (!file.empty())
+    g_object_set(src, "location", file.c_str(), nullptr);
+  else if (!target.empty())
+    g_object_set(src, "target-object", target.c_str(), nullptr);
+  gst_object_unref(src);
+  sink = gst_bin_get_by_name(GST_BIN(mic), "out");
+  check(gst_element_set_state(mic, GST_STATE_PLAYING) != GST_STATE_CHANGE_FAILURE,
+        "Microphone unavailable");
+  enabled = true;
+  last = now_ms();
+  packets = peak = 0;
+}
+Object Audio::status() {
+  auto level = std::exchange(peak, 0u);
+  return {{"active", enabled},
+          {"packets", packets},
+          {"peakPct", level},
+          {"lastPacketAgoMs", last ? now_ms() - last : -1}};
+}
+void Audio::receive(const rtc::binary &data, int pt) {
+  if (!play) {
+    play = pipeline(
+        "appsrc name=input is-live=true do-timestamp=true format=time max-buffers=50 leaky-type=downstream "
+        "! application/x-rtp,media=audio,clock-rate=48000,encoding-name=OPUS,payload=" +
+        std::to_string(pt) +
+        " ! rtpjitterbuffer latency=100 drop-on-latency=true ! rtpopusdepay ! opusdec ! audioconvert ! "
+        "audioresample ! pipewiresink");
+    source = gst_bin_get_by_name(GST_BIN(play), "input");
+    gst_element_set_state(play, GST_STATE_PLAYING);
+  }
+  auto b = gst_buffer_new_allocate(nullptr, data.size(), nullptr);
+  gst_buffer_fill(b, 0, data.data(), data.size());
+  gst_app_src_push_buffer(GST_APP_SRC(source), b);
+}
+void Audio::tick(rtc::Track &track) {
+  if (!enabled)
+    return;
+  if (retry) {
+    if (now_ms() >= retry)
+      start(target);
+    return;
+  }
+  g_autoptr(GstBus) bus = gst_element_get_bus(mic);
+  bool error = false;
+  while (auto m = gst_bus_pop(bus)) {
+    if (GST_MESSAGE_TYPE(m) == GST_MESSAGE_ERROR)
+      error = true;
+    if (GST_MESSAGE_TYPE(m) == GST_MESSAGE_ELEMENT) {
+      auto s = gst_message_get_structure(m);
+      if (gst_structure_has_name(s, "level")) {
+        auto levels = gst_structure_get_value(s, "peak");
+        if (levels && G_VALUE_HOLDS(levels, g_type_from_name("GValueArray"))) {
+          auto arr = (GValueArray *)g_value_get_boxed(levels);
+          for (unsigned j = 0; j < arr->n_values; j++)
+            peak = std::max(peak, unsigned(round(100 * pow(10, g_value_get_double(&arr->values[j]) / 20))));
+        }
+      }
+    }
+    gst_message_unref(m);
+  }
+  if (error || now_ms() - last > 4000) {
+    check(file.empty(), "Audio file failed");
+    halt(mic, sink);
+    retry = now_ms() + 500;
+    return;
+  }
+  if (!track.isOpen())
+    return;
+  while (auto sample = gst_app_sink_try_pull_sample(GST_APP_SINK(sink), 0)) {
+    auto b = gst_sample_get_buffer(sample);
+    rtc::binary data(gst_buffer_get_size(b));
+    gst_buffer_extract(b, 0, data.data(), data.size());
+    gst_sample_unref(sample);
+    track.sendFrame(std::move(data), rtc::FrameInfo(ts));
+    ts += 960;
+    last = now_ms();
+    ++packets;
+  }
+}
+Peer::Peer(bool local) {
+  rtc::Configuration cfg;
+  cfg.disableAutoNegotiation = true;
+  if (!local)
+    cfg.iceServers.emplace_back("stun:stun.l.google.com:19302");
+  pc = std::make_shared<rtc::PeerConnection>(cfg);
+  rtc::Description::Audio a("audio", rtc::Description::Direction::SendRecv);
+  a.addOpusCodec(111);
+  a.addSSRC(as, "audio", "skydive", "microphone");
+  audio = pc->addTrack(a);
+  rtc::Description::Video v("video", rtc::Description::Direction::SendOnly);
+  v.addH264Codec(120, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f");
+  v.addSSRC(vs, "video", "skydive", "screen");
+  video = pc->addTrack(v);
+  rtc::DataChannelInit init;
+  init.negotiated = true;
+  init.id = 0;
+  dc = pc->createDataChannel("", init);
+  auto box = inbox;
+  auto fail = [box] {
+    std::lock_guard l(box->lock);
+    box->failed = true;
+  };
+  pc->onStateChange([fail](auto state) {
+    if (state == rtc::PeerConnection::State::Failed || state == rtc::PeerConnection::State::Closed)
+      fail();
+  });
+  dc->onClosed(fail);
+  dc->onMessage([box](rtc::message_variant v) {
+    std::lock_guard l(box->lock);
+    std::visit(
+        [&](auto &data) {
+          if (data.size() > 65536 || box->messages.size() >= 4096)
+            box->failed = true;
+          else
+            box->messages.emplace_back((const char *)data.data(), data.size());
+        },
+        v);
+  });
+  audio->onMessage(
+      [box](rtc::binary b) {
+        std::lock_guard l(box->lock);
+        if (box->audio.size() >= 50)
+          box->audio.pop_front();
+        box->audio.push_back(std::move(b));
+      },
+      nullptr);
+}
+Peer::~Peer() {
+  pc->close();
+}
+string Peer::offer(const Pump &pump) {
+  pc->setLocalDescription(rtc::Description::Type::Offer);
+  auto end = now_ms() + 2000;
+  while (pc->gatheringState() != rtc::PeerConnection::GatheringState::Complete && now_ms() < end)
+    pump();
+  return string(pc->localDescription().value());
+}
+void Peer::answer(string sdp) {
+  rtc::Description description(sdp, "answer");
+  int h264 = -1;
+  for (int i = 0; i < description.mediaCount(); ++i) {
+    auto media = description.media(i);
+    auto ptr = std::get_if<rtc::Description::Media *>(&media);
+    if (!ptr || (*ptr)->isRemoved())
+      continue;
+    auto m = *ptr;
+    for (int pt : m->payloadTypes()) {
+      auto map = m->rtpMap(pt);
+      if (!map)
+        continue;
+      if (m->mid() == "video" && m->direction() == rtc::Description::Direction::RecvOnly &&
+          !g_ascii_strcasecmp(map->format.c_str(), "H264") && map->clockRate == 90000)
+        h264 = pt;
+      if (m->mid() == "audio" && !g_ascii_strcasecmp(map->format.c_str(), "opus") &&
+          map->clockRate == 48000)
+        opus = pt;
+    }
+  }
+  check(h264 >= 0, "H264 not negotiated");
+  auto cfg = std::make_shared<rtc::RtpPacketizationConfig>(vs, "video", h264, 90000);
+  auto h = std::make_shared<rtc::H264RtpPacketizer>(rtc::NalUnit::Separator::StartSequence, cfg, 1150);
+  h->addToChain(std::make_shared<rtc::RtcpSrReporter>(cfg));
+  h->addToChain(std::make_shared<rtc::RtcpNackResponder>());
+  video->setMediaHandler(h);
+  if (opus >= 0) {
+    auto acfg = std::make_shared<rtc::RtpPacketizationConfig>(as, "audio", opus, 48000);
+    auto handler = std::make_shared<rtc::OpusRtpPacketizer>(acfg);
+    handler->addToChain(std::make_shared<rtc::RtcpSrReporter>(acfg));
+    handler->addToChain(std::make_shared<rtc::RtcpReceivingSession>());
+    audio->setMediaHandler(handler);
+  }
+  pc->setRemoteDescription(std::move(description));
+}
+void Peer::send(const Packet &p) {
+  check(dc->isOpen() && p.data.size() <= dc->maxMessageSize(), "DataChannel unavailable");
+  if (p.binary)
+    dc->send((const std::byte *)p.data.data(), p.data.size());
+  else
+    dc->send(p.data);
+}
+void Peer::frame(Frame f) {
+  check(video->isOpen(), "Video unavailable");
+  video->sendFrame(std::move(f.bytes), rtc::FrameInfo(base + uint32_t(llround(f.at * 90))));
+}
+std::deque<string> Peer::poll(bool play) {
+  std::deque<string> events;
+  std::deque<rtc::binary> packets;
+  {
+    std::lock_guard l(inbox->lock);
+    check(!inbox->failed, "WebRTC disconnected");
+    events.swap(inbox->messages);
+    packets.swap(inbox->audio);
+  }
+  if (play && opus >= 0) {
+    for (auto &p : packets)
+      sound.receive(p, opus);
+    sound.tick(*audio);
+  }
+  return events;
+}
+void Peer::shutdown() {
+  sound.stop();
+  if (!dc->isOpen())
+    return;
+  send({encode(message("session.close"))});
+  auto end = now_ms() + 1000;
+  while (dc->isOpen() && now_ms() < end) {
+    for (auto &s : poll(false))
+      if (field(js::parse(s), "type") == "session.closed")
+        return;
+    g_usleep(3000);
+  }
+}

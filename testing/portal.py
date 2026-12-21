@@ -18,7 +18,7 @@ loop = GLib.MainLoop()
 
 
 def method(conn, sender, obj, interface, name, args, call):
-    global requests
+    global requests, session
     print(name, flush=True)
     if name == "ConnectToEIS" and requests <= 12:
         return call.return_dbus_error("org.freedesktop.DBus.Error.NotSupported", "No EIS")
@@ -42,6 +42,8 @@ def method(conn, sender, obj, interface, name, args, call):
         return call.return_value(V("()", ()))
     data = {}
     if name == "CreateSession":
+        session = path + "/session/" + sender[1:].replace(".", "_") + "/" + args.unpack()[0]["session_handle_token"]
+        register("Session", {}, {"Close": ("", "")})
         data["session_handle"] = V("s", session)
     else:
         assert args.unpack()[0] == session
@@ -50,7 +52,7 @@ def method(conn, sender, obj, interface, name, args, call):
         screen = {"mapping_id": V("s", "fixture-display"), "size": V("(ii)", (640, 360)), "position": V("(ii)", (0, 0))}
         data["streams"] = V("a(ua{sv})", [(node, screen)])
     requests += 1
-    handle = path + "/request/mock/r" + str(requests)
+    handle = path + "/request/" + sender[1:].replace(".", "_") + "/" + args.unpack()[-1]["handle_token"]
     call.return_value(V("(o)", (handle,)))
     code = int(name == "Start" and requests == 4)
     bus.emit_signal(sender, handle, "org.freedesktop.portal.Request",
@@ -78,7 +80,7 @@ register("RemoteDesktop", {"version": 2, "AvailableDeviceTypes": 3}, {
     "Start": ("o s a{sv}", "o"), "ConnectToEIS": ("o a{sv}", "h"),
     "NotifyPointerMotionAbsolute": ("o a{sv} u d d", ""),
     "NotifyPointerButton": ("o a{sv} i u", "")})
-register("ScreenCast", {"AvailableSourceTypes": 1, "AvailableCursorModes": 5}, {
+register("ScreenCast", {"version": 4, "AvailableSourceTypes": 1, "AvailableCursorModes": 5}, {
     "SelectSources": ("o a{sv}", "o"), "OpenPipeWireRemote": ("o a{sv}", "h")})
 register("Session", {}, {"Close": ("", "")})
 Gio.bus_own_name_on_connection(bus, "org.freedesktop.portal.Desktop", Gio.BusNameOwnerFlags.NONE,

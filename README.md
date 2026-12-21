@@ -5,25 +5,25 @@ Wayland or X11 desktop with text or voice.
 
 ## Setup & Build
 
-You'll need Skydive access, a ChatGPT sign-in through Codex, [Bun](https://bun.sh/)
+You'll need Skydive access, a ChatGPT sign-in through Codex
 and the [native dependencies](docs/guide.md#requirements).
 
 ```sh
-bun install
-bun run build
+cmake -S . -B build -G Ninja
+cmake --build build
 ```
 
 ## Usage
 
 ```sh
 # Interactive REPL with microphone
-bun run start
+./build/skydive-niri --mic --repl
 
 # Text only
-bun run cli --repl
+./build/skydive-niri --repl
 
 # Microphone with explicit reasoning effort
-bun run cli --effort medium --mic --repl
+./build/skydive-niri --effort medium --mic --repl
 ```
 
 Type a prompt to connect and send it. Press Ctrl+C to quit.
