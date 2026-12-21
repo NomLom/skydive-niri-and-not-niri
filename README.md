@@ -17,13 +17,13 @@ cmake --build build
 
 ```sh
 # Start with the microphone on
-./build/skydive-niri --mic
+./build/skydive-linux --mic
 
 # Use the terminal REPL with the microphone off
-./build/skydive-niri --repl
+./build/skydive-linux --repl
 
 # Send one prompt and exit
-./build/skydive-niri "Describe the active window"
+./build/skydive-linux "Describe the active window"
 ```
 
 By default the client opens the overlay and connects immediately. Screen

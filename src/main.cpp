@@ -42,7 +42,7 @@ static Settings parse(int argc, char **argv) {
       } else if (arg == "--effort")
         s.effort = value();
       else if (arg == "--help") {
-        std::cout << "skydive-niri [--mic] [--mic-target NAME] [--repl] [--new] [--effort LEVEL]\n"
+        std::cout << "skydive-linux [--mic] [--mic-target NAME] [--repl] [--new] [--effort LEVEL]\n"
                      "             [--timeout SECONDS] [--check-session] [--overlay-demo] [--] [PROMPT]\n"
                      "  By default, open the overlay and connect immediately with the microphone off.\n"
                      "  Screen sharing starts once connected.\n"
@@ -371,7 +371,7 @@ static int run(Settings s) {
     Desktop probe;
     select_backends(probe.caps, s.options);
   }
-  Database db(string(g_get_home_dir()) + "/.skydive-niri.sqlite3");
+  Database db(string(g_get_home_dir()) + "/.skydive-linux.sqlite3");
   std::unique_ptr<Connection> client;
   auto connect = [&](bool mic) {
     if (client)

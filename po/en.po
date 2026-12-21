@@ -1,8 +1,8 @@
-# English messages for the skydive-niri overlays.
+# English messages for the skydive-linux overlays.
 # SPDX-License-Identifier: MIT
 msgid ""
 msgstr ""
-"Project-Id-Version: skydive-niri\n"
+"Project-Id-Version: skydive-linux\n"
 "Report-Msgid-Bugs-To: \n"
 "POT-Creation-Date: 2026-12-21 22:06+0900\n"
 "PO-Revision-Date: 2026-12-20 21:16+0900\n"

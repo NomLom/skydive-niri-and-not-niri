@@ -74,7 +74,7 @@ A standard page response is a `memory.history.page` JSON event carrying a Base64
 
 ## Desktop and media lifecycle
 
-[`skydive-niri`](../src/main.cpp) owns a [desktop session](../src/desktop/desktop.cpp).
+[`skydive-linux`](../src/main.cpp) owns a [desktop session](../src/desktop/desktop.cpp).
 The session worker handles protocol events, local activity and input using
 its own thread-default GLib context. Each capture
 produces one Annex B H.264 access unit of at most 16 MiB, a monotonic acquisition

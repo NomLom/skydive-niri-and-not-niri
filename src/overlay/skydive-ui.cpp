@@ -17,7 +17,7 @@
 static void init_translations(void) {
     setlocale(LC_ALL, "");
     setlocale(LC_NUMERIC, "C");
-    const char *domain = "skydive-niri";
+    const char *domain = "skydive-linux";
     g_autofree char *exe = g_file_read_link("/proc/self/exe", NULL);
     if (exe) {
         g_autofree char *dir = g_path_get_dirname(exe);

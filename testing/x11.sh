@@ -15,13 +15,13 @@ read -r num < "$dir/display"
 [[ "$num" =~ ^[0-9]+$ ]] && kill -0 "$pid" || exit 1
 export DISPLAY=":$num" XDG_SESSION_TYPE=x11 GTK_IM_MODULE=gtk-im-context-simple SDN_TEST_DIR="$num"
 for arg in --repl test; do
-  if HOME=/nonexistent "$SDN_BUILD/skydive-niri" --input libei "$arg" 2>"$dir/error"; then exit 1; fi
+  if HOME=/nonexistent "$SDN_BUILD/skydive-linux" --input libei "$arg" 2>"$dir/error"; then exit 1; fi
   grep -q 'input.*unavailable' "$dir/error"
 done
 "$SDN_BUILD/integration-test" x11
 
 # The actual GTK window belongs to the client, including in the offline demo.
-HOME="$dir" "$SDN_BUILD/skydive-niri" --overlay-demo --overlay x11 &
+HOME="$dir" "$SDN_BUILD/skydive-linux" --overlay-demo --overlay x11 &
 demo=$!
 window=$(timeout 4 xdotool search --sync --onlyvisible --name '^sdn-controls$' | head -1)
 test -n "$window" && test "$(xdotool getwindowpid "$window")" = "$demo" || exit 1

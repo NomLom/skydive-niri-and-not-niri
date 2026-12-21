@@ -1,4 +1,4 @@
-# skydive-niri guide
+# skydive-linux guide
 
 The C++23 client runs in one process. GTK handles drawing and user input on
 the main thread. A worker manages the Skydive session, single-monitor capture,
@@ -34,44 +34,44 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ```
 
-The `skydive-niri` target includes the GTK overlay and builds the translations.
-Keep the generated `build/locale/` beside `build/skydive-niri` when copying
+The `skydive-linux` target includes the GTK overlay and builds the translations.
+Keep the generated `build/locale/` beside `build/skydive-linux` when copying
 the executable. The `gnome` target
 prepares the optional [GNOME Shell extension](#overlay-setup).
 
 ### Overlay translations
 
-The native overlay and GNOME extension share the `skydive-niri` gettext domain.
+The native overlay and GNOME extension share the `skydive-linux` gettext domain.
 [po/en.po](../po/en.po) is the first catalog. Both overlays use English source
 text when a translation is unavailable. Task titles, confirmation actions and
 drawing text from the session are displayed as received.
 
 Wrap new fixed UI strings in `_()` in either implementation, then run
-`cmake --build build --target i18n-update` to extract `build/skydive-niri.pot` and merge it into each
+`cmake --build build --target i18n-update` to extract `build/skydive-linux.pot` and merge it into each
 `po/*.po` file. Fill in new English entries and review any fuzzy matches.
 To start another language, run e.g.
-`msginit --input=build/skydive-niri.pot --locale=ja --output-file=po/ja.po`.
+`msginit --input=build/skydive-linux.pot --locale=ja --output-file=po/ja.po`.
 Commit the `.po` files. Both UI builds compile them into
-`build/locale/<language>/LC_MESSAGES/skydive-niri.mo`. Run `ctest --test-dir build -R "gettext|catalog"` to check
+`build/locale/<language>/LC_MESSAGES/skydive-linux.mo`. Run `ctest --test-dir build -R "gettext|catalog"` to check
 the catalogs and English coverage.
 
 ## Usage
 
 ```bash
 # Open the overlay and connect
-./build/skydive-niri
-./build/skydive-niri --mic
-./build/skydive-niri --mic-target NAME
+./build/skydive-linux
+./build/skydive-linux --mic
+./build/skydive-linux --mic-target NAME
 
 # Use the terminal REPL
-./build/skydive-niri --repl
-./build/skydive-niri --repl --mic --effort medium
+./build/skydive-linux --repl
+./build/skydive-linux --repl --mic --effort medium
 
 # Or with explicit options
-./build/skydive-niri --timeout 25 "Describe the active window"
-./build/skydive-niri --capture pipewire --input notify --repl
-./build/skydive-niri --input multi-seat --overlay wayland --repl
-./build/skydive-niri --activity evdev --repl
+./build/skydive-linux --timeout 25 "Describe the active window"
+./build/skydive-linux --capture pipewire --input notify --repl
+./build/skydive-linux --input multi-seat --overlay wayland --repl
+./build/skydive-linux --activity evdev --repl
 ```
 
 With no prompt or `--repl`, the client opens the overlay immediately and
@@ -110,7 +110,7 @@ If two clients open the same account's history, the latest confirmed connection
 owns the SQLite writer. A superseded client cannot commit further changes or
 request more archive data. Reconnect it to use the latest state.
 
-The local SQLite file (`~/.skydive-niri.sqlite3`) also stores the synchronized task, file and item records,
+The local SQLite file (`~/.skydive-linux.sqlite3`) also stores the synchronized task, file and item records,
 and any attachment bytes the server supplies. Treat it as private data. During
 restore the client can send these records and attachments back to the service.
 Only attachments cited by files in the restore snapshot are available for retrieval.
@@ -205,7 +205,7 @@ and use the same input method and keyboard layout as in other GTK 3 apps.
 While composing, Enter can commit a conversion. Press Enter again to send.
 The entry supports selection, clipboard shortcuts and Unicode editing.
 
-Run `./build/skydive-niri --overlay-demo` to preview GTK without signing in
+Run `./build/skydive-linux --overlay-demo` to preview GTK without signing in
 or sharing the desktop. Add `--overlay x11` to preview the X11 overlay on a
 Wayland desktop with XWayland. Press Ctrl+C to exit.
 
