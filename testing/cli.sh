@@ -18,6 +18,25 @@ expect_connection --mic
 expect_connection --mic-target test
 expect_connection hello
 
+for level in xlow low medium high xhigh default; do
+  printf '/effort %s\nexit\n' "$level" |
+    "$client" --effort "$level" --repl >"$dir/output" 2>"$dir/error"
+  grep -Fq "[effort] $level on next connection" "$dir/output"
+done
+
+for level in '' invalid HIGH 'low high'; do
+  if "$client" --effort "$level" --help >/dev/null 2>"$dir/error"; then exit 1; fi
+  grep -Fq 'Invalid effort level' "$dir/error"
+
+  # Missing and invalid levels stay local and leave the REPL usable.
+  printf '/effort %s\n/effort medium\nexit\n' "$level" |
+    "$client" --repl >"$dir/output" 2>"$dir/error"
+  grep -Fq 'Invalid effort level' "$dir/error"
+  test "$(grep -Fc '[effort]' "$dir/output")" -eq 1
+  grep -Fq '[effort] medium on next connection' "$dir/output"
+  if grep -Fq 'Cannot open ~/.codex/auth.json' "$dir/error"; then exit 1; fi
+done
+
 if "$client" --timeout 1 "" </dev/null 2>"$dir/error"; then exit 1; fi
 grep -Fq '8192 UTF-8 bytes' "$dir/error"
 

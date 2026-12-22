@@ -86,6 +86,10 @@ the connection immediately. After `/disconnect` or `/new`, the REPL waits for
 another prompt or `/mic`. `/disconnect`, `/new` and `exit` interrupt a running command,
 including a sleep, a review or a long sequence of keystrokes.
 
+`--effort LEVEL` and `/effort LEVEL` accept `xlow`, `low`, `medium`, `high`,
+`xhigh` and `default`. The client starts with `xlow`. Use `default` to let
+the server choose. REPL changes take effect on the next connection.
+
 Text prompts must contain 1–8,192 UTF-8 bytes. The overlay and REPL report
 invalid input and keep the session open. Passing an explicit empty prompt such
 as `skydive-linux ""` fails validation before connecting.

@@ -6,12 +6,24 @@
 #include <readline/history.h>
 #include <gst/gst.h>
 #include <utility>
+
+static constexpr string_view effortLevels[] = {"xlow", "low", "medium", "high", "xhigh", "default"};
+static const string effortOptions = std::ranges::to<string>(effortLevels | std::views::join_with('|'));
+static const string effortError = "Invalid effort level. Expected " + effortOptions;
+
 struct Settings {
   Options options;
   string effort = "xlow", target;
   std::optional<string> prompt;
   bool mic{}, fresh{}, diagnostic{}, repl{}, demo{};
   double timeout = 25;
+
+  bool setEffort(string_view level) {
+    if (!std::ranges::contains(effortLevels, level))
+      return false;
+    effort = level;
+    return true;
+  }
 };
 static Settings parse(int argc, char **argv) {
   Settings s;
@@ -42,7 +54,7 @@ static Settings parse(int argc, char **argv) {
         s.timeout = std::stod(value());
         check(std::isfinite(s.timeout) && s.timeout > 0);
       } else if (arg == "--effort")
-        s.effort = value();
+        check(s.setEffort(value()), effortError);
       else if (arg == "--help") {
         std::cout << "skydive-linux [--mic] [--mic-target NAME] [--repl] [--new] [--effort LEVEL]\n"
                      "             [--timeout SECONDS] [--check-session] [--overlay-demo] [--] [PROMPT]\n"
@@ -52,6 +64,7 @@ static Settings parse(int argc, char **argv) {
                      "  --repl             Start the terminal REPL. Mic flags connect immediately.\n"
                      "  --mic              Connect with the microphone on.\n"
                      "  --mic-target NAME  Enable the microphone using the specified source.\n";
+        std::cout << "  --effort LEVEL     " << effortOptions << '\n';
         for (auto &[role, names] : choices) {
           std::cout << "  --" << role;
           for (auto &n : names)
@@ -510,9 +523,13 @@ static int run(Settings s) {
         std::cout << js::serialize(row) << '\n';
       return;
     }
-    if (line.starts_with("/effort ")) {
-      s.effort = line.substr(8);
-      std::cout << "[effort] " << s.effort << " on next connection\n";
+    auto separator = line.find_first_of(" \t");
+    if (string_view(line).substr(0, separator) == "/effort") {
+      auto first = line.find_first_not_of(" \t", separator);
+      if (first == string::npos || !s.setEffort(string_view(line).substr(first)))
+        std::cerr << effortError << '\n';
+      else
+        std::cout << "[effort] " << s.effort << " on next connection\n";
       return;
     }
     if (!validatePrompt(line)) {

@@ -37,7 +37,7 @@ sharing starts once the session is ready.
 - `/frame` — send the current screen frame
 - `/tasks` / `/history` — show recent tasks or history entries
 - `/sync` — show sync status
-- `/effort <xlow|low|medium|high|xhigh>` — set reasoning effort for the next connection
+- `/effort <xlow|low|medium|high|xhigh|default>` — set reasoning effort for the next connection
 - `/new` — disconnect and start a fresh history on the next connection
 - `/disconnect` — close the session and stay in the REPL
 - `exit` / `quit` — close the session and exit
