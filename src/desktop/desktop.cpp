@@ -194,10 +194,7 @@ void Desktop::open(const Options &selection, const Options &forced) {
        app.activity == ActivityBackend::Evdev) &&
       !backends->monitor.active())
     throw std::runtime_error("Direct access requires the active unlocked local session");
-  auto &source = backends->source();
-  if (!source.openCapture())
-    throw BackendError("Capture initialization failed");
-  backends->encoder.emplace(backends->context, source);
+  backends->capture = makeCapture(backends->context, backends->source().openCapture());
   backends->input.open(backends->device());
   if (!backends->monitor.open() || app.quit)
     throw BackendError("Desktop initialization failed");
@@ -217,6 +214,7 @@ void Desktop::tick() {
   backends->context.availability();
 }
 Desktop::~Desktop() {
+  stopCapture();
   release();
 }
 bool Desktop::inputPending() const {
@@ -240,9 +238,9 @@ bool Desktop::perform(const InputAction &action, double at) {
 void Desktop::stopCapture() {
   backends->context.captureStop.request_stop();
 }
-Frame Desktop::capture() {
-  check(backends->encoder.has_value());
-  return backends->encoder->capture();
+CaptureTask Desktop::captureTask() const {
+  check(bool(backends->capture));
+  return backends->capture;
 }
 bool Desktop::permits(int kind, double at) const {
   const auto &app = state_;

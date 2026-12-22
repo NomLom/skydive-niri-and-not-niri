@@ -8,38 +8,13 @@
 #include <X11/extensions/shape.h>
 #include <sys/shm.h>
 
-struct XDisplayImpl final : DisplayBackend {
-  DesktopState &app;
-  explicit XDisplayImpl(DesktopState &state) : app(state) {}
-  Display *display{}, *video{};
+struct XVideo final : NativeResource {
+  DesktopState app{};
+  Display *video{};
   XImage *shared{};
   XShmSegmentInfo segment{};
 
-  bool native(void) {
-    int opcode, event, error;
-    return !getenv("WAYLAND_DISPLAY") && g_strcmp0(getenv("XDG_SESSION_TYPE"), "wayland") != 0 &&
-           !XQueryExtension(display, "XWAYLAND", &opcode, &event, &error);
-  }
-  void probe(Capabilities *caps) override {
-    if (!getenv("DISPLAY"))
-      return;
-    display = XOpenDisplay(nullptr);
-    x11::ErrorTrap trap(display);
-    if (!display)
-      return;
-    int ev, err;
-    XVisualInfo info;
-    if (XMatchVisualInfo(display, DefaultScreen(display), 32, TrueColor, &info) &&
-        XShapeQueryExtension(display, &ev, &err))
-      offer(caps, "overlay", "x11");
-    if (!native())
-      return;
-    offer(caps, "capture", "x11");
-    auto test = xcb_get_extension_data(XGetXCBConnection(display), &xcb_test_id);
-    if (test && test->present)
-      offer(caps, "input", "xtest");
-  }
-  bool geometry(Display *d, bool setup) {
+  static bool geometry(Display *d, DesktopState &app, bool setup) {
     Window root = DefaultRootWindow(d);
     XWindowAttributes attrs;
     if (!XGetWindowAttributes(d, root, &attrs)) {
@@ -99,27 +74,25 @@ struct XDisplayImpl final : DisplayBackend {
     XDestroyImage(shared);
     shared = NULL;
   }
-  bool openCapture(void) override {
-    x11::ErrorTrap inputTrap(display);
-    if (!display || !native())
-      throw UnsupportedBackend("capture", "Not a native X11 server");
+  void open(DesktopState &state) {
     video = XOpenDisplay(nullptr);
     x11::ErrorTrap trap(video);
     if (!video)
       throw UnsupportedBackend("capture", "Cannot open X11 video connection");
-    if (!geometry(video, true))
+    if (!geometry(video, state, true))
       throw UnsupportedBackend("capture", "Cannot map the requested X11 display");
+    app = state;
     if (!XShmQueryExtension(video))
-      return true;
+      return;
     int screen = DefaultScreen(video);
     shared = XShmCreateImage(video, DefaultVisual(video, screen), DefaultDepth(video, screen), ZPixmap,
                              NULL, &segment, app.w, app.h);
     if (!shared)
-      return true;
+      return;
     segment.shmid = shmget(IPC_PRIVATE, (size_t)shared->bytes_per_line * app.h, IPC_CREAT | 0600);
     if (segment.shmid < 0) {
       drop_shm();
-      return true;
+      return;
     }
     segment.shmaddr = shared->data = (char *)shmat(segment.shmid, NULL, 0);
     trap.failed = false;
@@ -128,11 +101,10 @@ struct XDisplayImpl final : DisplayBackend {
     shmctl(segment.shmid, IPC_RMID, NULL);
     if (!ok || trap.failed)
       drop_shm();
-    return true;
   }
-  bool grab(Image *im) override {
+  bool grab(Image *im) {
     x11::ErrorTrap trap(video);
-    if (!geometry(video, false))
+    if (!geometry(video, app, false))
       return false;
     Window root = DefaultRootWindow(video);
     im->at = now_ms();
@@ -154,6 +126,51 @@ struct XDisplayImpl final : DisplayBackend {
       XDestroyImage(x);
     return im->pixels != NULL;
   }
+  ~XVideo() {
+    x11::ErrorTrap trap(video);
+    drop_shm();
+    if (video)
+      XCloseDisplay(video);
+  }
+};
+
+struct XDisplayImpl final : DisplayBackend {
+  DesktopState &app;
+  explicit XDisplayImpl(DesktopState &state) : app(state) {}
+  Display *display{};
+
+  bool native(void) {
+    int opcode, event, error;
+    return !getenv("WAYLAND_DISPLAY") && g_strcmp0(getenv("XDG_SESSION_TYPE"), "wayland") != 0 &&
+           !XQueryExtension(display, "XWAYLAND", &opcode, &event, &error);
+  }
+  void probe(Capabilities *caps) override {
+    if (!getenv("DISPLAY"))
+      return;
+    display = XOpenDisplay(nullptr);
+    x11::ErrorTrap trap(display);
+    if (!display)
+      return;
+    int ev, err;
+    XVisualInfo info;
+    if (XMatchVisualInfo(display, DefaultScreen(display), 32, TrueColor, &info) &&
+        XShapeQueryExtension(display, &ev, &err))
+      offer(caps, "overlay", "x11");
+    if (!native())
+      return;
+    offer(caps, "capture", "x11");
+    auto test = xcb_get_extension_data(XGetXCBConnection(display), &xcb_test_id);
+    if (test && test->present)
+      offer(caps, "input", "xtest");
+  }
+  Grab openCapture() override {
+    x11::ErrorTrap trap(display);
+    if (!display || !native())
+      throw UnsupportedBackend("capture", "Not a native X11 server");
+    auto reader = std::make_unique<XVideo>();
+    reader->open(app);
+    return [reader = std::move(reader)](Image *im) { return reader->grab(im); };
+  }
   bool openInput(void) override {
     x11::ErrorTrap trap(display);
     if (!display || !native() ||
@@ -165,7 +182,7 @@ struct XDisplayImpl final : DisplayBackend {
   bool send(int type, int code, int a, int b) override {
     x11::ErrorTrap trap(display);
     if (app.capture == CaptureBackend::X11 && (type == MOVE || type == SCROLL || a) &&
-        !geometry(display, false))
+        !XVideo::geometry(display, app, false))
       return false;
     if (trap.failed)
       return false;
@@ -208,10 +225,6 @@ struct XDisplayImpl final : DisplayBackend {
     return ok && !xcb_connection_has_error(connection);
   }
   ~XDisplayImpl() override {
-    x11::ErrorTrap videoTrap(video);
-    drop_shm();
-    if (video)
-      XCloseDisplay(video);
     x11::ErrorTrap trap(display);
     if (display)
       XCloseDisplay(display);

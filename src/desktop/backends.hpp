@@ -41,11 +41,13 @@ struct NativeResource {
   NativeResource(const NativeResource &) = delete;
   NativeResource &operator=(const NativeResource &) = delete;
 };
+// The reader can outlive the desktop on a blocked native call. It owns the
+// video connection or frame buffer and never borrows session or input state.
+using Grab = std::move_only_function<bool(Image *)>;
 struct CaptureSource : NativeResource {
   virtual ~CaptureSource() = default;
   virtual void probe(Capabilities *) = 0;
-  virtual bool openCapture() = 0;
-  virtual bool grab(Image *) = 0;
+  virtual Grab openCapture() = 0;
 };
 struct InputDevice : NativeResource {
   virtual ~InputDevice() = default;
@@ -72,8 +74,7 @@ class PipeWire {
 public:
   explicit PipeWire(DesktopContext &);
   ~PipeWire();
-  bool open(int fd, uint32_t node);
-  bool grab(Image *);
+  Grab open(int fd, uint32_t node);
   void poll();
   void expect(int x, int y);
   void cancelExpectation();
@@ -92,15 +93,7 @@ public:
   void poll();
 };
 
-class VideoEncoder {
-  struct Codec;
-  std::unique_ptr<Codec> codec;
-
-public:
-  VideoEncoder(DesktopContext &, CaptureSource &);
-  ~VideoEncoder();
-  Frame capture();
-};
+CaptureTask makeCapture(DesktopContext &, Grab);
 
 class InputController {
   struct State;
@@ -134,7 +127,7 @@ struct Desktop::Backends {
   std::unique_ptr<InputDevice> uinput;
   ActivityMonitor monitor;
   InputController input;
-  std::optional<VideoEncoder> encoder;
+  CaptureTask capture;
   explicit Backends(Desktop &desktop);
   CaptureSource &source();
   InputDevice &device();

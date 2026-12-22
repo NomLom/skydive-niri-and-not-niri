@@ -4,6 +4,7 @@
 #include <variant>
 #include <vector>
 #include <deque>
+#include <functional>
 #include <map>
 #include <set>
 #include <optional>
@@ -30,6 +31,7 @@ struct Frame {
   double at;
   int64_t ntp;
 };
+using CaptureTask = std::function<Frame()>;
 
 struct Activity {
   string kind;
@@ -137,7 +139,7 @@ struct Desktop {
   bool releaseHeld();
   void release();
   bool buttonHeld() const;
-  Frame capture();
+  CaptureTask captureTask() const;
   void stopCapture();
   bool ready() const { return state_.open && !state_.quit; }
 

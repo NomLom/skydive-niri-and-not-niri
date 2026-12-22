@@ -1,4 +1,4 @@
-#include "protocol.hpp"
+#include "event_loop.hpp"
 #include "desktop/backends.hpp"
 struct DesktopTest {
   static bool badKey(Desktop &d) { return d.backends->device().send(KEY, -8, 1, 0); }
@@ -45,12 +45,16 @@ static void actOn(CommandExecutor &controls, string type, Object fields) {
   });
 }
 static Frame frame(Desktop &d) {
-  auto f = d.capture();
+  CaptureJob job;
+  job.launch(d.captureTask());
+  std::optional<Frame> result;
+  waitFor([&] { return (result = job.take(d.state())).has_value(); }, 8500);
+  auto &f = *result;
   check(f.bytes.size() > 4);
   auto data = (unsigned char *)f.bytes.data();
   for (size_t i = 3; i < f.bytes.size(); i++)
     if (data[i - 3] == 0 && data[i - 2] == 0 && data[i - 1] == 1 && (data[i] & 31) == 5)
-      return f;
+      return std::move(f);
   throw std::runtime_error("Missing IDR");
 }
 // Use the real Notify queue with the mock portal delaying replies.

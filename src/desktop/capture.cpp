@@ -7,11 +7,11 @@ extern "C" {
 #include <fcntl.h>
 #include <math.h>
 
-struct VideoEncoder::Codec : NativeResource {
-  DesktopContext &owner;
-  DesktopState &app;
-  CaptureSource &source;
-  Codec(DesktopContext &ctx, CaptureSource &source) : owner(ctx), app(ctx.state), source(source) {}
+struct VideoEncoder : NativeResource {
+  std::stop_token stop;
+  Grab grab;
+  int width{}, height{};
+  VideoEncoder(std::stop_token stop, Grab grab) : stop(stop), grab(std::move(grab)) {}
 
   x264_t *encoder{};
   x264_picture_t pic{};
@@ -21,11 +21,11 @@ struct VideoEncoder::Codec : NativeResource {
   bool encode(Frame &frame, Image *im) {
     if (!im->pixels || im->w <= 0 || im->h <= 0 || im->w > 16384 || im->h > 16384 || !isfinite(im->at))
       return false;
-    scale = sws_getCachedContext(scale, im->w, im->h, im->format, app.video_w, app.video_h,
-                                 AV_PIX_FMT_YUV420P, SWS_FAST_BILINEAR, NULL, NULL, NULL);
+    scale = sws_getCachedContext(scale, im->w, im->h, im->format, width, height, AV_PIX_FMT_YUV420P,
+                                 SWS_FAST_BILINEAR, NULL, NULL, NULL);
     const uint8_t *src[] = {im->pixels.get(), NULL, NULL, NULL};
     int strides[] = {im->stride, 0, 0, 0};
-    if (!scale || sws_scale(scale, src, strides, 0, im->h, pic.img.plane, pic.img.i_stride) != app.video_h)
+    if (!scale || sws_scale(scale, src, strides, 0, im->h, pic.img.plane, pic.img.i_stride) != height)
       return false;
     x264_nal_t *nal;
     int count = 0;
@@ -44,22 +44,21 @@ struct VideoEncoder::Codec : NativeResource {
   Frame capture() {
     Image im{};
     Frame frame{};
-    bool ok =
-        !owner.captureStop.stop_requested() && source.grab(&im) && !owner.captureStop.stop_requested();
+    bool ok = !stop.stop_requested() && grab(&im) && !stop.stop_requested();
     if (!ok || !encode(frame, &im))
       throw BackendError("No valid frame from selected output");
     return frame;
   }
-  void open() {
+  void open(DesktopState &app) {
     if (app.w < 2 || app.h < 2 || app.w > 16384 || app.h > 16384)
       throw BackendError("Invalid display dimensions");
     double factor = MIN(1280. / app.w, 1280. / app.h);
-    app.video_w = MAX(2, 2 * (int)round(app.w * factor / 2));
-    app.video_h = MAX(2, 2 * (int)round(app.h * factor / 2));
+    width = app.video_w = MAX(2, 2 * (int)round(app.w * factor / 2));
+    height = app.video_h = MAX(2, 2 * (int)round(app.h * factor / 2));
     x264_param_t p;
     x264_param_default_preset(&p, "ultrafast", "zerolatency");
-    p.i_width = app.video_w;
-    p.i_height = app.video_h;
+    p.i_width = width;
+    p.i_height = height;
     p.i_csp = X264_CSP_I420;
     p.i_threads = 1;
     p.i_keyint_max = 1;
@@ -70,10 +69,10 @@ struct VideoEncoder::Codec : NativeResource {
     p.i_log_level = X264_LOG_ERROR;
     x264_param_apply_profile(&p, "baseline");
     encoder = x264_encoder_open(&p);
-    if (!encoder || x264_picture_alloc(&pic, X264_CSP_I420, app.video_w, app.video_h) < 0)
+    if (!encoder || x264_picture_alloc(&pic, X264_CSP_I420, width, height) < 0)
       throw BackendError("Cannot initialize H.264");
   }
-  ~Codec() {
+  ~VideoEncoder() {
     if (encoder) {
       x264_encoder_close(encoder);
       x264_picture_clean(&pic);
@@ -81,11 +80,10 @@ struct VideoEncoder::Codec : NativeResource {
     sws_freeContext(scale);
   }
 };
-VideoEncoder::VideoEncoder(DesktopContext &ctx, CaptureSource &source)
-    : codec(std::make_unique<Codec>(ctx, source)) {
-  codec->open();
-}
-VideoEncoder::~VideoEncoder() = default;
-Frame VideoEncoder::capture() {
-  return codec->capture();
+CaptureTask makeCapture(DesktopContext &ctx, Grab grab) {
+  if (!grab)
+    throw BackendError("Capture initialization failed");
+  auto encoder = std::make_shared<VideoEncoder>(ctx.captureStop.get_token(), std::move(grab));
+  encoder->open(ctx.state);
+  return [encoder] { return encoder->capture(); };
 }

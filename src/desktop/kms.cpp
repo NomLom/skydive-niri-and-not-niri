@@ -7,22 +7,10 @@
 #include <sys/mman.h>
 #include <linux/dma-buf.h>
 
-struct DrmSource final : CaptureSource {
-  DesktopState &app;
-  const OutputMapper &mapOutput;
-  DrmSource(DesktopState &state, const OutputMapper &map) : app(state), mapOutput(map) {}
+struct DrmVideo final : NativeResource {
   FileDescriptor card;
   uint32_t crtc{};
-  void probe(Capabilities *caps) override {
-    for (int i = 0; i < 64; i++) {
-      char path[64];
-      snprintf(path, sizeof path, "/dev/dri/card%d", i);
-      if (access(path, R_OK) == 0) {
-        offer(caps, "capture", "drm");
-        return;
-      }
-    }
-  }
+  int width{}, height{};
   bool scan(bool init) {
     uint32_t found = 0;
     drmModeRes *res = drmModeGetResources(card.get());
@@ -37,10 +25,10 @@ struct DrmSource final : CaptureSource {
           break;
         }
         if (init) {
-          app.w = c->width;
-          app.h = c->height;
+          width = c->width;
+          height = c->height;
           found = c->crtc_id;
-        } else if (c->width == (unsigned)app.w && c->height == (unsigned)app.h)
+        } else if (c->width == (unsigned)width && c->height == (unsigned)height)
           found = c->crtc_id;
         else {
           drmModeFreeCrtc(c);
@@ -85,10 +73,10 @@ struct DrmSource final : CaptureSource {
                eq(pr->name, "CRTC_Y")) &&
               v)
             identity = false;
-          if ((eq(pr->name, "SRC_W") && v != (uint64_t)app.w << 16) ||
-              (eq(pr->name, "SRC_H") && v != (uint64_t)app.h << 16) ||
-              (eq(pr->name, "CRTC_W") && v != (uint64_t)app.w) ||
-              (eq(pr->name, "CRTC_H") && v != (uint64_t)app.h))
+          if ((eq(pr->name, "SRC_W") && v != (uint64_t)width << 16) ||
+              (eq(pr->name, "SRC_H") && v != (uint64_t)height << 16) ||
+              (eq(pr->name, "CRTC_W") && v != (uint64_t)width) ||
+              (eq(pr->name, "CRTC_H") && v != (uint64_t)height))
             identity = false;
           drmModeFreeProperty(pr);
         }
@@ -104,7 +92,7 @@ struct DrmSource final : CaptureSource {
     drmModeFreePlaneResources(planes);
     return ok ? fb : 0;
   }
-  bool grab(Image *im) override {
+  bool grab(Image *im) {
     im->at = now_ms();
     if (!scan(false))
       return false;
@@ -115,8 +103,8 @@ struct DrmSource final : CaptureSource {
     if (!f)
       return false;
     int dma = -1;
-    if (f->handles[0] && !f->handles[1] && !f->offsets[0] && f->width == (unsigned)app.w &&
-        f->height == (unsigned)app.h && (f->flags & DRM_MODE_FB_MODIFIERS) &&
+    if (f->handles[0] && !f->handles[1] && !f->offsets[0] && f->width == (unsigned)width &&
+        f->height == (unsigned)height && (f->flags & DRM_MODE_FB_MODIFIERS) &&
         f->modifier == DRM_FORMAT_MOD_LINEAR &&
         (f->pixel_format == DRM_FORMAT_XRGB8888 || f->pixel_format == DRM_FORMAT_ARGB8888) &&
         f->pitches[0] >= f->width * 4 && f->pitches[0] <= 65536 &&
@@ -127,8 +115,8 @@ struct DrmSource final : CaptureSource {
       if (ptr != MAP_FAILED) {
         struct dma_buf_sync sync = {.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ};
         if (!ioctl(dma, DMA_BUF_IOCTL_SYNC, &sync)) {
-          im->w = app.w;
-          im->h = app.h;
+          im->w = width;
+          im->h = height;
           im->stride = f->pitches[0];
           im->format = AV_PIX_FMT_BGR0;
           im->copy(ptr, size);
@@ -148,7 +136,25 @@ struct DrmSource final : CaptureSource {
     drmModeFreeFB2(f);
     return im->pixels != NULL;
   }
-  bool openCapture(void) override {
+};
+
+struct DrmSource final : CaptureSource {
+  DesktopState &app;
+  const OutputMapper &mapOutput;
+  DrmSource(DesktopState &state, const OutputMapper &map) : app(state), mapOutput(map) {}
+  void probe(Capabilities *caps) override {
+    for (int i = 0; i < 64; i++) {
+      char path[64];
+      snprintf(path, sizeof path, "/dev/dri/card%d", i);
+      if (access(path, R_OK) == 0) {
+        offer(caps, "capture", "drm");
+        return;
+      }
+    }
+  }
+  Grab openCapture() override {
+    auto reader = std::make_unique<DrmVideo>();
+    auto &card = reader->card;
     if (getenv("SDN_OUTPUT"))
       throw BackendError("DRM only supports one display without output selection");
     for (int i = 0; i < 64; i++) {
@@ -171,17 +177,20 @@ struct DrmSource final : CaptureSource {
       }
       card = FileDescriptor(fd);
     }
-    if (card.get() < 0 || drmSetClientCap(card.get(), DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1) || !scan(true))
+    if (card.get() < 0 || drmSetClientCap(card.get(), DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1) ||
+        !reader->scan(true))
       throw BackendError("DRM requires one accessible active output");
+    app.w = reader->width;
+    app.h = reader->height;
     app.single = true;
-    app.name = "crtc-" + std::to_string(crtc);
+    app.name = "crtc-" + std::to_string(reader->crtc);
     if (getenv("WAYLAND_DISPLAY") && (!mapOutput(NULL) || !app.single))
       throw BackendError("Cannot map DRM output");
     Image im{};
-    if (!grab(&im))
+    if (!reader->grab(&im))
       throw BackendError("DRM requires a readable linear primary plane");
 
-    return true;
+    return [reader = std::move(reader)](Image *im) { return reader->grab(im); };
   }
 };
 std::unique_ptr<CaptureSource> makeDrm(DesktopState &state, const OutputMapper &map) {

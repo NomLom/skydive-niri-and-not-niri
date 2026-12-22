@@ -85,8 +85,13 @@ work, releases held input and signals any capture in progress to stop.
 The session worker handles protocol events, local activity and input using
 its own thread-default GLib context. Each capture
 produces one Annex B H.264 access unit of at most 16 MiB, a monotonic acquisition
-time and an NTP timestamp. The client allows one capture in flight, checks its
-generation before sending, and waits for capture to finish before closing the display.
+time and an NTP timestamp. The client allows one capture in flight and checks
+its generation before sending. When device loss pauses control, the client
+discards both frames and errors from that capture, even after devices return.
+A capture still blocked after eight seconds times out. The capture task owns
+the encoder and the video reader or PipeWire frame buffer. Session shutdown
+requests cancellation and releases input without waiting for a blocked read.
+If the native call returns later, the task releases its resources on exit.
 The input backend checks freshness and held state immediately before injecting input.
 
 [libdatachannel](../src/media.cpp) negotiates WebRTC, packetizes H.264 and

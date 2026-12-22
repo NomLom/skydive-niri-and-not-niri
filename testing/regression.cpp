@@ -6,6 +6,11 @@
 #include <zlib.h>
 #include "desktop/backends.hpp"
 struct DesktopTest {
+  static std::stop_token capture(Desktop &d, Grab grab) {
+    auto &ctx = d.backends->context;
+    d.backends->capture = makeCapture(ctx, std::move(grab));
+    return ctx.captureStop.get_token();
+  }
   static void connect(Desktop &d, InputDevice &device) { d.backends->input.open(device); }
 };
 namespace {
@@ -1385,15 +1390,70 @@ TEST_P(StopSession, ReplStopsActiveWork) {
 INSTANTIATE_TEST_SUITE_P(Commands, StopSession,
                          testing::Combine(testing::Values("/disconnect", "/new", "exit"), testing::Bool()));
 
+std::optional<Frame> finishCapture(CaptureJob &job, const DesktopState &app) {
+  auto end = monotonicNow() + 2s;
+  while (job.pending()) {
+    if (auto frame = job.take(app))
+      return frame;
+    check(monotonicNow() < end, "Capture did not settle");
+    std::this_thread::yield();
+  }
+  return {};
+}
 TEST(Desktop, FirstCaptureError) {
   CaptureJob job;
   job.launch([]() -> Frame { throw std::runtime_error("Unsupported format"); });
-  EXPECT_THROW(
-      {
-        while (!job.take())
-          std::this_thread::yield();
-      },
-      BackendError);
+  EXPECT_THROW(finishCapture(job, {}), BackendError);
+}
+TEST(Desktop, PausedCaptureFailureDoesNotEndSession) {
+  DesktopState app{};
+  CaptureJob job;
+  job.launch([]() -> Frame { throw BackendError("No valid frame from selected output"); });
+  app.paused = true;
+  EXPECT_FALSE(finishCapture(job, app));
+  app.paused = false;
+  app.restored_at = now_ms();
+  job.launch([] { return Frame{.at = now_ms()}; });
+  EXPECT_TRUE(finishCapture(job, app));
+}
+TEST(Desktop, CaptureFailureDeliveredAfterResumeIsDiscarded) {
+  CaptureJob job;
+  auto started = monotonicNow() - 1s;
+  job.launch([]() -> Frame { throw BackendError("Interrupted capture"); }, started);
+  DesktopState app{.restored_at = now_ms()};
+  EXPECT_FALSE(finishCapture(job, app));
+  // The first capture started after recovery still reports a real backend error.
+  job.launch([]() -> Frame { throw BackendError("Unsupported format"); });
+  EXPECT_THROW(finishCapture(job, app), BackendError);
+}
+TEST(Desktop, CaptureTimeoutDoesNotWaitForBlockedWorker) {
+  std::promise<void> entered, unblock, finished;
+  auto running = entered.get_future();
+  auto done = finished.get_future();
+  std::stop_token stop;
+  TimePoint shutdown;
+  {
+    Desktop desktop(DesktopState{.w = 1280, .h = 720});
+    stop = DesktopTest::capture(desktop, [started = std::move(entered), gate = unblock.get_future(),
+                                          complete = std::move(finished)](Image *) mutable {
+      started.set_value();
+      gate.wait_for(2s);
+      complete.set_value_at_thread_exit();
+      return false;
+    });
+    CaptureJob job;
+    auto now = monotonicNow();
+    job.launch(desktop.captureTask(), now);
+    ASSERT_EQ(running.wait_for(1s), std::future_status::ready);
+    EXPECT_FALSE(job.take(desktop.state(), now + 7999ms));
+    shutdown = monotonicNow();
+    EXPECT_THROW(job.take(desktop.state(), now + 8s), BackendError);
+  }
+  EXPECT_LT(monotonicNow() - shutdown, 500ms);
+  EXPECT_TRUE(stop.stop_requested());
+  EXPECT_EQ(done.wait_for(0s), std::future_status::timeout);
+  unblock.set_value();
+  EXPECT_EQ(done.wait_for(1s), std::future_status::ready);
 }
 TEST(Media, PlaybackFailureIsLocal) {
   gst_init(nullptr, nullptr);

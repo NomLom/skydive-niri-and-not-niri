@@ -17,7 +17,6 @@ struct PortalImpl final : DisplayBackend {
   PortalImpl(DesktopContext &ctx, PipeWire &stream, const OutputMapper &map)
       : owner(ctx), app(ctx.state), pipewire(stream), mapOutput(map) {}
   bool openInput() override { return session || sender; }
-  bool grab(Image *image) override { return pipewire.grab(image); }
   struct Replies {
     unsigned outstanding{};
     bool failed{};
@@ -219,7 +218,7 @@ struct PortalImpl final : DisplayBackend {
     app.utf8 = text_device != NULL;
     return true;
   }
-  bool openCapture(void) override {
+  Grab openCapture() override {
     bool remote = app.input == InputBackend::LibEi || app.input == InputBackend::Notify;
 
     if (!bus)
@@ -285,7 +284,7 @@ struct PortalImpl final : DisplayBackend {
     if (getenv("SDN_OUTPUT") && app.name != getenv("SDN_OUTPUT"))
       throw BackendError("Shared monitor differs from SDN_OUTPUT");
     if (app.input == InputBackend::LibEi && !eis_open())
-      return false;
+      return {};
     if (app.input == InputBackend::Notify && (!session || !g_variant_is_object_path(session)))
       throw BackendError("Missing Portal session handle");
     int fd = xdp_session_open_pipewire_remote(xdp);

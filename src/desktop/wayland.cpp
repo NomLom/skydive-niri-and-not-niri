@@ -52,7 +52,7 @@ struct WaylandImpl final : DisplayBackend {
   DesktopContext &owner;
   DesktopState &app;
   explicit WaylandImpl(DesktopContext &context) : owner(context), app(context.state) {}
-  WaylandConnection control{}, video{};
+  WaylandConnection control{};
   Output *target{};
   Seat *human{}, *agent{};
   struct zwlr_virtual_pointer_v1 *mouse{};
@@ -341,7 +341,7 @@ struct WaylandImpl final : DisplayBackend {
     }
     return wl_display_flush(control.d) >= 0;
   }
-  bool dispatch_events(struct wl_display *display, int timeout) {
+  static bool dispatch_events(struct wl_display *display, int timeout) {
     while (wl_display_prepare_read(display) < 0) {
       if (errno != EAGAIN || wl_display_dispatch_pending(display) < 0)
         return false;
@@ -381,11 +381,18 @@ struct WaylandImpl final : DisplayBackend {
     if (state)
       xkb_state_unref(state);
   }
+  Grab openCapture() override;
+};
+
+struct WaylandVideo final : NativeResource {
+  WaylandConnection video{};
+  std::stop_token stop;
+  explicit WaylandVideo(std::stop_token stop) : stop(stop) {}
   struct Copy {
-    explicit Copy(WaylandImpl &backend) : backend(backend) {}
+    explicit Copy(WaylandVideo &backend) : backend(backend) {}
     Copy(const Copy &) = delete;
     Copy &operator=(const Copy &) = delete;
-    WaylandImpl &backend;
+    WaylandVideo &backend;
     struct wl_buffer *buffer{};
     uint32_t w{}, h{}, stride{}, format{};
     size_t size{};
@@ -458,16 +465,15 @@ struct WaylandImpl final : DisplayBackend {
   }
   bool wait_copy(Copy *c, bool *flag) {
     double limit = now_ms() + 1200;
-    while (!*flag && !c->failed && !video.invalid && !owner.captureStop.stop_requested() &&
-           now_ms() < limit) {
-      if (!dispatch_events(video.d, 50))
+    while (!*flag && !c->failed && !video.invalid && !stop.stop_requested() && now_ms() < limit) {
+      if (!WaylandImpl::dispatch_events(video.d, 50))
         return false;
     }
     return *flag && !c->failed && !video.invalid;
   }
   struct wl_output *output{};
   struct ext_image_capture_source_v1 *source{};
-  bool grab(Image *im) override {
+  bool grab(Image *im) {
     Copy c{*this};
     im->at = now_ms();
     if (source) {
@@ -503,25 +509,28 @@ struct WaylandImpl final : DisplayBackend {
     }
     return im->pixels != NULL;
   }
-  bool openCapture(void) override {
-    output = nullptr;
-    source = nullptr;
-    if (!map_output(getenv("SDN_OUTPUT")) || target->transform || !connect_display(&video) || !video.shm)
-      throw UnsupportedBackend("capture", "Unsupported Wayland output or transform");
-    for (int i = 0; i < video.outputs; i++)
-      if (video.screen[i].id == target->id)
-        output = video.screen[i].obj;
-    if (!output)
-      throw BackendError("Wayland output disappeared");
-    if (app.capture == CaptureBackend::ExtImageCopy) {
-      if (!video.ext || !video.source)
-        throw UnsupportedBackend("capture", "No ext-image-copy source");
-      source = video.retain(ext_output_image_capture_source_manager_v1_create_source(video.source, output));
-    } else if (!video.wlr)
-      throw UnsupportedBackend("capture", "No wlr-screencopy");
-    return true;
-  }
 };
+
+Grab WaylandImpl::openCapture() {
+  auto reader = std::make_unique<WaylandVideo>(owner.captureStop.get_token());
+  auto &video = reader->video;
+  auto &output = reader->output;
+  if (!map_output(getenv("SDN_OUTPUT")) || target->transform || !connect_display(&video) || !video.shm)
+    throw UnsupportedBackend("capture", "Unsupported Wayland output or transform");
+  for (int i = 0; i < video.outputs; i++)
+    if (video.screen[i].id == target->id)
+      output = video.screen[i].obj;
+  if (!output)
+    throw BackendError("Wayland output disappeared");
+  if (app.capture == CaptureBackend::ExtImageCopy) {
+    if (!video.ext || !video.source)
+      throw UnsupportedBackend("capture", "No ext-image-copy source");
+    reader->source =
+        video.retain(ext_output_image_capture_source_manager_v1_create_source(video.source, output));
+  } else if (!video.wlr)
+    throw UnsupportedBackend("capture", "No wlr-screencopy");
+  return [reader = std::move(reader)](Image *im) { return reader->grab(im); };
+}
 WaylandDisplay makeWayland(DesktopContext &context) {
   auto display = std::make_unique<WaylandImpl>(context);
   auto map = [ptr = display.get()](const char *name) { return ptr->map_output(name); };

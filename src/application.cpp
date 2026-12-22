@@ -353,7 +353,7 @@ private:
       }
       blocked = 0;
     }
-    if (auto f = video.take()) {
+    if (auto f = video.take(app)) {
       if (!beforeAction())
         return;
       if (!app.paused && f->at > app.restored_at && epoch == controls->frames.generation) {
@@ -368,7 +368,7 @@ private:
       epoch = controls->frames.generation;
       periodic = now_ms() + 1000;
       p.capturing();
-      video.launch([d = desktop.get()] { return d->capture(); });
+      video.launch(desktop->captureTask());
     }
   }
 };

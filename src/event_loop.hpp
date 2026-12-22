@@ -1,6 +1,7 @@
 #pragma once
 #include "protocol.hpp"
 #include "media.hpp"
+#include <thread>
 
 enum class StopRequest { Disconnect, NewHistory, Exit };
 inline std::optional<StopRequest> stopRequest(string_view line) {
@@ -118,17 +119,28 @@ class CaptureJob {
 
 public:
   bool pending() const { return video.valid(); }
-  void launch(std::function<Frame()> capture, TimePoint now = monotonicNow()) {
+  void launch(CaptureTask capture, TimePoint now = monotonicNow()) {
     check(!pending());
     started = now;
-    video = std::async(std::launch::async, std::move(capture));
+    // The task owns its capture resources. Abandoning the result must not
+    // join a thread blocked inside a native screen read.
+    std::packaged_task<Frame()> task(std::move(capture));
+    video = task.get_future();
+    std::thread(std::move(task)).detach();
   }
-  std::optional<Frame> take(TimePoint now = monotonicNow()) {
+  std::optional<Frame> take(const DesktopState &app, TimePoint now = monotonicNow()) {
     if (!pending())
       return {};
+    bool ready = video.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+    // Device loss invalidates both pixels and errors from the old capture.
+    // A worker that hasn't returned still has its original deadline.
+    if (ready && (app.paused || app.restored_at > started.time_since_epoch().count())) {
+      video = {};
+      return {};
+    }
     try {
       check(now - started < std::chrono::seconds(8), "Capture timeout");
-      if (video.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+      if (!ready)
         return {};
       Frame result = video.get();
       first = false;
@@ -138,9 +150,5 @@ public:
         throw BackendError(e.what());
       throw std::runtime_error(e.what());
     }
-  }
-  ~CaptureJob() {
-    if (pending())
-      video.wait();
   }
 };
