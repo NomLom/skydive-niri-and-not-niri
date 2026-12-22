@@ -15,20 +15,33 @@ struct Response {
   bool ok() const { return status >= 200 && status < 300; }
 };
 Response request(const Auth &, string path, const Pump &, string data = {});
-struct Audio {
-  Audio() = default;
-  Audio(const Audio &) = delete;
-  Audio &operator=(const Audio &) = delete;
-  GstElement *mic{}, *sink{}, *play{}, *source{};
+class AudioPlayer {
+  GstElement *play{}, *source{};
+  bool disabled{};
+  string sink;
+  void receive(const rtc::binary &data, int pt);
+
+public:
+  explicit AudioPlayer(string sink = "pipewiresink") : sink(std::move(sink)) {}
+  AudioPlayer(const AudioPlayer &) = delete;
+  AudioPlayer &operator=(const AudioPlayer &) = delete;
+  ~AudioPlayer();
+  void poll(const std::deque<rtc::binary> &packets, int pt);
+  bool unavailable() const { return disabled; }
+};
+struct Microphone {
+  Microphone() = default;
+  Microphone(const Microphone &) = delete;
+  Microphone &operator=(const Microphone &) = delete;
+  GstElement *mic{}, *sink{};
   string inputFactory = "pipewiresrc", target;
   unsigned packets{}, peak{};
   double last{}, retry{};
   bool enabled = false;
   uint32_t ts = g_random_int();
-  ~Audio();
+  ~Microphone();
   void start(string name);
   void stop();
-  void receive(const rtc::binary &data, int pt);
   void tick(rtc::Track &track);
   Object status();
 };
@@ -45,8 +58,9 @@ struct Peer {
   std::shared_ptr<rtc::Track> video, audio;
   uint32_t vs = g_random_int(), as = g_random_int(), base = g_random_int();
   int opus = -1;
-  Audio sound;
-  explicit Peer(bool local = false);
+  Microphone sound;
+  AudioPlayer player;
+  explicit Peer(bool local = false, string playbackSink = "pipewiresink");
   ~Peer();
   string offer(const Pump &);
   void answer(string sdp);

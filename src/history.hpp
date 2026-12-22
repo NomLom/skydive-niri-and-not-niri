@@ -3,9 +3,12 @@
 #include <sqlite3.h>
 #include <generator>
 struct Database {
-  sqlite3 *db{};
+private:
+  std::unique_ptr<sqlite3, decltype(&sqlite3_close)> handle{nullptr, sqlite3_close};
+
+public:
   explicit Database(string path);
-  ~Database() { sqlite3_close(db); }
+  int changes() const { return sqlite3_changes(handle.get()); }
   Database(const Database &) = delete;
   Array query(string sql, const Array &args = {}, const string *blob = nullptr);
   Object first(string sql, const Array &args = {});

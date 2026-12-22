@@ -1,177 +1,8 @@
 #include "controls.hpp"
+#include "tasks.hpp"
 #include <sstream>
 #include <format>
-static string hex(string_view data) {
-  string s;
-  for (unsigned char c : data)
-    s += std::format("{:02x}", c);
-  return s;
-}
-static string unhex(string_view data) {
-  check(data.size() % 2 == 0);
-  string s;
-  for (size_t i = 0; i + 1 < data.size(); i += 2) {
-    int a = g_ascii_xdigit_value(data[i]), b = g_ascii_xdigit_value(data[i + 1]);
-    check(a >= 0 && b >= 0);
-    s += char(16 * a + b);
-  }
-  check(g_utf8_validate(s.c_str(), s.size(), nullptr));
-  return s;
-}
-static constexpr auto service = "org.gnome.Shell.Extensions.SdnControls";
-static constexpr auto path = "/org/gnome/Shell/Extensions/SdnControls";
-Overlay::~Overlay() {
-  if (bus) {
-    if (sub)
-      g_dbus_connection_signal_unsubscribe(bus, sub);
-    if (watch)
-      g_bus_unwatch_name(watch);
-    g_dbus_connection_close_sync(bus, nullptr, nullptr);
-    g_clear_object(&bus);
-  }
-}
-template <class T> T Overlay::await(std::future<T> result, int timeout, const Pump &pump) {
-  auto end = now_ms() + timeout;
-  while (result.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
-    poll();
-    check(!lost, "Overlay closed");
-    check(now_ms() < end, "Overlay timed out");
-    pump();
-  }
-  return result.get();
-}
-void Overlay::start(string backend, const Pump &pump) {
-  if (backend != "gnome") {
-    gtk = std::make_unique<ui::GtkControls>();
-    check(await(gtk->open({app.w, app.h, app.x, app.y, app.seat, backend == "x11"}), 2000, pump),
-          "Overlay unavailable");
-    return;
-  }
-  g_autofree auto address = g_dbus_address_get_for_bus_sync(G_BUS_TYPE_SESSION, nullptr, nullptr);
-  check(address, "No session bus");
-  bus = g_dbus_connection_new_for_address_sync(
-      address,
-      GDBusConnectionFlags(G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT |
-                           G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION),
-      nullptr, nullptr, nullptr);
-  check(bus, "No GNOME connection");
-  sub = g_dbus_connection_signal_subscribe(
-      bus, service, service, "Event", path, nullptr, G_DBUS_SIGNAL_FLAGS_NONE,
-      [](auto *, auto, auto, auto, auto, GVariant *data, void *user) {
-        const char *line;
-        g_variant_get(data, "(&s)", &line);
-        static_cast<Overlay *>(user)->lines.emplace_back(line);
-      },
-      this, nullptr);
-  watch = g_bus_watch_name_on_connection(
-      bus, service, G_BUS_NAME_WATCHER_FLAGS_NONE, nullptr,
-      [](auto *, auto, void *p) { static_cast<Overlay *>(p)->lost = true; }, this, nullptr);
-  gnomeCommand(std::format("open {} {} {} {}", app.w, app.h, app.x, app.y));
-  check(gnomeReply("ui_ready", 2000, pump) == "ui_ready 1", "GNOME overlay unavailable");
-}
-void Overlay::gnomeCommand(string line) {
-  check(bus, "No overlay");
-  g_autoptr(GVariant) reply = g_dbus_connection_call_sync(
-      bus, service, path, service, "Command", g_variant_new("(s)", line.c_str()), G_VARIANT_TYPE("(s)"),
-      G_DBUS_CALL_FLAGS_NONE, 1500, nullptr, nullptr);
-  check(reply, "GNOME command failed");
-  const char *result;
-  g_variant_get(reply, "(&s)", &result);
-  if (*result)
-    lines.emplace_back(result);
-}
-void Overlay::poll() {
-  if (gtk) {
-    lost = !gtk->poll(events);
-    return;
-  }
-  std::erase_if(lines, [&](const auto &s) {
-    if (s.starts_with("ui_text ")) {
-      string value = unhex(s.substr(8));
-      g_strstrip(value.data());
-      events.emplace_back(string(value.c_str()));
-    } else if (s.starts_with("ui_mic "))
-      events.emplace_back(s == "ui_mic 1");
-    else if (s == "ui_close")
-      lost = true;
-    else
-      return false;
-    return true;
-  });
-}
-string Overlay::gnomeReply(string prefix, int timeout, const Pump &pump) {
-  auto end = now_ms() + timeout;
-  do {
-    poll();
-    check(!lost, "Overlay closed");
-    for (auto it = lines.begin(); it != lines.end(); ++it)
-      if (it->starts_with(prefix)) {
-        auto r = *it;
-        lines.erase(it);
-        return r;
-      }
-    pump();
-  } while (now_ms() < end);
-  return {};
-}
-void Overlay::task(string s) {
-  if (g_utf8_strlen(s.c_str(), -1) > 250)
-    s.resize(g_utf8_offset_to_pointer(s.c_str(), 250) - s.c_str());
-  if (gtk)
-    gtk->task(std::move(s));
-  else
-    gnomeCommand(s.empty() ? "task_clear" : "task_hex " + hex(s));
-}
-void Overlay::microphone(bool on) {
-  if (gtk)
-    gtk->microphone(on);
-  else
-    gnomeCommand(on ? "mic_state 1" : "mic_state 0");
-}
-void Overlay::pointer(int x, int y, bool click) {
-  if (gtk)
-    gtk->pointer(x, y, click);
-  else
-    gnomeCommand(std::format("{} {} {}", click ? "click" : "move", x, y));
-}
-void Overlay::angle(double degrees) {
-  if (gtk)
-    gtk->angle(degrees);
-  else
-    gnomeCommand(std::format("angle {}", degrees));
-}
-void Overlay::render(const Object &scene, const Pump &pump) {
-  if (gtk) {
-    check(await(gtk->render(scene), 2500, pump), "Scene rejected");
-    return;
-  }
-  auto key = std::format("scene {} ", ++serial);
-  gnomeCommand(key + encode(scene, 1 << 20));
-  check(gnomeReply(key, 2500, pump) == key + "ok", "Scene rejected");
-}
-string Overlay::confirm(int x, int y, int ms, string text, const Pump &pump) {
-  if (gtk) {
-    try {
-      return await(gtk->confirm(x, y, ms, std::move(text)), ms + 1000, pump);
-    } catch (...) {
-      gtk->cancel();
-      throw;
-    }
-  }
-  poll();
-  std::erase_if(lines, [](auto &s) { return s.starts_with("ui_confirm_"); });
-  gnomeCommand(std::format("confirm_hex {} {} {} {}", x, y, ms, hex(text)));
-  string reply;
-  try {
-    reply = gnomeReply("ui_confirm_", ms + 1000, pump);
-  } catch (...) {
-    gnomeCommand("confirm_cancel");
-    throw;
-  }
-  if (reply.empty())
-    gnomeCommand("confirm_cancel");
-  return reply == "ui_confirm_ok" ? "continued" : reply == "ui_confirm_elapsed" ? "elapsed" : "cancelled";
-}
+using namespace std::chrono_literals;
 void Frames::invalidate() {
   if (!recent.empty())
     retired = recent.back().sent;
@@ -206,20 +37,20 @@ std::optional<double> Frames::match(const Json &stamp, double now) const {
   }
   return at;
 }
-int category(string_view t) {
+int CommandExecutor::category(string_view t) const {
   if (one(t, {"click", "left_click", "right_click", "double_click", "drag", "down", "mouse_down"}) ||
-      (t == "move" && button_held()))
+      (t == "move" && desktop.buttonHeld()))
     return CLICK;
   if (one(t, {"type", "text", "press", "key", "hold", "hotkey", "spotlight"}))
     return KEYBOARD;
   return one(t, {"move", "scroll"}) ? MOTION : -1;
 }
-bool Controls::allows(string type, const Json &stamp) const {
+bool CommandExecutor::allows(string_view type, const Json &stamp) const {
   int k = category(type);
   if (k < 0)
     return true;
   auto ref = frames.match(stamp);
-  return ref && permits(k, *ref);
+  return ref && desktop.permits(k, *ref);
 }
 string confirmation(string s) {
   check(g_utf8_validate(s.c_str(), s.size(), nullptr) && s.find_first_of("\r\n") == s.npos &&
@@ -233,7 +64,7 @@ string confirmation(string s) {
              ? clean
              : "continue";
 }
-static Position coords(const Json &value, std::optional<Position> prev = {}) {
+static Position coords(const DesktopState &app, const Json &value, std::optional<Position> prev = {}) {
   bool pair = value.is_array();
   if (pair)
     check(value.as_array().size() == 2);
@@ -272,14 +103,14 @@ static const std::map<string, int> keys = {
     {"right", 106}, {"end", 107},     {"down", 108}, {"pagedown", 109}, {"insert", 110},   {"delete", 111},
     {"cmd", 125},   {"command", 125}, {"meta", 125}, {"super", 125},
 };
-Array Controls::modifiers() const {
+Array CommandExecutor::modifiers() const {
   Array result;
   for (auto &[k, name] : app.held_keys)
     if (k == 29 || k == 42 || k == 56 || k == 125)
       result.emplace_back(name);
   return result;
 }
-static std::vector<InputAction> typing(string text) {
+static std::vector<InputAction> typing(const DesktopState &app, string text) {
   check(!text.empty() && text.find('\0') == text.npos &&
         g_utf8_validate(text.data(), text.size(), nullptr));
   std::vector<InputAction> out;
@@ -308,25 +139,31 @@ static std::vector<InputAction> typing(string text) {
   }
   return out;
 }
-void Controls::discard(const Pump &pump) {
+void DrawingState::clearPreview() {
   if (previewId.empty())
     return;
   previewId.clear();
   draft.clear();
-  ui.render(drawings.scene(), pump);
+  visiblePreview.reset();
 }
-void Controls::preview(string id, const Object &u, const Pump &pump) {
+std::optional<Render> DrawingState::discard(Overlay &ui, TimePoint now) {
+  if (previewId.empty())
+    return {};
+  clearPreview();
+  return Render{ui.render(drawings.scene()), now + 2500ms};
+}
+std::optional<Render> DrawingState::preview(string id, const Object &u, Overlay &ui, TimePoint now) {
   if (get(u, "op") == "begin") {
     auto p = fallback(get(u, "preview"), Object{}).as_object();
     auto t = commandType(field(u, "command_type", field(p, "type", p.contains("at") ? "label" : "")));
     if (!one(t, {"label", "ink"}) || (!previewId.empty() && previewId != id))
-      return;
+      return {};
     previewId = id;
     draft = p;
     draft["type"] = t;
   }
   if (previewId != id)
-    return;
+    return {};
   auto &a = get(u, "append");
   if (a.is_string())
     draft["text"] = field(draft, "text") + str(a);
@@ -338,152 +175,218 @@ void Controls::preview(string id, const Object &u, const Pump &pump) {
   }
   auto type = field(draft, "type");
   if (field(draft, "text").empty() && (type != "ink" || list(get(draft, "points")).empty()))
-    return;
+    return {};
   auto next = drawings;
   next.edit(type, draft);
-  ui.render(next.scene(), pump);
+  visiblePreview = next.scene();
+  return Render{ui.render(*visiblePreview), now + 2500ms};
 }
-Object Controls::execute(string type, const Object &c, const Json &stamp, double received,
-                         const Pump &pump) {
-  auto delay = [&](int ms) {
-    auto until = now_ms() + ms;
-    do {
-      pump();
-    } while (now_ms() < until);
-  };
-  Json output;
-  auto stale = []() -> Object { return {{"status", "skipped"}, {"code", "stale_context"}}; };
-  if (one(type, {"release", "up", "mouse_up", "stop", "finish", "hangup", "task.activate", "task.dismiss",
-                 "task.finish"})) {
-    if (type == "hangup" && !frames.match(stamp))
-      return stale();
-    if (type.starts_with("task."))
-      integer(c.at("task_id"), 1);
-    release();
-  } else if (type == "sleep" || type == "wait") {
-    double target =
-        type == "wait"
-            ? number(c.at("timestamp"), 0, 9007199254740991.) * 1000
-            : received + number(fallback(get(c, "ms"), fallback(get(c, "duration_ms"), 500)), 0, 60000);
-    check(target <= now_ms() + 60000);
-    while (now_ms() < target)
-      pump();
-  } else if (type == "angle")
-    ui.angle(number(c.at("degrees"), -360, 360));
-  else if (type != "confirm.cancel") {
-    if (!one(type, {"canvas.list", "annotations.clear"}) && !frames.match(stamp))
-      return stale();
-    if (drawing(type)) {
-      auto next = drawings;
-      output = next.edit(type, c);
-      if (type != "canvas.list") {
-        try {
-          if (type == "ink" && !get(c, "speed").is_null() && get(c, "tool") != "selection")
-            next.animate(
-                drawings, number(c.at("speed"), 1, 10000), [&](auto &scene) { ui.render(scene, pump); },
-                delay);
-          ui.render(next.scene(), pump);
-          pump();
-        } catch (...) {
-          ui.render(drawings.scene(), [] { g_usleep(1000); });
-          throw;
-        }
-        drawings = std::move(next);
-        if (type == "annotations.clear") {
-          draft.clear();
-          previewId.clear();
-        }
-      }
-    } else if (type == "confirm") {
-      check(app.held_keys.empty() && !button_held() && c.at("at").is_array());
-      auto p = coords(c.at("at"));
-      auto ms = number(c.at("ms"), 0, 10000);
-      check(ms > 0);
-      auto review =
-          ui.confirm(p.x, p.y, std::max(1, int(round(ms))), confirmation(ident(c.at("action"))), pump);
-      if (review == "cancelled")
-        return {{"status", "interrupted"}, {"code", "review_cancelled"}};
-      cursor = p;
-      output = Object{{"review", review}};
-    } else {
-      if (!allows(type, stamp))
-        return stale();
-      auto send = [&](const InputAction &action) {
-        auto ref = frames.match(stamp);
-        check(ref && perform(action, *ref), "Input interrupted or unsupported");
-      };
-      if (type == "type" || type == "text") {
-        check(app.held_keys.empty());
-        for (auto &action : typing(str(fallback(get(c, "text"), get(c, "character"))))) {
-          pump();
-          send(action);
-        }
-      } else if (type == "scroll")
-        send(ScrollAction{
-            int(round(number(fallback(get(c, "dx"), fallback(get(c, "delta_x"), 0)), -10000, 10000))),
-            int(round(number(fallback(get(c, "dy"), fallback(get(c, "delta_y"), 0)), -10000, 10000)))});
-      else if (category(type) == KEYBOARD) {
-        Array names;
-        std::vector<int> codes;
-        bool hot = one(type, {"hotkey", "spotlight"});
-        if (type == "spotlight")
-          names.emplace_back("super");
-        else if (!hot)
-          names.push_back(fallback(get(c, "key"), get(c, "character")));
-        else if (get(c, "keys").is_array())
-          names = c.at("keys").as_array();
-        else {
-          std::istringstream stream(ident(fallback(get(c, "hotkey"), get(c, "name"))));
-          string k;
-          while (std::getline(stream, k, '+'))
-            names.emplace_back(k);
-        }
-        check(!names.empty() && names.size() <= 16);
-        if (hot && names.size() == 1)
-          check(app.held_keys.empty() && !button_held());
-        string name;
-        for (auto &k : names) {
-          name = ident(k);
-          std::ranges::transform(name, name.begin(), g_ascii_tolower);
-          if (name == "spotlight")
-            name = "super";
-          codes.emplace_back(keys.at(name));
-        }
-        if (!hot && type != "hold")
-          check(!app.held_keys.contains(codes.front()));
-        send(KeyChord{std::move(codes), type == "hold" ? name : ""});
-      } else {
-        check(category(type) >= 0);
-        auto dest = fallback(get(c, "to"), get(c, "at"));
-        if (dest.is_null() && (c.contains("x") || c.contains("y")))
-          dest = c;
-        bool drag = type == "drag", move = type == "move";
-        if (drag && dest.is_null()) {
-          check(get(c, "from").is_null());
-          ident(c.at("button"));
-          type = "down";
-          drag = false;
-        }
-        check(!move || !dest.is_null());
-        auto p = dest.is_null() ? cursor : std::optional(coords(dest, move ? cursor : std::nullopt));
-        PointerAction action{move                     ? PointerAction::Move
-                             : drag                   ? PointerAction::Drag
-                             : type.ends_with("down") ? PointerAction::Down
-                                                      : PointerAction::Click,
-                             p};
-        action.twice = type == "double_click" || get(c, "button") == "double";
-        action.button = type == "right_click" ? "right" : field(c, "button", "left");
-        if (drag)
-          action.from = get(c, "from").is_null() ? cursor : std::optional(coords(c.at("from")));
-        if (p)
-          ui.pointer(p->x, p->y, !move);
-        send(action);
-        cursor = p;
-      }
-    }
+
+bool Render::ready(TimePoint now) {
+  if (response.wait_for(0s) != std::future_status::ready) {
+    check(now < deadline, "Render timeout");
+    return false;
   }
-  Object result{{"status", "succeeded"}, {"timestamp", now_ms() / 1000}};
-  if (!output.is_null())
-    result["output"] = output;
-  return result;
+  check(response.get(), "Scene rejected");
+  return true;
+}
+
+CommandPayload CommandExecutor::decode(string type, const Object &c, TimePoint received,
+                                       TimePoint now) const {
+  if (one(type, {"release", "up", "mouse_up", "stop", "finish", "hangup"}))
+    return Release{};
+  if (targetsTask(type))
+    return Release{};
+  if (type == "confirm.cancel")
+    return CancelReview{};
+  if (type == "sleep" || type == "wait") {
+    auto target =
+        type == "wait"
+            ? TimePoint{Milliseconds{number(c.at("timestamp"), 0, 9007199254740991.) * 1000}}
+            : received + Milliseconds{number(fallback(get(c, "ms"), fallback(get(c, "duration_ms"), 500)),
+                                             0, 60000)};
+    check(target <= now + 60s);
+    return Sleeping{target};
+  }
+  if (type == "angle")
+    return Angle{number(c.at("degrees"), -360, 360)};
+  if (drawing(type))
+    return DrawingCommand{type, c};
+  if (type == "confirm") {
+    check(app.held_keys.empty() && !desktop.buttonHeld() && c.at("at").is_array());
+    auto ms = number(c.at("ms"), 0, 10000);
+    check(ms > 0);
+    return Confirm{coords(app, c.at("at")), std::max(1, int(round(ms))),
+                   confirmation(ident(c.at("action")))};
+  }
+  if (type == "text" || type == "type") {
+    check(app.held_keys.empty());
+    return Typing{typing(app, str(fallback(get(c, "text"), get(c, "character"))))};
+  }
+  if (type == "scroll")
+    return InputAction{ScrollAction{
+        int(round(number(fallback(get(c, "dx"), fallback(get(c, "delta_x"), 0)), -10000, 10000))),
+        int(round(number(fallback(get(c, "dy"), fallback(get(c, "delta_y"), 0)), -10000, 10000)))}};
+  if (category(type) == KEYBOARD) {
+    Array names;
+    std::vector<int> codes;
+    bool hot = one(type, {"hotkey", "spotlight"});
+    if (type == "spotlight")
+      names.emplace_back("super");
+    else if (!hot)
+      names.push_back(fallback(get(c, "key"), get(c, "character")));
+    else if (get(c, "keys").is_array())
+      names = c.at("keys").as_array();
+    else {
+      std::istringstream stream(ident(fallback(get(c, "hotkey"), get(c, "name"))));
+      string k;
+      while (std::getline(stream, k, '+'))
+        names.emplace_back(k);
+    }
+    check(!names.empty() && names.size() <= 16);
+    if (hot && names.size() == 1)
+      check(app.held_keys.empty() && !desktop.buttonHeld());
+    string name;
+    for (auto &k : names) {
+      name = ident(k);
+      std::ranges::transform(name, name.begin(), g_ascii_tolower);
+      if (name == "spotlight")
+        name = "super";
+      codes.emplace_back(keys.at(name));
+    }
+    if (!hot && type != "hold")
+      check(!app.held_keys.contains(codes.front()));
+    return InputAction{KeyChord{std::move(codes), type == "hold" ? name : ""}};
+  }
+  check(category(type) >= 0);
+  auto dest = fallback(get(c, "to"), get(c, "at"));
+  if (dest.is_null() && (c.contains("x") || c.contains("y")))
+    dest = c;
+  bool drag = type == "drag", move = type == "move";
+  if (drag && dest.is_null()) {
+    check(get(c, "from").is_null());
+    ident(c.at("button"));
+    type = "down";
+    drag = false;
+  }
+  check(!move || !dest.is_null());
+  auto p = dest.is_null() ? cursor : std::optional(coords(app, dest, move ? cursor : std::nullopt));
+  PointerAction action{move                     ? PointerAction::Move
+                       : drag                   ? PointerAction::Drag
+                       : type.ends_with("down") ? PointerAction::Down
+                                                : PointerAction::Click,
+                       p};
+  action.twice = type == "double_click" || get(c, "button") == "double";
+  action.button = type == "right_click" ? "right" : field(c, "button", "left");
+  if (drag)
+    action.from = get(c, "from").is_null() ? cursor : std::optional(coords(app, c.at("from")));
+
+  return InputAction{action};
+}
+
+void CommandExecutor::send(const InputAction &action, const Json &stamp) {
+  auto ref = frames.match(stamp);
+  check(ref && desktop.perform(action, *ref), "Input interrupted or unsupported");
+}
+
+void CommandExecutor::render(Rendering &r, TimePoint now) {
+  auto partial = r.speed ? r.next.animationFrame(drawingState.drawings, r.speed, (now - r.began).count())
+                         : std::nullopt;
+  r.finalFrame = !partial;
+  r.frame.emplace(ui.render(partial ? std::move(*partial) : r.next.scene()), now + 2500ms);
+  r.due = now + 33ms;
+}
+
+Progress CommandExecutor::start(string type, const Object &cmd, const Json &stamp, TimePoint received,
+                                TimePoint now) {
+  auto payload = decode(type, cmd, received, now);
+  return std::visit(
+      [&](auto &item) -> Progress {
+        using T = std::decay_t<decltype(item)>;
+        if constexpr (std::is_same_v<T, Release>)
+          release();
+        else if constexpr (std::is_same_v<T, Angle>)
+          ui.angle(item.degrees);
+        else if constexpr (std::is_same_v<T, Sleeping>) {
+          if (now < item.until)
+            return Execution{item};
+        } else if constexpr (std::is_same_v<T, Typing>)
+          return Execution{std::move(item)};
+        else if constexpr (std::is_same_v<T, Confirm>) {
+          auto [x, y] = item.point;
+          return Execution{Reviewing{item.point, now + Milliseconds{item.ms + 1000},
+                                     ui.confirm(x, y, item.ms, item.label)}};
+        } else if constexpr (std::is_same_v<T, DrawingCommand>) {
+          auto next = drawingState.drawings;
+          auto output = next.edit(item.type, item.fields);
+          if (item.type == "canvas.list")
+            return Success{output};
+          auto speed = item.type == "ink" && !get(item.fields, "speed").is_null() &&
+                               get(item.fields, "tool") != "selection"
+                           ? number(item.fields.at("speed"), 1, 10000)
+                           : 0;
+          Rendering r{std::move(next), output, item.type == "annotations.clear", speed, now, now};
+          render(r, now);
+          return Execution{std::move(r)};
+        } else if constexpr (std::is_same_v<T, InputAction>) {
+          auto pointer = std::get_if<PointerAction>(&item);
+          if (pointer && pointer->to)
+            ui.pointer(pointer->to->x, pointer->to->y, pointer->kind != PointerAction::Move);
+          send(item, stamp);
+          if (pointer)
+            cursor = pointer->to;
+        }
+        return Success{};
+      },
+      payload);
+}
+
+CommandExecutor::AdvanceResult CommandExecutor::advance(Execution &execution, const Json &stamp,
+                                                        TimePoint now) {
+  return std::visit(
+      [&](auto &item) -> AdvanceResult {
+        using T = std::decay_t<decltype(item)>;
+        if constexpr (std::is_same_v<T, Sleeping>) {
+          if (now < item.until)
+            return {};
+        } else if constexpr (std::is_same_v<T, Typing>) {
+          send(item.actions.at(item.next++), stamp);
+          if (item.next < item.actions.size())
+            return {};
+        } else if constexpr (std::is_same_v<T, Reviewing>) {
+          if (item.response.wait_for(0s) != std::future_status::ready) {
+            check(now < item.deadline, "Review timeout");
+            return {};
+          }
+          auto outcome = item.response.get();
+          if (outcome == "cancelled")
+            return std::unexpected(ReviewCancelled{});
+          cursor = item.point;
+          return Success{Object{{"review", outcome}}};
+        } else if constexpr (std::is_same_v<T, Rendering>) {
+          if (item.frame) {
+            if (!item.frame->ready(now))
+              return {};
+            item.frame.reset();
+            if (item.finalFrame) {
+              drawingState.drawings = std::move(item.next);
+              if (item.clear)
+                drawingState.clearPreview();
+              return Success{std::move(item.output)};
+            }
+          }
+          if (now >= item.due)
+            render(item, now);
+          return {};
+        }
+        return Success{};
+      },
+      execution);
+}
+std::optional<Render> CommandExecutor::rollback(Execution &execution, TimePoint now) {
+  if (std::holds_alternative<Reviewing>(execution))
+    ui.cancel();
+  if (std::holds_alternative<Rendering>(execution))
+    return Render{ui.render(drawingState.visibleScene()), now + 2500ms};
+  return {};
 }

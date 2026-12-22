@@ -87,3 +87,7 @@ msgstr "Waiting for confirmation to post a tweet"
 #: gnome/extension.js
 msgid "Cancel"
 msgstr "Cancel"
+
+#: src/overlay/skydive-ui.cpp gnome/extension.js
+msgid "Input must be 1–8192 UTF-8 bytes"
+msgstr "Input must be 1–8192 UTF-8 bytes"

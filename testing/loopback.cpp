@@ -12,7 +12,7 @@ static void waitUntil(std::function<bool()> done) {
 }
 TEST(Media, LocalPeer) {
   gst_init(nullptr, nullptr);
-  Peer client(true);
+  Peer client(true, "missing-skydive-test-sink");
   rtc::Configuration cfg;
   cfg.disableAutoNegotiation = true;
   rtc::PeerConnection server(cfg);
@@ -72,7 +72,9 @@ TEST(Media, LocalPeer) {
   client.sound.stop();
   Database db(":memory:");
   History history(db, "test");
-  Controls control;
+  Desktop desktop(false);
+  Overlay ui;
+  CommandExecutor control(desktop, ui);
   Protocol protocol{db,
                     history,
                     control,
@@ -87,13 +89,22 @@ TEST(Media, LocalPeer) {
     waitUntil([&] {
       auto events = client.poll(false);
       for (auto &data : events)
-        protocol.receive(js::parse(data).as_object());
+        protocol.receive(parseJson(data).as_object());
       return !events.empty();
     });
   };
   send({{"type", "session.created"},
         {"session",
          Object{{"id", "local"}, {"state_revision", 0}, {"history", history.restore.at("history")}}}});
+  protocol.started();
+  // Deliver a packet on the callback queue with no playback sink installed.
+  {
+    std::lock_guard guard(client.inbox->lock);
+    client.inbox->audio.emplace_back(12);
+  }
+  EXPECT_TRUE(client.poll(true).empty());
+  ASSERT_TRUE(client.player.unavailable());
+  // The same peer must still carry text, synchronized history and shutdown.
   auto receive = [&]() {
     std::optional<rtc::message_variant> data;
     waitUntil([&] {
@@ -102,8 +113,8 @@ TEST(Media, LocalPeer) {
     });
     return *data;
   };
-  protocol.submit("hello");
-  auto m = js::parse(std::get<string>(receive()));
+  ASSERT_TRUE(protocol.submit("hello"));
+  auto m = parseJson(std::get<string>(receive()));
   send({{"type", "input.accepted"},
         {"delivery", "inference_transport"},
         {"client_event_id", m.at("event_id")},
@@ -117,7 +128,7 @@ TEST(Media, LocalPeer) {
                           {"delete_task_ids", Array{}},
                           {"upsert_files", Array{}},
                           {"delete_file_ids", Array{}}}}});
-  EXPECT_EQ(js::parse(std::get<string>(receive())).at("outcome"), "committed");
+  EXPECT_EQ(parseJson(std::get<string>(receive())).at("outcome"), "committed");
   history.pages.push_back(Array{"history"});
   send({{"type", "memory.history.request"},
         {"page_index", 0},
@@ -127,7 +138,7 @@ TEST(Media, LocalPeer) {
   ASSERT_GT(data.size(), 26u);
   EXPECT_EQ(data[24], std::byte{31});
   auto done = std::async(std::launch::async, [&] { client.shutdown(); });
-  EXPECT_EQ(js::parse(std::get<string>(receive())).at("type"), "session.close");
+  EXPECT_EQ(parseJson(std::get<string>(receive())).at("type"), "session.close");
   dc->send(encode(message("session.closed")));
   EXPECT_EQ(done.wait_for(std::chrono::milliseconds(750)), std::future_status::ready);
   done.get();

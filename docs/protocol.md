@@ -64,17 +64,22 @@ A standard page response is a `memory.history.page` JSON event carrying a Base64
 - The Linux client limits sleep durations and future wait deadlines to 60 seconds.
 - Linux tracks safety checks from the first update for a command ID through dispatch. A denial in that interval skips the command, including when it arrives between `begin` and `ready`. All checks still pending at dispatch must allow the action. If a denial prevents a review from opening, dependent actions stop. An independent `canvas.list` or `annotations.clear` first received after that denial waits for any remaining checks.
 - Within a batch, an unsuccessful command skips the remaining commands except `release` and `confirm.cancel`. This also applies to a list or clear command following a failed or skipped click in the same batch. The exact macOS behavior for mixed batches and overlapping checks remains unverified.
-- A queued task command keeps the task mapping from the batch that made it ready. If an edit activates a new task while the previous command waits, completion of the older command must not change the new selection or end its turn.
+- The client normalizes numeric task IDs, so `1.0` and `1` refer to the same task. A queued task command keeps the task mapping from the batch that made it ready. If an edit activates a new task while the previous command waits, completion of the older command must not change the new selection or end its turn.
 - On startup Linux selects the first active task. On later edits it looks for the first newly active task or active task assigned to another submission, even if an earlier row is still active. A missing `submission_id` and JSON `null` both mean no submission, matching the native optional string decoder (`0x100e43ae0`, `0x100b7c2f8`).
 - During a pending user or review acknowledgment, Linux suppresses drawing previews and skips commands received as `ready` except for `release`, `confirm.cancel`, `annotations.clear` and `canvas.list`. It checks a later `ready` independently of a suppressed preview. Whether macOS carries a preview's acknowledgment state forward remains unverified.
 - In [`controls.cpp`](../src/controls.cpp), `Frames` accepts reference timestamps from the start of capture through the handoff to the RTP sender, with a 50 ms tolerance at each end. The local limits are 64 frames and a maximum frame age of five seconds. User submissions and monitor loss invalidate earlier frames and any frame being captured. Physical activity also sets a per-action capture-time threshold. The 50 ms timestamp tolerance never applies to that threshold. Once earlier frames have been invalidated, the client also skips commands without timestamps. The macOS client has a branch that compares capture timestamps directly. The difference between libdatachannel's time estimates and the live server's estimates has not been measured.
-- The session worker checks for cancellation during waits, confirmation prompts, input and drawing. Canceling a confirmation also cancels commands that arrived in other batches while the prompt was open. The client types 16 characters at a time. Keystrokes already delivered remain in effect after an interruption. The client sends text to the desktop only from the finalized command, ignoring partial input strings.
+- The [command state machine](../src/command.cpp) tracks each command from its first update to a single terminal result. The [scheduler](../src/scheduler.cpp) retains the head of the queue until the overlay acknowledges preview removal and all safety checks allow execution. Before starting an action it rechecks cancellation, input acknowledgments and frame freshness. A rejected or interrupted drawing restores the previous scene, including any visible preview, before the next action.
+- The [executor](../src/controls.cpp) advances waits, confirmation prompts, input and drawing one step per iteration. Canceling a confirmation also cancels commands that arrived in other batches while the prompt was open. The client sends one key chord or a UTF-8 chunk of up to 16 characters at a time. Keystrokes already delivered remain in effect after an interruption. The client sends text to the desktop only from the finalized command, ignoring partial input strings.
 - [`drawing.cpp`](../src/drawing.cpp) validates drawing commands and sends a shared scene to the selected overlay. Canvases appear as regions of that overlay. Clearing the overlay closes its canvases. The Linux client remembers the last 32 closed IDs and includes them in the list limit. The macOS client uses separate windows and glass effects, and its selection hit testing differs from the Linux client's. The client interprets signed ink coordinates as offsets from the previous position. Drawings with a specified speed take at most five seconds. A scene is limited to 1 MiB and 1,024 shapes, with up to 8,192 points per path.
 - Capture, input, activity and overlay backends are selected together. See the [backend options](guide.md#desktop-control) in the user guide.
 
 ## Desktop and media lifecycle
 
-[`skydive-linux`](../src/main.cpp) owns a [desktop session](../src/desktop/desktop.cpp).
+Each [session](../src/application.cpp) owns its [desktop backends](../src/desktop/desktop.cpp),
+overlay, protocol and peer. The [event loop](../src/event_loop.hpp) checks
+single-turn completion and deadlines between command steps. The REPL reads
+terminal input before advancing a command. Closing the session cancels pending
+work, releases held input and signals any capture in progress to stop.
 The session worker handles protocol events, local activity and input using
 its own thread-default GLib context. Each capture
 produces one Annex B H.264 access unit of at most 16 MiB, a monotonic acquisition
@@ -84,7 +89,9 @@ The input backend checks freshness and held state immediately before injecting i
 
 [libdatachannel](../src/media.cpp) negotiates WebRTC, packetizes H.264 and
 Opus, and manages RTCP. Its callbacks queue incoming messages for the session
-worker. GStreamer handles the audio pipelines. libportal manages RemoteDesktop
+worker. GStreamer handles the microphone and playback separately. A playback
+failure disables the player for that session and leaves the data channel and
+microphone available. libportal manages RemoteDesktop
 and ScreenCast sessions, opening the PipeWire connection and connecting to
 EIS. Capability probes and Notify calls with checked replies use GDBus.
 
@@ -92,7 +99,8 @@ The [GTK overlay](../src/overlay/gtk-overlay.hpp) owns the default GLib
 context on the main thread. The worker posts updates to that context and
 passes drawing scenes as C++ values. It checks for cancellation while waiting
 for the first draw, scene updates or a review decision. Each overlay has its
-own queue for text and microphone events. Closing the window cancels any
+own view, drawing surfaces and queue for text and microphone events. Closing
+the window or unmapping the active X11 overlay cancels any
 pending review. The GNOME Shell extension communicates over D-Bus. Loss of
 the active overlay ends the connection.
 

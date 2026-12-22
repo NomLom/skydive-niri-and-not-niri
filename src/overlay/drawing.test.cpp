@@ -4,8 +4,9 @@
 #include <stdio.h>
 #include "drawing.h"
 
+static cairo_surface_t *drawing_layer;
 static int render_fixture(const char *json, int w, int h) {
-    return scene_render(js::parse(json), w, h);
+    return scene_render(drawing_layer, js::parse(json), w, h);
 }
 
 static uint32_t pixel(int x, int y) {

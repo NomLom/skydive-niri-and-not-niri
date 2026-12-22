@@ -61,10 +61,10 @@ add_custom_target(i18n-update COMMAND ${extract} WORKING_DIRECTORY ${PROJECT_SOU
 foreach(po IN LISTS catalogs)
   add_custom_command(TARGET i18n-update POST_BUILD COMMAND msgmerge --update --backup=none ${po} ${PROJECT_BINARY_DIR}/skydive-linux.pot)
 endforeach()
-add_library(core src/history.cpp src/drawing.cpp src/media.cpp src/controls.cpp src/protocol.cpp)
+add_library(core src/command.cpp src/scheduler.cpp src/tasks.cpp src/history.cpp src/drawing.cpp src/media.cpp src/overlay.cpp src/controls.cpp src/protocol.cpp)
 target_link_libraries(core PUBLIC desktop overlay Boost::json SQLite3::SQLite3 ZLIB::ZLIB PkgConfig::MEDIA
   LibDataChannel::LibDataChannel)
-add_executable(skydive-linux src/main.cpp)
+add_executable(skydive-linux src/main.cpp src/application.cpp)
 target_link_libraries(skydive-linux PRIVATE core)
 
 include(CTest)

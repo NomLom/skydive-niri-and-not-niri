@@ -83,11 +83,17 @@ default microphone or `--mic-target NAME` for a specific PipeWire source.
 `--repl` enables [terminal commands](../README.md#repl-commands). The first
 prompt or `/mic` opens the overlay and connects. Either microphone flag starts
 the connection immediately. After `/disconnect` or `/new`, the REPL waits for
-another prompt or `/mic`.
+another prompt or `/mic`. These commands and `exit` interrupt a running command,
+including a sleep, a review or a long sequence of keystrokes.
+
+Text prompts must contain 1–8,192 UTF-8 bytes. The overlay and REPL report
+invalid input and keep the session open.
 
 Passing a prompt without `--repl` runs a single turn. The client exits after
 the reply or after `--timeout` seconds (default 25). This timeout only applies
-to single turns.
+to single turns. Both the deadline and turn completion cancel unfinished
+commands and stop frame transmission. Shutdown can still take time while
+the client releases resources and waits for the peer to acknowledge closure.
 
 `--check-session` contacts the service with the current sign-in to verify
 session creation and close it without opening the desktop or microphone.
@@ -110,7 +116,7 @@ If two clients open the same account's history, the latest confirmed connection
 owns the SQLite writer. A superseded client cannot commit further changes or
 request more archive data. Reconnect it to use the latest state.
 
-The local SQLite file (`~/.skydive-linux.sqlite3`) also stores the synchronized task, file and item records,
+The local SQLite file (`~/.skydive-niri.sqlite3`) also stores the synchronized task, file and item records,
 and any attachment bytes the server supplies. Treat it as private data. During
 restore the client can send these records and attachments back to the service.
 Only attachments cited by files in the restore snapshot are available for retrieval.

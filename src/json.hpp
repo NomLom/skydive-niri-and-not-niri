@@ -77,3 +77,25 @@ inline void append(Array &a, const Array &b) {
 template <class P> void remove_if(Array &a, P pred) {
   a.erase(std::remove_if(a.begin(), a.end(), pred), a.end());
 }
+
+// Retry digests must see the same IEEE-754 value on the wire and after a restore.
+inline Json parseJson(string_view input) {
+  return js::parse(input, {}, {.numbers = js::number_precision::precise});
+}
+struct TaskId {
+  int64_t value;
+  static std::optional<TaskId> tryParse(const Json &v) {
+    if (!v.is_number())
+      return {};
+    double n = v.to_number<double>();
+    if (!(n >= 1 && n <= 9007199254740991. && n == std::trunc(n)))
+      return {};
+    return TaskId{static_cast<int64_t>(n)};
+  }
+  static TaskId parse(const Json &v) {
+    auto id = tryParse(v);
+    check(id.has_value(), "Invalid task ID");
+    return *id;
+  }
+  auto operator<=>(const TaskId &) const = default;
+};

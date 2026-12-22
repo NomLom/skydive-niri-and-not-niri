@@ -10,37 +10,33 @@ static void requireRevision(bool ok) {
     throw Conflict{};
 }
 Database::Database(string path) {
-  if (sqlite3_open(path.c_str(), &db) != SQLITE_OK) {
-    sqlite3_close(db);
-    throw std::runtime_error("Cannot open database");
-  }
-  try {
-    sqlite3_busy_timeout(db, 2000);
-    query("CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY AUTOINCREMENT,session_id TEXT NOT "
-          "NULL,request TEXT NOT NULL,source TEXT NOT NULL,state TEXT NOT NULL,created REAL NOT "
-          "NULL,activated REAL,deactivated REAL,submission_id TEXT)");
-    query("CREATE TABLE IF NOT EXISTS history_items(id INTEGER PRIMARY KEY AUTOINCREMENT,session_id TEXT "
-          "NOT NULL,task_id INTEGER,created_at INTEGER NOT NULL,kind TEXT NOT NULL,payload TEXT NOT NULL)");
-    query("CREATE TABLE IF NOT EXISTS sync_state(scope TEXT PRIMARY KEY,id TEXT NOT NULL UNIQUE,number "
-          "INTEGER NOT NULL,revision INTEGER NOT NULL,snapshot TEXT NOT NULL,last_update TEXT,last_digest "
-          "TEXT,last_activity INTEGER,writer_epoch TEXT)");
-    query("CREATE TABLE IF NOT EXISTS sync_attachments(history_id TEXT NOT NULL,id TEXT NOT NULL,media "
-          "TEXT NOT NULL,bytes BLOB NOT NULL,PRIMARY KEY(history_id,id))");
-    auto column = [&](string table, string name, string type) {
-      if (first("SELECT 1 FROM pragma_table_info(?) WHERE name=?", {table, name}).empty())
-        query("ALTER TABLE " + table + " ADD COLUMN " + name + " " + type);
-    };
-    column("tasks", "submission_id", "TEXT");
-    column("sync_state", "last_activity", "INTEGER");
-    column("sync_state", "last_digest", "TEXT");
-    column("sync_state", "writer_epoch", "TEXT");
-    query("CREATE UNIQUE INDEX IF NOT EXISTS local_submissions ON tasks(submission_id)");
-  } catch (...) {
-    sqlite3_close(db);
-    throw;
-  }
+  sqlite3 *db = nullptr;
+  int rc = sqlite3_open(path.c_str(), &db);
+  handle.reset(db);
+  check(rc == SQLITE_OK, "Cannot open database");
+  sqlite3_busy_timeout(db, 2000);
+  query("CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY AUTOINCREMENT,session_id TEXT NOT "
+        "NULL,request TEXT NOT NULL,source TEXT NOT NULL,state TEXT NOT NULL,created REAL NOT "
+        "NULL,activated REAL,deactivated REAL,submission_id TEXT)");
+  query("CREATE TABLE IF NOT EXISTS history_items(id INTEGER PRIMARY KEY AUTOINCREMENT,session_id TEXT "
+        "NOT NULL,task_id INTEGER,created_at INTEGER NOT NULL,kind TEXT NOT NULL,payload TEXT NOT NULL)");
+  query("CREATE TABLE IF NOT EXISTS sync_state(scope TEXT PRIMARY KEY,id TEXT NOT NULL UNIQUE,number "
+        "INTEGER NOT NULL,revision INTEGER NOT NULL,snapshot TEXT NOT NULL,last_update TEXT,last_digest "
+        "TEXT,last_activity INTEGER,writer_epoch TEXT)");
+  query("CREATE TABLE IF NOT EXISTS sync_attachments(history_id TEXT NOT NULL,id TEXT NOT NULL,media "
+        "TEXT NOT NULL,bytes BLOB NOT NULL,PRIMARY KEY(history_id,id))");
+  auto column = [&](string table, string name, string type) {
+    if (first("SELECT 1 FROM pragma_table_info(?) WHERE name=?", {table, name}).empty())
+      query("ALTER TABLE " + table + " ADD COLUMN " + name + " " + type);
+  };
+  column("tasks", "submission_id", "TEXT");
+  column("sync_state", "last_activity", "INTEGER");
+  column("sync_state", "last_digest", "TEXT");
+  column("sync_state", "writer_epoch", "TEXT");
+  query("CREATE UNIQUE INDEX IF NOT EXISTS local_submissions ON tasks(submission_id)");
 }
 Array Database::query(string sql, const Array &args, const string *blob) {
+  auto db = handle.get();
   sqlite3_stmt *st = nullptr;
   auto ok = [&](int rc) {
     if (rc != SQLITE_OK)
@@ -95,13 +91,16 @@ Object Database::first(string sql, const Array &args) {
 }
 void Database::transaction(std::function<void()> body) {
   query("BEGIN IMMEDIATE");
-  try {
-    body();
-    query("COMMIT");
-  } catch (...) {
-    sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
-    throw;
-  }
+  struct Rollback {
+    sqlite3 *db;
+    ~Rollback() {
+      if (db)
+        sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+    }
+  } rollback{handle.get()};
+  body();
+  query("COMMIT");
+  rollback.db = nullptr;
 }
 void Database::log(string session, string kind, Json payload, Json task) {
   try {
@@ -324,14 +323,14 @@ History::History(Database &db, string scope, bool fresh, int mode, std::function
               {"number", integer(fallback(get(previous, "number"), 0)) + !resume},
               {"resume", resume},
               {"retention_days", 30}};
-  snapshot = preserve ? js::parse(field(previous, "snapshot")).as_object()
+  snapshot = preserve ? parseJson(field(previous, "snapshot")).as_object()
                       : Object{{"version", 1},     {"revision", 0},    {"next_task_id", 1},
                                {"tasks", Array{}}, {"files", Array{}}, {"items", Array{}}};
   if (preserve) {
     check(previous.at("revision") == snapshot.at("revision"));
     digest = previous.at("last_digest");
     if (!previous.at("last_update").is_null())
-      digest = sha(canonical(js::parse(field(previous, "last_update"))));
+      digest = sha(canonical(parseJson(field(previous, "last_update"))));
   }
   previous.erase("snapshot");
   previous.erase("last_update");
@@ -452,7 +451,8 @@ static void mergeRows(Array &rows, const Object &u, string collection, string si
       requireRevision(!get(r, "revision").is_null() &&
                       integer(r.at("revision")) > integer(fallback(get(old, "revision"), 0)));
       if (collection == "items")
-        requireRevision(get(old, "kind") == get(r, "kind") && get(old, "created") == get(r, "created"));
+        requireRevision(get(old, "kind") == get(r, "kind") &&
+                        number(old.at("created")) == number(r.at("created")));
     }
     validate(collection, r);
     if (positions.contains(id))
@@ -504,7 +504,7 @@ Packet History::advance() {
     db.query("UPDATE sync_state SET revision=?,snapshot=?,last_update=NULL,last_digest=?,last_activity=? "
              "WHERE scope=? AND id=? AND revision=? AND writer_epoch=?",
              {next.at("revision"), js::serialize(next), hash, now(), scope, id, revision(), epoch});
-    requireRevision(sqlite3_changes(db.db) == 1);
+    requireRevision(db.changes() == 1);
     for (auto &[k, _] : attachments(snapshot)) {
       if (refs.contains(k) && !received.contains(k))
         continue;
@@ -540,13 +540,16 @@ Packet History::apply() {
   mergeRows(tasks, update, "tasks", "task");
   mergeRows(files, update, "files", "file");
   mergeRows(items, update, "items", "item");
-  auto &deleted = update.at("delete_task_ids").as_array();
+  std::set<TaskId> deleted;
+  for (auto &id : update.at("delete_task_ids").as_array())
+    deleted.insert(TaskId::parse(id));
   std::set<string> changed, itemIds;
   std::set<int64_t> taskIds;
   for (auto &f : update.at("upsert_files").as_array())
     changed.insert(ident(f.at("id")));
   remove_if(files, [&](auto &f) {
-    return std::ranges::contains(deleted, get(f, "owner_task_id")) && !changed.contains(key(f.at("id")));
+    return !get(f, "owner_task_id").is_null() && deleted.contains(TaskId::parse(f.at("owner_task_id"))) &&
+           !changed.contains(key(f.at("id")));
   });
   for (auto &t : tasks) {
     auto n = integer(t.at("id"), 1);
@@ -722,7 +725,7 @@ Replies History::handle(const Object &m) {
       if (++index < count)
         return noReplies();
       if (edit) {
-        update = js::parse(buffer).as_object();
+        update = parseJson(buffer).as_object();
         check(field(update, "update_id") == active);
         response = apply();
       } else {

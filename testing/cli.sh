@@ -29,5 +29,10 @@ expect_repl_connection() {
 expect_repl_connection --mic
 expect_repl_connection --mic-target test
 
-if "$client" --audio-file test </dev/null 2>"$dir/error"; then exit 1; fi
-grep -Fq 'Unknown or duplicate option --audio-file' "$dir/error"
+test -s "$dir/.skydive-niri.sqlite3"
+
+# Oversized text must not trigger sign-in or prevent the next REPL command.
+printf '%08193d\n/mic-status\nexit\n' 0 | "$client" --repl >"$dir/output" 2>"$dir/error"
+grep -q 'Microphone inactive' "$dir/output"
+grep -Fq '8192 UTF-8 bytes' "$dir/error"
+if grep -Fq 'Cannot open ~/.codex/auth.json' "$dir/error"; then exit 1; fi

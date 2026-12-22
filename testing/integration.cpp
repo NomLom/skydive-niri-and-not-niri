@@ -1,9 +1,14 @@
 #include "controls.hpp"
+#include "desktop/backends.hpp"
+struct DesktopTest {
+  static bool badKey(Desktop &d) { return d.backends->x11->x_input(KEY, -8, 1, 0); }
+};
 #include <fstream>
 #include <future>
 #include <format>
 #include <sstream>
 #include <cassert>
+using namespace std::chrono_literals;
 static void pump() {
   while (g_main_context_iteration(g_main_context_get_thread_default(), false)) {
   }
@@ -22,8 +27,17 @@ static string command(string cmd) {
   check(g_spawn_command_line_sync(cmd.c_str(), &out, nullptr, &status, nullptr) && !status, cmd);
   return out ? out : "";
 }
-static Frame frame() {
-  auto f = capture();
+template <class T> static T await(std::future<T> response) {
+  waitFor([&] { return response.wait_for(0s) == std::future_status::ready; }, 3500);
+  return response.get();
+}
+static void actOn(CommandExecutor &controls, string type, Object fields) {
+  auto result = controls.start(type, fields, nil, monotonicNow(), monotonicNow());
+  if (auto state = std::get_if<Execution>(&result))
+    waitFor([&] { return controls.advance(*state, nil, monotonicNow()).value().has_value(); });
+}
+static Frame frame(Desktop &d) {
+  auto f = d.capture();
   check(f.bytes.size() > 4);
   auto data = (unsigned char *)f.bytes.data();
   for (size_t i = 3; i < f.bytes.size(); i++)
@@ -35,6 +49,7 @@ static void portal() {
   check(g_getenv("SDN_TEST_DIR") && string(g_getenv("SDN_TEST_DIR")) == g_get_home_dir());
   for (int n = 0; n < 4; n++) {
     Desktop d;
+    const auto &app = d.state();
     check(std::ranges::contains(d.caps["input"], "libei"));
     Options options{
         {"capture", "pipewire"}, {"input", "libei"}, {"activity", "cursor"}, {"overlay", "gnome"}};
@@ -46,16 +61,17 @@ static void portal() {
       check(string(e.what()).contains(n ? "ConnectToEIS" : "denied"), e.what());
       continue;
     }
-    check(n >= 2 && eq(app.input, n == 3 ? "libei" : "notify") && eq(app.activity, "cursor"));
-    auto at = frame().at;
+    check(n >= 2 && app.input == (n == 3 ? InputBackend::LibEi : InputBackend::Notify) &&
+          app.activity == ActivityBackend::Cursor);
+    auto at = frame(d).at;
     auto move = PointerAction{PointerAction::Move, Position{123, 234}};
     auto click = PointerAction{PointerAction::Click, Position{200, 150}};
-    check(!perform(click, 0));
+    check(!d.perform(click, 0));
     if (n == 2)
-      check(perform(click, at), error_text);
-    check(perform(move, at), error_text);
+      check(d.perform(click, at));
+    check(d.perform(move, at));
     if (n == 3)
-      check(perform(KeyChord{{30}}, at));
+      check(d.perform(KeyChord{{30}}, at));
     auto expect = [&](string k) {
       waitFor([&] {
         d.tick();
@@ -63,11 +79,11 @@ static void portal() {
       });
     };
     expect(n == 3 ? "lost" : "pointer");
-    check(!perform(click, at));
+    check(!d.perform(click, at));
     if (n == 3) {
       expect("restored");
-      check(!perform(click, at));
-      check(perform(PointerAction{PointerAction::Move, Position{400, 100}}, frame().at));
+      check(!d.perform(click, at));
+      check(d.perform(PointerAction{PointerAction::Move, Position{400, 100}}, frame(d).at));
     } else {
       expect("revoked");
       check(app.quit);
@@ -80,14 +96,15 @@ static void x11() {
   Options opts{{"capture", "x11"}, {"input", "xtest"}, {"activity", "none"}, {"overlay", "x11"}};
   for (int round = 0; round < 2; round++) {
     Desktop d;
+    const auto &app = d.state();
     d.open(select_backends(d.caps, opts), opts);
     check(app.w == 800 && app.h == 600);
     auto move = PointerAction{PointerAction::Move, Position{123, 234}};
-    check(!perform(move, 0));
-    check(perform(move, frame().at));
+    check(!d.perform(move, 0));
+    check(d.perform(move, frame(d).at));
     check(command("xdotool getmouselocation").contains("x:123 y:234"));
     if (!round) {
-      check(!x_input(KEY, -8, 1, 0), "No XTEST error before GTK");
+      check(!DesktopTest::badKey(d), "No XTEST error before GTK");
       // Do not iterate the worker context. The UI must continue painting and
       // counting down on its own, and disconnect must resolve a pending review.
       std::future<string> pending;
@@ -97,21 +114,25 @@ static void x11() {
         check(ready.wait_for(std::chrono::seconds(2)) == std::future_status::ready && ready.get(),
               "First draw stalled");
         // Keycode 0 is invalid in XTEST. A desktop error must not reach GTK.
-        check(!x_input(KEY, -8, 1, 0), "XTEST error was ignored");
+        check(!DesktopTest::badKey(d), "XTEST error was ignored");
         auto countdown = overlay.confirm(300, 300, 150, "実行");
         check(countdown.wait_for(std::chrono::seconds(2)) == std::future_status::ready &&
                   countdown.get() == "elapsed",
               "Review stalled while the worker was blocked");
         pending = overlay.confirm(300, 300, 5000, "Continue");
+        command("xdotool search --onlyvisible --name ^sdn-controls$ windowunmap");
+        std::deque<ui::Event> events;
+        waitFor([&] { return !overlay.poll(events); });
       }
       check(pending.wait_for(std::chrono::seconds(1)) == std::future_status::ready &&
                 pending.get() == "cancelled",
             "Review survived disconnect");
       continue;
     }
-    Controls c;
+    Overlay display;
+    CommandExecutor c(d, display);
     auto &ui = c.ui;
-    ui.start("x11", pump);
+    ui.start(app, "x11", pump);
     command("xdotool mousemove 400 44 click 1");
     command("xdotool key shift+a ctrl+shift+u 3 0 4 2 Return");
     g_usleep(80000);
@@ -139,36 +160,37 @@ static void x11() {
         } else
           command(step == 1 ? "xdotool key Tab" : "xdotool mousemove 420 265 click 1");
       });
-      auto r = ui.confirm(step == 2 ? 420 : 300, step == 2 ? 320 : 300, 2000, "continue", pump);
+      auto r = await(ui.confirm(step == 2 ? 420 : 300, step == 2 ? 320 : 300, 2000, "continue"));
       f.get();
       check(r == (step ? "continued" : "cancelled"), r);
     }
-    auto f = frame();
+    auto f = frame(d);
     c.frames.sent(0, f.ntp, f.at);
-    check(get(c.execute("down", {{"x", 320}, {"y", 500}}, nil, now_ms(), pump), "status") == "succeeded");
-    check(button_held());
-    activity(MOTION, now_ms(), false);
-    check(!button_held() && d.events.back().dragging, "Release drag on takeover");
-    auto fresh = frame();
+    actOn(c, "down", {{"x", 320}, {"y", 500}});
+    check(d.buttonHeld());
+    d.activity(MOTION, now_ms(), false);
+    check(!d.buttonHeld() && d.events.back().dragging, "Release drag on takeover");
+    auto fresh = frame(d);
     c.frames.sent(0, fresh.ntp, fresh.at);
-    c.execute("hold", {{"key", "ctrl"}}, nil, now_ms(), pump);
+    actOn(c, "hold", {{"key", "ctrl"}});
     check(c.modifiers() == Array{"ctrl"});
-    activity(KEYBOARD, now_ms(), true);
+    d.activity(KEYBOARD, now_ms(), true);
     check(c.modifiers().empty() && !c.allows("press", nil));
-    activity(KEYBOARD, now_ms() - 100, false);
+    d.activity(KEYBOARD, now_ms() - 100, false);
     check(app.held[KEYBOARD], "Ignore out-of-order release");
-    activity(KEYBOARD, now_ms(), false);
+    d.activity(KEYBOARD, now_ms(), false);
     c.release();
-    ui.render(c.drawings.scene(), pump);
-    bool cancelled = false;
-    try {
-      ui.confirm(300, 300, 5000, "cancel", [] { throw std::runtime_error("Interrupted review"); });
-    } catch (const std::runtime_error &e) {
-      cancelled = string(e.what()) == "Interrupted review";
-    }
-    check(cancelled);
-    check(ui.confirm(300, 300, 200, "continue", pump) == "elapsed");
-    frame();
+    check(await(ui.render(c.drawingState.drawings.scene())));
+    auto cancelled = ui.confirm(300, 300, 5000, "cancel");
+    ui.cancel();
+    check(await(std::move(cancelled)) == "cancelled");
+    check(await(ui.confirm(300, 300, 200, "continue")) == "elapsed");
+    frame(d);
+    command("xdotool search --onlyvisible --name ^sdn-controls$ windowunmap");
+    waitFor([&] {
+      ui.poll();
+      return ui.lost;
+    });
   }
 }
 static Json ipc(string type) {
@@ -208,6 +230,7 @@ static void wayland() {
     check(seat("sdn-ai").at("capabilities") == 0);
     {
       Desktop d;
+      const auto &app = d.state();
       check(!std::ranges::contains(d.caps["input"], "xtest") &&
             !std::ranges::contains(d.caps["capture"], "x11"));
       Options opt{{"capture", capture}, {"input", "multi-seat"}, {"overlay", ui}};
@@ -219,13 +242,14 @@ static void wayland() {
         check(ready.wait_for(std::chrono::seconds(2)) == std::future_status::ready && !ready.get(),
               "Unexpected monitor match");
       }
-      Controls c;
-      c.ui.start(ui, pump);
+      Overlay display;
+      CommandExecutor c(d, display);
+      c.ui.start(app, ui, pump);
       check(app.name == output && app.w == 1280 && app.h == 720 &&
             app.x == (output == "HEADLESS-2" ? 1280 : 0) && app.output && app.seat);
       check((integer(seat("sdn-ai").at("capabilities")) & 3) == 3 &&
             seat("seat0").at("capabilities") == initial);
-      auto f = frame();
+      auto f = frame(d);
       c.frames.sent(0, f.ntp, f.at);
       auto other = target();
       auto r = other.at("rect");
@@ -236,9 +260,7 @@ static void wayland() {
         return o.str();
       };
       auto before = read();
-      auto act = [&](string t, Object cmd) {
-        check(get(c.execute(t, cmd, nil, now_ms(), pump), "status") == "succeeded");
-      };
+      auto act = [&](string t, Object cmd) { actOn(c, t, cmd); };
       act("click", {{"at", Array{number(r.at("x")) - app.x + number(r.at("width")) / 2,
                                  number(r.at("y")) + number(r.at("height")) / 2}}});
       waitFor([&] { return seat("sdn-ai").at("focus") == other.at("id"); });
@@ -264,9 +286,9 @@ static void wayland() {
         });
         check(std::get<bool>(c.ui.events.front()), "The first mic click should enable the microphone");
       }
-      c.ui.render(c.drawings.scene(), pump);
-      check(c.ui.confirm(200, 200, 300, "Continue", pump) == "elapsed");
-      frame();
+      check(await(c.ui.render(c.drawingState.drawings.scene())));
+      check(await(c.ui.confirm(200, 200, 300, "Continue")) == "elapsed");
+      frame(d);
     }
     waitFor([] { return seat("sdn-ai").at("capabilities") == 0; });
   }
@@ -305,7 +327,7 @@ int main(int argc, char **argv) {
       return 0;
     });
   } catch (const std::exception &e) {
-    std::cerr << e.what() << " " << error_text << "\n";
+    std::cerr << e.what() << "\n";
     return 1;
   }
 }

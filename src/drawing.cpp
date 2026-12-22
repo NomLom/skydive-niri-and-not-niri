@@ -300,7 +300,8 @@ Object Drawings::scene() const {
 }
 Json Drawings::edit(string t, const Object &c) {
   if (t == "canvas.list") {
-    check(panels.size() + closed.size() <= 32, "too_many_canvases");
+    if (panels.size() + closed.size() > 32)
+      throw TooManyCanvases();
     Array out;
     for (auto &p : panels)
       out.emplace_back(Object{{"canvas_id", p.at("id")}, {"status", "open"}});
@@ -369,18 +370,17 @@ Json Drawings::edit(string t, const Object &c) {
   }
   return nullptr;
 }
-void Drawings::animate(const Drawings &old, double speed, std::function<void(const Object &)> render,
-                       std::function<void(int)> wait) {
+std::optional<Object> Drawings::animationFrame(const Drawings &old, double speed, double elapsed) const {
   size_t i = shapes.size();
   while (i && i <= old.shapes.size() && old.shapes[i - 1] == shapes[i - 1])
     --i;
   if (!i)
-    return;
+    return {};
   --i;
   auto &mark = shapes[i];
   auto points = mark.at("points").as_array();
   if (points.size() < 2 || mark.as_object().contains("text"))
-    return;
+    return {};
   size_t start = 0;
   if (i < old.shapes.size() && !get(old.shapes[i], "ink").is_null()) {
     auto &prev = old.shapes[i].at("points").as_array();
@@ -391,20 +391,19 @@ void Drawings::animate(const Drawings &old, double speed, std::function<void(con
   for (size_t j = start + 1; j < points.size(); j++)
     lengths.push_back(lengths.back() +
                       hypot(x(points[j]) - x(points[j - 1]), y(points[j]) - y(points[j - 1])));
-  auto duration = std::min(5000., lengths.back() * 1000 / speed), begin = now_ms();
-  for (double elapsed = 0; elapsed < duration; elapsed = now_ms() - begin) {
-    double dist = lengths.back() * elapsed / duration;
-    size_t j = std::upper_bound(lengths.begin(), lengths.end(), dist) - lengths.begin();
-    if (j == lengths.size())
-      break;
-    double f = (dist - lengths[j - 1]) / (lengths[j] - lengths[j - 1]);
-    auto &a = points[start + j - 1];
-    auto &b = points[start + j];
-    Array partial(points.begin(), points.begin() + start + j);
-    partial.emplace_back(xy(std::lerp(x(a), x(b), f), std::lerp(y(a), y(b), f)));
-    mark.at("points") = std::move(partial);
-    render(scene());
-    wait(std::min(33., duration - elapsed));
-  }
-  mark.at("points") = std::move(points);
+  auto duration = std::min(5000., lengths.back() * 1000 / speed);
+  if (elapsed >= duration)
+    return {};
+  double dist = lengths.back() * elapsed / duration;
+  size_t j = std::upper_bound(lengths.begin(), lengths.end(), dist) - lengths.begin();
+  if (j == lengths.size())
+    return {};
+  double f = (dist - lengths[j - 1]) / (lengths[j] - lengths[j - 1]);
+  auto &a = points[start + j - 1];
+  auto &b = points[start + j];
+  Array partial(points.begin(), points.begin() + start + j);
+  partial.emplace_back(xy(std::lerp(x(a), x(b), f), std::lerp(y(a), y(b), f)));
+  auto partialScene = *this;
+  partialScene.shapes[i].at("points") = std::move(partial);
+  return partialScene.scene();
 }

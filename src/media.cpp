@@ -10,7 +10,7 @@ Auth::Auth() {
   check(in.good(), "Cannot open ~/.codex/auth.json");
   std::ostringstream data;
   data << in.rdbuf();
-  auto auth = js::parse(data.str());
+  auto auth = parseJson(data.str());
   auto &tokens = auth.at("tokens");
   token = field(tokens, "access_token");
   account = field(tokens, "account_id");
@@ -61,7 +61,7 @@ Response request(const Auth &auth, string path, const Pump &pump, string data) {
   gsize len;
   auto p = (const char *)g_bytes_get_data(b, &len);
   boost::system::error_code ec;
-  auto body = js::parse(string_view(p ? p : "", len), ec);
+  auto body = js::parse(string_view(p ? p : "", len), ec, {}, {.numbers = js::number_precision::precise});
   return {soup_message_get_status(m), body.is_object() ? body.as_object() : Object{}};
 }
 static GstElement *pipeline(string spec) {
@@ -80,16 +80,18 @@ static void halt(GstElement *&p, GstElement *&child) {
   gst_clear_object(&child);
   gst_clear_object(&p);
 }
-Audio::~Audio() {
+Microphone::~Microphone() {
   stop();
+}
+AudioPlayer::~AudioPlayer() {
   halt(play, source);
 }
-void Audio::stop() {
+void Microphone::stop() {
   enabled = false;
   retry = 0;
   halt(mic, sink);
 }
-void Audio::start(string name) {
+void Microphone::start(string name) {
   stop();
   target = std::move(name);
   mic =
@@ -109,29 +111,52 @@ void Audio::start(string name) {
   last = now_ms();
   packets = peak = 0;
 }
-Object Audio::status() {
+Object Microphone::status() {
   auto level = std::exchange(peak, 0u);
   return {{"active", enabled},
           {"packets", packets},
           {"peakPct", level},
           {"lastPacketAgoMs", last ? now_ms() - last : -1}};
 }
-void Audio::receive(const rtc::binary &data, int pt) {
+void AudioPlayer::poll(const std::deque<rtc::binary> &packets, int pt) {
+  if (disabled)
+    return;
+  try {
+    for (const auto &packet : packets)
+      receive(packet, pt);
+    if (!play)
+      return;
+    g_autoptr(GstBus) bus = gst_element_get_bus(play);
+    if (auto message = gst_bus_pop_filtered(bus, GST_MESSAGE_ERROR)) {
+      g_autoptr(GError) error = nullptr;
+      gst_message_parse_error(message, &error, nullptr);
+      gst_message_unref(message);
+      throw std::runtime_error(error ? error->message : "GStreamer playback failed");
+    }
+  } catch (const std::exception &e) {
+    disabled = true;
+    halt(play, source);
+    std::cerr << "[playback] " << e.what() << '\n';
+  }
+}
+void AudioPlayer::receive(const rtc::binary &data, int pt) {
   if (!play) {
     play = pipeline(
         "appsrc name=input is-live=true do-timestamp=true format=time max-buffers=50 leaky-type=downstream "
         "! application/x-rtp,media=audio,clock-rate=48000,encoding-name=OPUS,payload=" +
         std::to_string(pt) +
         " ! rtpjitterbuffer latency=100 drop-on-latency=true ! rtpopusdepay ! opusdec ! audioconvert ! "
-        "audioresample ! pipewiresink");
+        "audioresample ! " +
+        sink);
     source = gst_bin_get_by_name(GST_BIN(play), "input");
-    gst_element_set_state(play, GST_STATE_PLAYING);
+    check(source && gst_element_set_state(play, GST_STATE_PLAYING) != GST_STATE_CHANGE_FAILURE,
+          "Cannot start playback");
   }
   auto b = gst_buffer_new_allocate(nullptr, data.size(), nullptr);
   gst_buffer_fill(b, 0, data.data(), data.size());
-  gst_app_src_push_buffer(GST_APP_SRC(source), b);
+  check(gst_app_src_push_buffer(GST_APP_SRC(source), b) == GST_FLOW_OK, "Playback stopped");
 }
-void Audio::tick(rtc::Track &track) {
+void Microphone::tick(rtc::Track &track) {
   if (!enabled)
     return;
   if (retry) {
@@ -175,7 +200,7 @@ void Audio::tick(rtc::Track &track) {
     ++packets;
   }
 }
-Peer::Peer(bool local) {
+Peer::Peer(bool local, string playbackSink) : player(std::move(playbackSink)) {
   rtc::Configuration cfg;
   cfg.disableAutoNegotiation = true;
   if (!local)
@@ -290,8 +315,7 @@ std::deque<string> Peer::poll(bool play) {
     packets.swap(inbox->audio);
   }
   if (play && opus >= 0) {
-    for (auto &p : packets)
-      sound.receive(p, opus);
+    player.poll(packets, opus);
     sound.tick(*audio);
   }
   return events;
@@ -304,7 +328,7 @@ void Peer::shutdown() {
   auto end = now_ms() + 1000;
   while (dc->isOpen() && now_ms() < end) {
     for (auto &s : poll(false))
-      if (field(js::parse(s), "type") == "session.closed")
+      if (field(parseJson(s), "type") == "session.closed")
         return;
     g_usleep(3000);
   }

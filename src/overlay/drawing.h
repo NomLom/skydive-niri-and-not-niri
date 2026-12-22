@@ -6,7 +6,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-static cairo_surface_t *drawing_layer;
 static double num(const Json *o, const char *k) {
     auto &v = get(*o, k);
     return v.is_number() ? v.to_number<double>() : 0;
@@ -102,7 +101,7 @@ static int scene_shape(cairo_t *cr, const Json *s) {
     return 1;
 }
 
-static int scene_render(const Json &scene, int w, int h) {
+static int scene_render(cairo_surface_t *&drawing_layer, const Json &scene, int w, int h) {
     const Json *root = &scene;
     const Json *shapes = &get(*root, "shapes"), *canvases = &get(*root, "canvases");
     int ok =

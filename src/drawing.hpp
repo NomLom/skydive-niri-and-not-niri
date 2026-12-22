@@ -1,5 +1,8 @@
 #pragma once
 #include "json.hpp"
+struct TooManyCanvases : std::runtime_error {
+  TooManyCanvases() : std::runtime_error("too_many_canvases") {}
+};
 struct Drawings {
   int w, h;
   Array shapes, panels, clip, polygon;
@@ -9,8 +12,8 @@ struct Drawings {
   Object scene() const;
   Json edit(string type, const Object &cmd);
   void ink(const Object &, Json target, Json id);
-  void animate(const Drawings &old, double speed, std::function<void(const Object &)> render,
-               std::function<void(int)> wait);
+  // Returns no frame once the final scene is due.
+  std::optional<Object> animationFrame(const Drawings &old, double speed, double elapsed) const;
 };
 inline string commandType(string type) {
   return type.starts_with("computer.") ? type.substr(9) : type;

@@ -3,10 +3,8 @@
 #include <gtk-layer-shell.h>
 #include "ext-background-effect-v1.h"
 
-static struct ext_background_effect_manager_v1 *effects;
-static struct ext_background_effect_surface_v1 *blur;
-
 typedef struct {
+    Layer *layer;
     uint32_t requested;
     int index, count;
     gboolean changed;
@@ -20,7 +18,7 @@ static void global(void *data, struct wl_registry *registry, uint32_t id, const 
             seats->index = seats->count;
         seats->count++;
     } else if (!strcmp(interface, ext_background_effect_manager_v1_interface.name)) {
-        effects = (ext_background_effect_manager_v1 *)wl_registry_bind(
+        seats->layer->effects = (ext_background_effect_manager_v1 *)wl_registry_bind(
             registry, id, &ext_background_effect_manager_v1_interface, 1);
     }
 }
@@ -36,11 +34,11 @@ static void dispatch_event(GdkEvent *event, gpointer human) {
     gtk_main_do_event(event);
 }
 
-static gboolean select_seat(GdkDisplay *display, uint32_t requested) {
+static gboolean select_seat(Layer &layer, GdkDisplay *display, uint32_t requested) {
     struct wl_display *wl = gdk_wayland_display_get_wl_display(display);
     struct wl_registry *registry = wl_display_get_registry(wl);
     static const struct wl_registry_listener listener = {global, removed};
-    Seats selection = {.requested = requested, .index = -1};
+    Seats selection = {.layer = &layer, .requested = requested, .index = -1};
     wl_registry_add_listener(registry, &listener, &selection);
     int result = wl_display_roundtrip(wl);
     wl_registry_destroy(registry);
@@ -63,13 +61,15 @@ static gboolean select_seat(GdkDisplay *display, uint32_t requested) {
         previous = proxy;
     }
     GdkSeat *human = (GdkSeat *)g_list_nth_data(seats, selection.index);
+    layer.filtering = true;
     gdk_event_handler_set(dispatch_event, g_object_ref(human), g_object_unref);
     return TRUE;
 }
 
-gboolean setup_layer(GtkWindow *window, const GdkRectangle *geometry, uint32_t seat) {
+gboolean Layer::setup(GtkWindow *window, const GdkRectangle *geometry, uint32_t seat) {
     GdkDisplay *display = gtk_widget_get_display(GTK_WIDGET(window));
-    if (!gtk_layer_is_supported() || gtk_layer_get_protocol_version() < 4 || !select_seat(display, seat))
+    if (!gtk_layer_is_supported() || gtk_layer_get_protocol_version() < 4 ||
+        !select_seat(*this, display, seat))
         return FALSE;
 
     gtk_layer_init_for_window(window);
@@ -96,7 +96,7 @@ gboolean setup_layer(GtkWindow *window, const GdkRectangle *geometry, uint32_t s
     return TRUE;
 }
 
-void update_blur(GtkWidget *window, cairo_region_t *region) {
+void Layer::update_blur(GtkWidget *window, cairo_region_t *region) {
     if (!effects)
         return;
     if (!blur) {
@@ -116,8 +116,9 @@ void update_blur(GtkWidget *window, cairo_region_t *region) {
     wl_region_destroy(r);
 }
 
-void reset_layer(void) {
+Layer::~Layer() {
     g_clear_pointer(&blur, ext_background_effect_surface_v1_destroy);
     g_clear_pointer(&effects, ext_background_effect_manager_v1_destroy);
-    gdk_event_handler_set(dispatch_event, nullptr, nullptr);
+    if (filtering)
+        gdk_event_handler_set(dispatch_event, nullptr, nullptr);
 }

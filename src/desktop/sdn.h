@@ -30,7 +30,7 @@ struct Frame {
   double at;
   int64_t ntp;
 };
-Frame capture();
+
 struct Activity {
   string kind;
   double at;
@@ -40,89 +40,38 @@ struct Activity {
 };
 using Options = std::map<string, string>;
 Options select_backends(const Capabilities &caps, const Options &forced);
-struct Desktop {
-  Desktop();
-  ~Desktop();
-  Desktop(const Desktop &) = delete;
-  Capabilities caps;
-  std::deque<Activity> events;
-  void open(const Options &selected, const Options &forced);
-  void tick();
-};
 extern std::atomic_bool interrupted;
 enum { MOTION, KEYBOARD, CLICK };
-typedef struct {
+enum class CaptureBackend { PipeWire, ExtImageCopy, WlrScreencopy, X11, Drm };
+string_view backendName(CaptureBackend value);
+enum class InputBackend { MultiSeat, LibEi, Notify, XTest, UInput };
+string_view backendName(InputBackend value);
+enum class ActivityBackend { Evdev, Cursor, Disabled };
+string_view backendName(ActivityBackend value);
+enum class OverlayBackend { Wayland, Gnome, X11 };
+string_view backendName(OverlayBackend value);
+struct DesktopState {
   int w, h, x, y, video_w, video_h;
   uint32_t output, seat;
-  char name[160], capture[32], input[32], activity[32], overlay[32];
+  string name;
+  CaptureBackend capture{};
+  InputBackend input{};
+  ActivityBackend activity{};
+  OverlayBackend overlay{};
+
   bool auto_input, auto_activity;
   bool utf8, single, open, quit, monitor_lost, input_lost, paused;
   double after[3], last_activity[3], restored_at;
   bool held[3];
   std::map<int, string> held_keys;
-} Session;
-extern Session app;
-extern char error_text[256];
-extern const char *unsupported;
-#define SDN_FAIL(...)                                                                                      \
-  do {                                                                                                     \
-    snprintf(error_text, sizeof error_text, __VA_ARGS__);                                                  \
-    return false;                                                                                          \
-  } while (0)
-#define UNSUPPORTED(role, ...)                                                                             \
-  do {                                                                                                     \
-    unsupported = role;                                                                                    \
-    SDN_FAIL(__VA_ARGS__);                                                                                 \
-  } while (0)
-typedef struct {
-  uint8_t *pixels;
+};
+struct Image {
+  std::unique_ptr<uint8_t, decltype(&g_free)> pixels{nullptr, g_free};
+  void copy(const void *data, size_t size) { pixels.reset(static_cast<uint8_t *>(g_memdup2(data, size))); }
   int w, h, stride;
   enum AVPixelFormat format;
   double at;
-} Image;
-void offer(Capabilities *caps, const char *role, const char *name);
-void activity(int kind, double at, bool held);
-void availability(void);
-void revoke_access(const char *reason);
-bool capture_open(void);
-void capture_close(void);
-void probe_x(Capabilities *caps);
-void probe_drm(Capabilities *caps);
-void probe_wayland(Capabilities *caps);
-bool map_output(const char *name);
-bool wl_open_capture(void);
-bool wl_grab(Image *im);
-bool wl_open_input(void);
-bool wl_text(const char *s);
-bool wl_input(int type, int code, int a, int b);
-void wl_check(void);
-void wl_finish(void);
-bool x_open_capture(void);
-bool x_grab(Image *im);
-bool x_open_input(void);
-bool x_input(int type, int code, int a, int b);
-void x_finish(void);
-bool kms_open(void);
-bool kms_grab(Image *im);
-void kms_close(void);
-bool pw_open_capture(int fd, uint32_t node);
-bool pw_grab(Image *im);
-void pw_finish(void);
-void cursor_update(void);
-void cursor_expect(int x, int y);
-void cursor_cancel_expectation(void);
-void probe_portal(Capabilities *caps);
-bool portal_open(void);
-bool portal_text(const char *s);
-bool portal_input(int type, int code, int a, int b);
-void portal_check(void);
-void portal_close(void);
-void probe_devices(Capabilities *caps);
-bool local_active(void);
-bool monitor_open(void);
-void monitor_check(void);
-void monitor_close(void);
-bool input_open(void);
+};
 struct Position {
   int x, y;
 };
@@ -140,10 +89,38 @@ struct KeyChord {
   string hold;
 };
 using InputAction = std::variant<PointerAction, ScrollAction, KeyChord, string>;
-bool permits(int kind, double acquired);
-bool perform(const InputAction &action, double acquired);
-void release_all(void);
-void input_close(void);
-bool button_held(void);
 enum { MOVE, KEY, BUTTON, SCROLL };
 extern const Capabilities choices;
+
+struct BackendError : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+struct UnsupportedBackend : BackendError {
+  string role;
+  UnsupportedBackend(string role, string reason) : BackendError(reason), role(std::move(role)) {}
+};
+struct Desktop {
+  explicit Desktop(bool probe = true);
+  explicit Desktop(DesktopState state) : Desktop(false) { state_ = std::move(state); }
+  friend struct DesktopTest;
+  virtual ~Desktop();
+  Desktop(const Desktop &) = delete;
+  Capabilities caps;
+  std::deque<Activity> events;
+  const DesktopState &state() const { return state_; }
+  void open(const Options &selected, const Options &forced);
+  void tick();
+  void activity(int kind, double at, bool held);
+  bool permits(int kind, double acquired) const;
+  virtual bool perform(const InputAction &action, double acquired);
+  void release();
+  bool buttonHeld() const;
+  Frame capture();
+  void stopCapture();
+  bool ready() const { return state_.open && !state_.quit; }
+
+private:
+  DesktopState state_{};
+  struct Backends;
+  std::unique_ptr<Backends> backends;
+};

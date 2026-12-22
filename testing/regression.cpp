@@ -1,9 +1,11 @@
-#include "protocol.hpp"
+#include "event_loop.hpp"
+#include "media.hpp"
 #include <gtest/gtest.h>
 #include <fstream>
 #include <sstream>
 #include <zlib.h>
 namespace {
+using namespace std::chrono_literals;
 Array load(string name) {
   std::ifstream file("testing/" + name + ".json");
   std::ostringstream s;
@@ -74,11 +76,14 @@ TEST_P(DrawingCase, Scene) {
     SCOPED_TRACE(js::serialize(step));
     auto next = d;
     if (step.at(2) == "disconnected") {
-      Controls c;
-      c.drawings = d;
+      Desktop desktop(false);
+      Overlay ui;
+      CommandExecutor c(desktop, ui);
+      c.drawingState.drawings = d;
       c.frames.sent(0, ntp_ms(), now_ms());
-      EXPECT_ANY_THROW(c.execute(str(step.at(0)), step.at(1).as_object(), nil, now_ms(), [] {}));
-      EXPECT_EQ(c.drawings.shapes, d.shapes);
+      EXPECT_ANY_THROW(
+          c.start(str(step.at(0)), step.at(1).as_object(), nil, monotonicNow(), monotonicNow()));
+      EXPECT_EQ(c.drawingState.drawings.shapes, d.shapes);
       continue;
     }
     auto run = [&] {
@@ -96,10 +101,33 @@ TEST_P(DrawingCase, Scene) {
   EXPECT_EQ(canonical(d.shapes), canonical(example.at("shapes")));
 }
 INSTANTIATE_TEST_SUITE_P(Compatibility, DrawingCase, testing::ValuesIn(load("drawing")));
+struct TestDesktop : Desktop {
+  TestDesktop() : Desktop(DesktopState{.w = 800, .h = 600, .video_w = 800, .video_h = 600, .open = true}) {}
+  int sent{};
+  bool perform(const InputAction &, double) override {
+    ++sent;
+    return true;
+  }
+};
+struct TestOverlay : Overlay {
+  std::vector<Object> scenes;
+  std::deque<std::promise<bool>> renders;
+  std::future<bool> render(Object scene) override {
+    scenes.push_back(std::move(scene));
+    return renders.emplace_back().get_future();
+  }
+  void finish(bool accepted = true) {
+    ASSERT_FALSE(renders.empty());
+    renders.front().set_value(accepted);
+    renders.pop_front();
+  }
+};
 struct Session : testing::Test {
   Database db{":memory:"};
   History h{db, "local"};
-  Controls ctl;
+  TestDesktop desktop;
+  TestOverlay ui;
+  CommandExecutor ctl{desktop, ui};
   std::vector<Object> responses;
   std::function<void(Packet)> send = [this](Packet p) {
     responses.push_back(js::parse(p.data).as_object());
@@ -117,8 +145,13 @@ struct Session : testing::Test {
     p.receive({{"type", "session.created"},
                {"session",
                 Object{{"id", "local"}, {"history", h.restore.at("history")}, {"state_revision", 0}}}});
+    p.started();
   }
-  void batch(Array updates) { p.enqueue({{"batch_seq", p.batch + 1}, {"updates", updates}}); }
+  int seq{};
+  void batch(Array updates) {
+    p.receive({{"type", "computer.commands"}, {"batch_seq", seq + 1}, {"updates", updates}});
+    ++seq;
+  }
   Object ready(string id, string t, Object fields = {}) {
     fields["type"] = "computer." + t;
     return {{"op", "ready"}, {"command_id", id}, {"command", fields}};
@@ -129,9 +162,7 @@ struct Session : testing::Test {
       m["submission_id"] = id;
     p.receive(m);
   }
-  void dispatch() {
-    p.dispatch([] {});
-  }
+  void dispatch() { p.dispatch(); }
   void stamp() { ctl.frames.sent(ctl.frames.generation, ntp_ms(), now_ms()); }
   Json last() { return responses.back().at("results").at(0); }
 };
@@ -140,15 +171,12 @@ TEST_P(Tasks, Replay) {
   auto &example = GetParam();
   SCOPED_TRACE(field(example, "name"));
   std::map<string, string> submissions;
-  auto title = [&]() -> Json {
-    auto s = p.selected(*p.selection, *p.tasks);
-    return s.task ? s.task->row.at("title") : nil;
-  };
+  auto title = [&]() -> Json { return p.taskTitle(); };
   for (auto &step : example.at("steps").as_array()) {
     SCOPED_TRACE(js::serialize(step));
     string op = str(step.at(0));
     if (op == "submit") {
-      p.submit(str(step.at(1)));
+      ASSERT_TRUE(p.submit(str(step.at(1))));
       submissions[str(step.at(1))] = field(responses.back(), "submission_id");
     } else if (op == "accept")
       accept(submissions.at(str(step.at(1))));
@@ -635,21 +663,22 @@ TEST(Desktop, Frames) {
   EXPECT_EQ(f.recent.size(), 64u);
 }
 TEST(Desktop, UserActivity) {
-  Controls c;
+  TestDesktop desktop;
+  Overlay ui;
+  CommandExecutor c(desktop, ui);
   c.frames.sent(0, 100, 99, 100, now_ms());
-  app.after[CLICK] = 100;
+  desktop.activity(MOTION, 100, false);
   EXPECT_FALSE(c.allows("click", 100));
   EXPECT_TRUE(c.allows("press", 100));
   c.frames.sent(0, 200, 100, 200);
   EXPECT_FALSE(c.allows("click", 200));
   c.frames.sent(0, 300, 101, 300);
   EXPECT_TRUE(c.allows("click", 300));
-  app.held[KEYBOARD] = true;
+  desktop.activity(KEYBOARD, 101, true);
   EXPECT_FALSE(c.allows("click", 300));
   EXPECT_TRUE(c.allows("move", 300));
-  app.held[CLICK] = true;
+  desktop.activity(CLICK, 102, true);
   EXPECT_FALSE(c.allows("move", 300));
-  app = {};
 }
 TEST(Desktop, Selection) {
   auto all = choices;
@@ -676,7 +705,7 @@ TEST(Desktop, ConfirmLabels) {
   EXPECT_ANY_THROW(confirmation(label + "a"));
 }
 TEST_F(Session, Receipts) {
-  p.submit("one");
+  ASSERT_TRUE(p.submit("one"));
   auto id = field(responses.back(), "event_id");
   stamp();
   EXPECT_TRUE(p.waiting());
@@ -696,22 +725,22 @@ TEST_F(Session, Receipts) {
   accept(reply, false);
   EXPECT_ANY_THROW(accept(reply, false));
   EXPECT_ANY_THROW(accept("other"));
-  EXPECT_ANY_THROW(p.submit(""));
-  EXPECT_ANY_THROW(p.submit(string(8193, 'a')));
+  EXPECT_FALSE(p.submit(""));
+  EXPECT_FALSE(p.submit(string(8193, 'a')));
 }
 TEST_F(Session, ErrorsAcrossTurns) {
-  p.submit("one");
+  ASSERT_TRUE(p.submit("one"));
   auto first = field(responses.back(), "event_id");
-  p.submit("two");
+  ASSERT_TRUE(p.submit("two"));
   auto second = field(responses.back(), "event_id");
   p.receive({{"type", "error"}, {"error", Object{{"client_event_id", first}}}});
-  EXPECT_FALSE(p.finished);
+  EXPECT_FALSE(p.finished());
   EXPECT_TRUE(p.waiting());
   EXPECT_EQ(db.first("SELECT state FROM tasks WHERE request='one'").at("state"), "dismissed");
   accept(second);
   EXPECT_FALSE(p.waiting());
   p.receive({{"type", "error"}, {"error", Object{{"message", "server error"}}}});
-  EXPECT_TRUE(p.finished);
+  EXPECT_TRUE(p.finished());
 }
 TEST_F(Session, OverlappingSafety) {
   auto start = [&](string id) { p.receive({{"type", "computer.safety.started"}, {"check_id", id}}); };
@@ -739,14 +768,14 @@ TEST_F(Session, OverlappingSafety) {
   EXPECT_EQ(last().at("status"), "succeeded");
 }
 TEST_F(Session, BatchValidation) {
-  EXPECT_ANY_THROW(p.enqueue({{"batch_seq", 2}, {"updates", Array{}}}));
+  EXPECT_ANY_THROW(p.receive({{"type", "computer.commands"}, {"batch_seq", 2}, {"updates", Array{}}}));
   EXPECT_ANY_THROW(
       batch({Object{{"op", "ready"}, {"command_id", "a"}, {"command", Object{{"type", "click"}}}}}));
   batch({ready("a", "release"), ready("a", "release")});
   dispatch();
-  EXPECT_TRUE(p.queue.empty());
+  dispatch();
   EXPECT_EQ(responses.size(), 1u);
-  EXPECT_ANY_THROW(p.enqueue({{"batch_seq", 1}, {"updates", Array{}}}));
+  EXPECT_ANY_THROW(p.receive({{"type", "computer.commands"}, {"batch_seq", 1}, {"updates", Array{}}}));
   EXPECT_ANY_THROW(p.receive({{"type", "session.created"}}));
 }
 TEST_F(Session, IncompleteEdit) {
@@ -759,7 +788,10 @@ TEST_F(Session, IncompleteEdit) {
 }
 TEST_F(Session, CancelledSleep) {
   batch({ready("a", "sleep", {{"ms", 60000}}), ready("b", "stop"), ready("c", "release")});
-  p.dispatch([&] { batch({Object{{"op", "cancelled"}, {"command_id", "a"}}}); });
+  dispatch();
+  EXPECT_TRUE(responses.empty());
+  batch({Object{{"op", "cancelled"}, {"command_id", "a"}}});
+  dispatch();
   EXPECT_EQ(last().at("status"), "interrupted");
   dispatch();
   EXPECT_EQ(last().at("status"), "skipped");
@@ -771,10 +803,16 @@ TEST_F(Session, ReviewOrder) {
   batch({ready("before", "stop"), ready("review", "confirm")});
   batch({ready("after", "click")});
   batch({ready("cancel", "confirm.cancel")});
-  EXPECT_TRUE(p.pending.at("before")->cancel.empty());
-  EXPECT_EQ(p.pending.at("after")->cancel, "review_cancelled");
-  EXPECT_EQ(p.pending.at("review")->cancel, "review_cancelled");
-  EXPECT_TRUE(p.pending.at("cancel")->cancel.empty());
+  stamp();
+  dispatch(); // begin
+  dispatch();
+  EXPECT_EQ(last().at("status"), "succeeded");
+  dispatch();
+  EXPECT_EQ(last().at("code"), "review_cancelled");
+  dispatch();
+  EXPECT_EQ(last().at("code"), "review_cancelled");
+  dispatch();
+  EXPECT_EQ(last().at("status"), "succeeded");
 }
 TEST_F(Session, ReviewReceiptBlocksDependentWork) {
   batch({ready("r", "confirm"), ready("next", "click")});
@@ -798,7 +836,7 @@ TEST_F(Session, SafetyDuringPreview) {
     p.receive({{"type", "computer.safety.started"}, {"check_id", "one"}});
     p.receive({{"type", "computer.safety.finished"}, {"check_id", "one"}, {"outcome", "rejected"}});
     batch({ready(id, "click"), ready(uuid(), "canvas.list")});
-    EXPECT_EQ(p.pending.at(id)->stamp, 42);
+
     dispatch();
     EXPECT_EQ(last().at("code"), "safety_blocked");
     dispatch();
@@ -813,7 +851,7 @@ TEST_F(Session, PhysicalMovementDuringDrag) {
   EXPECT_EQ(last().at("code"), "stale_context");
 }
 TEST_F(Session, QueuedReceipt) {
-  p.submit("one");
+  ASSERT_TRUE(p.submit("one"));
   auto id = field(responses.back(), "event_id");
   stamp();
   batch({ready("one", "stop")});
@@ -827,7 +865,7 @@ TEST_F(Session, WaitAndSleep) {
          ready("c", "wait", {{"timestamp", now_ms() / 1000 + 61}})});
   dispatch();
   EXPECT_EQ(last().at("status"), "succeeded");
-  dispatch();
+  p.dispatch(monotonicNow() + 2ms);
   EXPECT_EQ(last().at("status"), "succeeded");
   dispatch();
   EXPECT_EQ(last().at("status"), "failed");
@@ -836,9 +874,9 @@ TEST_F(Session, Hangup) {
   stamp();
   batch({ready("a", "hangup"), ready("b", "stop")});
   dispatch();
-  EXPECT_TRUE(p.closing);
+  EXPECT_TRUE(p.closing());
   dispatch();
-  EXPECT_FALSE(p.finished);
+  EXPECT_FALSE(p.finished());
 }
 TEST(Desktop, ShapeAndGuideLimits) {
   Drawings d{800, 600};
@@ -851,3 +889,236 @@ TEST(Desktop, ShapeAndGuideLimits) {
   EXPECT_ANY_THROW(d.scene());
 }
 } // namespace
+
+TEST_F(Memory, NumericCreationTime) {
+  auto row = item(), first = edit();
+  row["created"] = 1765980000;
+  first["upsert_items"] = Array{row};
+  ASSERT_EQ(apply(h, first).at("outcome"), "committed");
+  row["revision"] = 2;
+  row["created"] = 1765980000.0;
+  auto next = edit(1);
+  next["upsert_items"] = Array{row};
+  EXPECT_EQ(apply(h, next).at("outcome"), "committed");
+}
+
+TEST_F(Memory, PreciseRetryAcrossChunksAndRestore) {
+  auto row = task(), u = edit();
+  row["created"] = parseJson("1781937780.0000021");
+  u["upsert_tasks"] = Array{row};
+  ASSERT_EQ(apply(h, u).at("outcome"), "committed");
+  History restored(db, "account");
+  ASSERT_EQ(restored.snapshot.at("tasks").at(0).at("created"), row.at("created"));
+  restored.confirm();
+  auto changed = u;
+  changed.at("upsert_tasks").at(0).at("created") = parseJson("1781937780.000002");
+  ASSERT_EQ(apply(restored, changed).at("reason"), "revision_conflict");
+  for (auto &value : {u, changed}) {
+    auto bytes = js::serialize(value);
+    Object result;
+    for (int i = 0; i < 2; ++i) {
+      auto part = i ? bytes.substr(15) : bytes.substr(0, 15);
+      g_autofree auto data = g_base64_encode((const guchar *)part.data(), part.size());
+      result =
+          handle(restored,
+                 {{"type", "memory.update"},
+                  {"chunk",
+                   Object{{"index", i}, {"count", 2}, {"update_id", u.at("update_id")}, {"data", data}}}});
+    }
+    if (value == u)
+      EXPECT_EQ(result.at("outcome"), "committed");
+    else
+      EXPECT_EQ(result.at("reason"), "revision_conflict");
+  }
+}
+
+TEST_F(Session, PromptByteLimit) {
+  EXPECT_FALSE(p.submit(string(8191, 'a') + "あ"));
+  EXPECT_FALSE(p.submit(string(8193, 'a')));
+  EXPECT_FALSE(p.submit(string(1, '\xff')));
+  EXPECT_TRUE(p.ready());
+  EXPECT_TRUE(responses.empty());
+  EXPECT_TRUE(p.submit(string(8189, 'a') + "あ"));
+  EXPECT_EQ(responses.size(), 1u);
+}
+TEST_F(Session, NumericTaskId) {
+  ASSERT_TRUE(p.submit("test"));
+  auto sub = field(responses.back(), "submission_id");
+  accept(sub);
+  auto row = task(), u = edit();
+  row["submission_id"] = sub;
+  row["state"] = "queued";
+  u["upsert_tasks"] = Array{row};
+  p.receive({{"type", "memory.update"}, {"update", u}});
+  batch({ready("a", "task.activate", {{"task_id", 1.0}}), ready("b", "task.finish", {{"task_id", 1.0}})});
+  dispatch();
+  EXPECT_EQ(p.taskTitle(), "first");
+  dispatch();
+  EXPECT_TRUE(p.taskTitle().is_null());
+  EXPECT_TRUE(p.finished());
+  EXPECT_EQ(db.first("SELECT state FROM tasks WHERE request='test'").at("state"), "done");
+}
+
+struct PreviewSession : Session {
+  void SetUp() override {
+    Session::SetUp();
+    stamp();
+    batch({Object{{"op", "begin"},
+                  {"command_id", "preview"},
+                  {"command_type", "computer.label"},
+                  {"preview", Object{{"at", Array{5, 10}}, {"text", "draft"}}}}});
+    dispatch();
+    ASSERT_EQ(ui.scenes.size(), 1u);
+    ui.finish();
+  }
+  void startDiscard() {
+    batch({ready("preview", "label", {{"at", Array{5, 10}}, {"text", "final"}})});
+    dispatch();
+    ASSERT_EQ(ui.scenes.size(), 2u);
+    p.receive({{"type", "computer.safety.started"}, {"check_id", "late"}});
+    ui.finish();
+    dispatch();
+    EXPECT_TRUE(responses.empty());
+    EXPECT_EQ(ui.scenes.size(), 2u);
+  }
+};
+TEST_F(PreviewSession, SafetyDuringDiscardAllows) {
+  startDiscard();
+  p.receive({{"type", "computer.safety.finished"}, {"check_id", "late"}, {"outcome", "allowed"}});
+  dispatch();
+  ASSERT_EQ(ui.scenes.size(), 3u);
+  ui.finish();
+  dispatch();
+  EXPECT_EQ(last().at("status"), "succeeded");
+  dispatch();
+  EXPECT_EQ(responses.size(), 1u);
+}
+TEST_F(PreviewSession, SafetyDuringDiscardDenies) {
+  startDiscard();
+  p.receive({{"type", "computer.safety.finished"}, {"check_id", "late"}, {"outcome", "blocked"}});
+  dispatch();
+  EXPECT_EQ(last().at("code"), "safety_blocked");
+  EXPECT_EQ(ui.scenes.size(), 2u);
+}
+TEST_F(PreviewSession, CloseDuringDiscard) {
+  startDiscard();
+  p.receive({{"type", "session.closed"}});
+  dispatch();
+  EXPECT_TRUE(responses.empty());
+  EXPECT_EQ(ui.scenes.size(), 2u);
+}
+TEST_F(PreviewSession, FailedClearRestoresDraft) {
+  batch({ready("other", "annotations.clear")});
+  dispatch();
+  ui.finish(false);
+  dispatch();
+  ASSERT_EQ(ui.scenes.size(), 3u);
+  EXPECT_EQ(ui.scenes.front(), ui.scenes.back());
+  ui.finish();
+  dispatch();
+  EXPECT_EQ(last().at("status"), "failed");
+}
+TEST_F(PreviewSession, InterruptedClearRestoresDraft) {
+  batch({ready("other", "annotations.clear")});
+  dispatch();
+  batch({Object{{"op", "cancelled"}, {"command_id", "other"}}});
+  dispatch();
+  ASSERT_EQ(ui.scenes.size(), 3u);
+  EXPECT_EQ(ui.scenes.front(), ui.scenes.back());
+  ui.finish();
+  ui.finish();
+  dispatch();
+  EXPECT_EQ(last().at("status"), "interrupted");
+}
+
+TEST(CommandState, StartsAndReportsOnlyOnce) {
+  Command command("sleep", TurnId{1}, 0);
+  EXPECT_ANY_THROW(command.handle(ExecutionPermitted{}));
+  command.handle(CommandReady{1});
+  EXPECT_ANY_THROW(command.handle(CommandCompleted{Succeeded{}}));
+  command.handle(PreviewDiscarded{});
+  EXPECT_EQ(command.handle(ExecutionPermitted{}), CommandEffect::Start);
+  EXPECT_ANY_THROW(command.handle(ExecutionPermitted{}));
+  command.handle(ExecutionStarted{Sleeping{monotonicNow()}});
+  EXPECT_EQ(command.handle(CommandCompleted{Succeeded{}}), CommandEffect::Report);
+  EXPECT_EQ(command.handle(CommandCompleted{Failed{"late"}}), CommandEffect::None);
+  EXPECT_EQ(command.handle(CancelRequested{"late"}), CommandEffect::None);
+  EXPECT_TRUE(std::holds_alternative<Succeeded>(*command.as<CommandResult>()));
+}
+TEST(CommandState, CancellationWhilePreparingPreventsStart) {
+  Command command("click", TurnId{2}, 0);
+  command.handle(CommandReady{3});
+  command.handle(CancelRequested{"stale_context"});
+  command.handle(PreviewDiscarded{});
+  EXPECT_ANY_THROW(command.handle(ExecutionPermitted{}));
+  EXPECT_EQ(command.handle(CommandCompleted{Skipped{command.cancelReason()}}), CommandEffect::Report);
+}
+TEST(Desktop, ActivityAndInputStateArePerSession) {
+  Desktop first(DesktopState{.open = true}), second(DesktopState{.open = true});
+  first.activity(CLICK, now_ms(), true);
+  EXPECT_FALSE(first.permits(KEYBOARD, now_ms() + 1));
+  EXPECT_TRUE(second.permits(KEYBOARD, now_ms() + 1));
+  EXPECT_FALSE(first.events.empty());
+  EXPECT_TRUE(second.events.empty());
+}
+TEST_F(Session, MalformedTaskTargetFailsOnlyThatCommand) {
+  batch({ready("a", "task.finish", {{"task_id", 1.5}})});
+  dispatch();
+  EXPECT_EQ(last().at("status"), "failed");
+  EXPECT_TRUE(p.active());
+}
+TEST_F(Session, SingleTurnDeadline) {
+  EventLoop loop(p);
+  batch({ready("a", "sleep", {{"ms", 60000}})});
+  auto start = monotonicNow();
+  loop.singleTurn(start + 1s);
+  EXPECT_TRUE(loop.advance(start));
+  EXPECT_TRUE(loop.advance(start + 999ms));
+  EXPECT_FALSE(loop.advance(start + 1s));
+  EXPECT_TRUE(p.closing());
+  EXPECT_TRUE(responses.empty());
+}
+TEST_F(Session, SingleTurnCompletedDuringSleep) {
+  EventLoop loop(p);
+  loop.singleTurn(monotonicNow() + 60s);
+  batch({ready("a", "sleep", {{"ms", 60000}})});
+  EXPECT_TRUE(loop.advance());
+  p.receive({{"type", "turn.completed"}});
+  EXPECT_FALSE(loop.advance());
+  EXPECT_TRUE(responses.empty());
+}
+struct StopSession : Session, testing::WithParamInterface<std::tuple<string, bool>> {};
+TEST_P(StopSession, ReplStopsActiveWork) {
+  EventLoop loop(p);
+  auto [line, typing] = GetParam();
+  stamp();
+  batch({typing ? ready("a", "type", {{"text", "abc"}}) : ready("a", "sleep", {{"ms", 60000}})});
+  EXPECT_TRUE(loop.advance());
+  EXPECT_TRUE(loop.advance());
+  ASSERT_EQ(desktop.sent, typing ? 1 : 0);
+  ASSERT_TRUE(stopRequest(line));
+  loop.stop();
+  EXPECT_FALSE(loop.advance(monotonicNow() + 61s));
+  EXPECT_EQ(desktop.sent, typing ? 1 : 0);
+  EXPECT_TRUE(responses.empty());
+}
+INSTANTIATE_TEST_SUITE_P(Commands, StopSession,
+                         testing::Combine(testing::Values("/disconnect", "/new", "exit"), testing::Bool()));
+
+TEST(Desktop, FirstCaptureError) {
+  CaptureJob job;
+  job.launch([]() -> Frame { throw std::runtime_error("Unsupported format"); });
+  EXPECT_THROW(
+      {
+        while (!job.take())
+          std::this_thread::yield();
+      },
+      BackendError);
+}
+TEST(Media, PlaybackFailureIsLocal) {
+  gst_init(nullptr, nullptr);
+  AudioPlayer player("missing-skydive-test-sink");
+  player.poll({rtc::binary(8)}, 111);
+  EXPECT_TRUE(player.unavailable());
+  EXPECT_NO_THROW(player.poll({rtc::binary(8)}, 111));
+}
