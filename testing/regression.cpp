@@ -486,6 +486,63 @@ TEST_F(Memory, ChunkSequence) {
   EXPECT_EQ(js::parse(h.expire().data).at("outcome"), "rejected");
   EXPECT_EQ(apply(h, edit()).at("revision"), 1);
 }
+TEST_F(Memory, IntegralPageAndChunkNumbers) {
+  h.pages = {Array{"first"}};
+  Object request{{"type", "memory.history.request"}, {"origin_revision", 0.0}, {"page_index", 0.0}};
+  EXPECT_EQ(handle(h, request).at("type"), "memory.history.page");
+  request["origin_revision"] = 0.5;
+  EXPECT_ANY_THROW(handle(h, request));
+  for (auto bad : {Json(0.5), Json("0"), Json(false)}) {
+    auto transfer = chunk(apply(h, attachment()));
+    transfer["index"] = bad;
+    EXPECT_EQ(handle(h, transfer).at("outcome"), "rejected");
+  }
+  auto transfer = chunk(apply(h, attachment()));
+  transfer["index"] = 0.0;
+  EXPECT_EQ(handle(h, transfer).at("outcome"), "committed");
+}
+TEST_F(Memory, ReuseUnchangedTasksAcrossCommits) {
+  TaskStore store(db);
+  auto initial = edit();
+  initial["upsert_tasks"] = Array{task()};
+  ASSERT_EQ(apply(h, initial).at("revision"), 1);
+  ASSERT_TRUE(store.refresh(h));
+  auto first = store.snapshot();
+
+  auto update = edit(1);
+  update["upsert_items"] = Array{item("session1/window0/item000002")};
+  ASSERT_EQ(apply(h, update).at("revision"), 2);
+  EXPECT_FALSE(store.refresh(h));
+  EXPECT_EQ(store.snapshot().tasks, first.tasks);
+
+  auto withFile = attachment();
+  withFile["update_id"] = "file";
+  withFile["base_revision"] = 2;
+  ASSERT_EQ(handle(h, chunk(apply(h, withFile))).at("revision"), 3);
+  EXPECT_FALSE(store.refresh(h));
+  EXPECT_EQ(store.snapshot().tasks, first.tasks);
+
+  auto changed = edit(3);
+  changed["delete_task_ids"] = Array{1};
+  ASSERT_EQ(apply(h, changed).at("revision"), 4);
+  EXPECT_TRUE(store.refresh(h));
+  EXPECT_NE(store.snapshot().tasks, first.tasks);
+  EXPECT_TRUE(store.snapshot().tasks->empty());
+  EXPECT_EQ(first.tasks->size(), 1u);
+}
+TEST_F(Memory, PublishTaskChangesOnlyAfterAttachmentCommit) {
+  TaskStore store(db);
+  ASSERT_TRUE(store.refresh(h));
+  auto update = attachment();
+  update["upsert_tasks"] = Array{task()};
+  auto transfer = apply(h, update);
+  ASSERT_TRUE(h.incomplete());
+  EXPECT_FALSE(store.refresh(h));
+  EXPECT_TRUE(store.snapshot().tasks->empty());
+  ASSERT_EQ(handle(h, chunk(transfer)).at("outcome"), "committed");
+  EXPECT_TRUE(store.refresh(h));
+  EXPECT_EQ(store.title(), "first");
+}
 TEST_F(Memory, StreamLosesOwnershipBetweenPages) {
   h.pages = {Array{"first"}, Array{"second"}};
   auto pages = h.handle({{"type", "memory.history.request"},
@@ -695,6 +752,19 @@ TEST(Protocol, Handshake) {
                  {"last_item_sequence", 42}};
   Object s{{"id", "s"}, {"history", history}, {"state_revision", 3}};
   EXPECT_NO_THROW(verify(s, "s", history, 3));
+  auto decimal = s;
+  decimal["state_revision"] = 3.0;
+  EXPECT_NO_THROW(verify(decimal, "s", history, 3));
+  for (auto k : {"number", "retention_days", "remaining_items", "last_item_sequence"})
+    decimal.at("history").at(k) = number(history.at(k));
+  EXPECT_NO_THROW(verify(decimal, "s", history, 3));
+  for (auto bad : {Json(0.5), Json("0"), Json(false)}) {
+    decimal.at("history").at("remaining_items") = bad;
+    EXPECT_ANY_THROW(verify(decimal, "s", history, 3));
+  }
+  decimal = s;
+  decimal.at("history").at("resume") = 1;
+  EXPECT_ANY_THROW(verify(decimal, "s", history, 3));
   EXPECT_ANY_THROW(verify(s, "s", history, 4));
   EXPECT_ANY_THROW(verify(s, "t", history, 3));
   EXPECT_ANY_THROW(verify(s, "s", nullptr, 3));
@@ -1185,6 +1255,118 @@ TEST_F(Session, SingleTurnCompletedDuringSleep) {
   EXPECT_FALSE(loop.advance());
   EXPECT_TRUE(responses.empty());
 }
+TEST_F(Session, SingleTurnSavesHistoryAfterResponseDone) {
+  EventLoop loop(p);
+  Peer peer(true);
+  loop.singleTurn(monotonicNow() + 30s);
+  peer.inbox->messages = {encode(message("response.done")),
+                          encode(message("memory.update", {{"update", edit()}})),
+                          encode(message("session.closed"))};
+  peer.inbox->closed = true;
+  loop.receive(peer, ui);
+  EXPECT_TRUE(p.remoteClosed());
+  EXPECT_EQ(History(db, "local").revision(), 1);
+}
+TEST_F(Session, SingleTurnDrainsAcrossBatchesWithoutDesktopWork) {
+  EventLoop loop(p);
+  Peer peer(true);
+  loop.singleTurn(monotonicNow() + 30s);
+  useInputDevice();
+  stamp();
+  batch({ready("a", "hold", {{"key", "ctrl"}}), ready("b", "type", {{"text", "abc"}})});
+  ASSERT_TRUE(loop.advance());
+  ASSERT_EQ(ctl.modifiers(), Array{"ctrl"});
+  peer.inbox->messages.push_back(encode(message("turn.completed")));
+  for (int i = 0; i < 10; ++i)
+    peer.inbox->messages.push_back(encode(message("memory.update", {{"update", edit(i)}})));
+  loop.receive(peer, ui);
+  EXPECT_EQ(ctl.modifiers(), Array{});
+  ASSERT_TRUE(loop.active());
+  ASSERT_TRUE(p.draining());
+  EXPECT_EQ(peer.status().pending, 3u);
+  EXPECT_FALSE(loop.beforeAction(peer, ui, [](auto &) { FAIL(); }));
+  // Later traffic cannot keep the completed turn alive.
+  peer.inbox->messages.push_back(encode(message("memory.update", {{"update", edit(10)}})));
+  loop.receive(peer, ui);
+  EXPECT_FALSE(loop.active());
+  EXPECT_EQ(History(db, "local").revision(), 10);
+  EXPECT_EQ(input.keys, (std::vector<std::pair<int, int>>{{29, 1}, {29, 0}}));
+}
+TEST_F(Session, SingleTurnDeadlineStillAppliesWhileDraining) {
+  EventLoop loop(p);
+  Peer peer(true);
+  auto deadline = monotonicNow() + 30s;
+  loop.singleTurn(deadline);
+  peer.inbox->messages.push_back(encode(message("session.completed")));
+  for (int i = 0; i < 8; ++i)
+    peer.inbox->messages.push_back(encode(message("annotations.clear")));
+  peer.inbox->messages.push_back(encode(message("memory.update", {{"update", edit()}})));
+  ASSERT_TRUE(loop.receive(peer, ui));
+  ASSERT_TRUE(p.draining());
+  EXPECT_FALSE(loop.active(deadline));
+  EXPECT_TRUE(p.closing());
+  EXPECT_EQ(History(db, "local").revision(), 0);
+}
+TEST_F(Session, OverlayEventsArrivingDuringHistoryAndLocalWork) {
+  EventLoop loop(p);
+  Peer peer(true);
+  bool muted = false;
+  send = [&](Packet) { ui.inbox->lines.emplace_back("ui_mic 0"); };
+  peer.inbox->messages.push_back(encode(Object{{"type", "memory.update"}, {"update", edit()}}));
+  ASSERT_TRUE(loop.receive(peer, ui));
+  ASSERT_TRUE(loop.beforeAction(peer, ui, [&](const ui::Event &e) { muted = !std::get<bool>(e); }));
+  EXPECT_TRUE(muted);
+
+  stamp();
+  batch({ready("a", "type", {{"text", "abc"}})});
+  ASSERT_TRUE(loop.advance());
+  ui.inbox->lines.emplace_back("ui_mic 1");
+  EXPECT_FALSE(
+      loop.beforeAction(peer, ui, [&](const ui::Event &) { ui.inbox->lines.emplace_back("ui_close"); }));
+  EXPECT_FALSE(loop.advance());
+  EXPECT_EQ(desktop.sent, 0);
+}
+TEST_F(Session, DrainClosedChannelWithoutDispatch) {
+  EventLoop loop(p);
+  Peer peer(true);
+  stamp();
+  batch({ready("a", "type", {{"text", "abc"}})});
+  ASSERT_TRUE(loop.advance());
+  for (int i = 0; i < 20; ++i)
+    peer.inbox->messages.push_back(encode(message("response.done")));
+  peer.inbox->messages.push_back(encode(message("session.closed")));
+  peer.inbox->closed = true;
+  ASSERT_TRUE(loop.receive(peer, ui));
+  ASSERT_TRUE(peer.status().pending);
+  while (loop.active()) {
+    ASSERT_FALSE(loop.beforeAction(peer, ui, [](auto &) {}));
+    ASSERT_TRUE(peer.status().pending);
+    loop.receive(peer, ui);
+  }
+  EXPECT_TRUE(p.finished());
+  EXPECT_TRUE(p.remoteClosed());
+  EXPECT_EQ(desktop.sent, 0);
+}
+TEST_F(Session, ReplAdvancesBetweenCommandsButStopsBeforeNextStep) {
+  struct Client {
+    EventLoop loop;
+    bool tick() { return loop.advance(); }
+    void stop() { loop.stop(); }
+  };
+  auto client = std::make_unique<Client>(EventLoop(p));
+  stamp();
+  batch({ready("a", "type", {{"text", string(64, 'a')}})});
+  int commands = 0;
+  auto command = [&](const string &) { ++commands; };
+  EXPECT_FALSE(replTurn(client, "/frame", command));
+  EXPECT_FALSE(replTurn(client, "/sync", command));
+  ASSERT_EQ(desktop.sent, 1);
+  EXPECT_EQ(replTurn(client, "/disconnect", command), StopRequest::Disconnect);
+  EXPECT_EQ(desktop.sent, 1);
+  EXPECT_EQ(commands, 2);
+  EXPECT_FALSE(client);
+  EXPECT_TRUE(p.closing());
+}
 struct StopSession : Session, testing::WithParamInterface<std::tuple<string, bool>> {};
 TEST_P(StopSession, ReplStopsActiveWork) {
   EventLoop loop(p);
@@ -1219,6 +1401,62 @@ TEST(Media, PlaybackFailureIsLocal) {
   player.poll({rtc::binary(8)}, 111);
   EXPECT_TRUE(player.unavailable());
   EXPECT_NO_THROW(player.poll({rtc::binary(8)}, 111));
+}
+TEST(Media, MicrophoneFailureIsLocal) {
+  gst_init(nullptr, nullptr);
+  Peer peer(true);
+  for (auto source : {"missing-skydive-test-source", "filesrc location=/dev/null/skydive-test-missing"}) {
+    SCOPED_TRACE(source);
+    Microphone mic;
+    mic.inputFactory = source;
+    auto expectStopped = [&] {
+      EXPECT_FALSE(mic.enabled);
+      EXPECT_FALSE(mic.mic);
+      EXPECT_FALSE(mic.sink);
+      EXPECT_EQ(mic.retry, 0);
+    };
+    EXPECT_NO_THROW(mic.start(""));
+    expectStopped();
+    mic.enabled = true;
+    mic.retry = now_ms() - 1;
+    EXPECT_NO_THROW(mic.tick(*peer.audio));
+    expectStopped();
+  }
+}
+TEST(Media, MicrophoneRetriesOnlyAfterSendingAudio) {
+  gst_init(nullptr, nullptr);
+  Peer peer(true);
+  Microphone mic;
+  auto stall = [&](unsigned packets) {
+    mic.enabled = true;
+    mic.mic = gst_pipeline_new(nullptr);
+    mic.packets = packets;
+    mic.last = now_ms() - 5000;
+    mic.tick(*peer.audio);
+    EXPECT_FALSE(mic.mic);
+  };
+  stall(1);
+  EXPECT_TRUE(mic.enabled);
+  EXPECT_GT(mic.retry, 0);
+  mic.stop();
+  stall(0);
+  EXPECT_FALSE(mic.enabled);
+  EXPECT_EQ(mic.retry, 0);
+}
+TEST(Media, BoundedPollPreservesOrder) {
+  Peer peer(true);
+  for (int n = 0; n < 100; ++n)
+    peer.inbox->messages.push_back(std::to_string(n));
+  int next = 0;
+  while (next < 100) {
+    auto batch = peer.poll(false);
+    ASSERT_FALSE(batch.empty());
+    EXPECT_LT(batch.size(), 100u);
+    for (auto &m : batch)
+      EXPECT_EQ(m, std::to_string(next++));
+  }
+  peer.inbox->failed = true;
+  EXPECT_ANY_THROW(peer.poll(false));
 }
 
 TEST_F(Session, IndependentListWaitsAfterReviewDenial) {

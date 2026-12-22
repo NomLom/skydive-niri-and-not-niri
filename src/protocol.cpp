@@ -12,7 +12,7 @@ void retry(const Object &error, int mode, const Object &offer) {
 }
 void verify(const Object &s, string id, const Json &history, int64_t revision) {
   check(!id.empty() && field(s, "id") == id, "Session ID mismatch");
-  check(get(s, "state_revision") == revision, "Restored revision mismatch");
+  check(integer(s.at("state_revision")) == revision, "Restored revision mismatch");
   if (history.is_null()) {
     check(get(s, "history").is_null());
     return;
@@ -20,7 +20,9 @@ void verify(const Object &s, string id, const Json &history, int64_t revision) {
   for (string_view k :
        {"id", "number", "resume", "retention_days", "remaining_items", "last_item_sequence"}) {
     auto &v = get(history, k);
-    check((!v.is_null() || k == "last_item_sequence") && get(s.at("history"), k) == v,
+    auto &received = get(s.at("history"), k);
+    check((!v.is_null() || k == "last_item_sequence") &&
+              (v.is_number() ? integer(received) == integer(v) : received == v),
           "Restored history mismatch");
   }
 }
@@ -118,18 +120,20 @@ void Protocol::receive(const Object &m, TimePoint now) {
     if (onHistoryConfirmed)
       onHistoryConfirmed();
     db.log(id, t, s);
-    tasks.refresh(sync, true);
+    tasks.refresh(sync);
     title();
     return;
   }
   check(ready(), "Event before session.created");
+  if (draining() && one(t, {"computer.commands", "annotations.clear", "tool.call"}))
+    return;
   if (t.starts_with("memory.")) {
-    auto rev = sync.revision();
-    archive(sync.handle(m));
-    if (sync.revision() != rev) {
-      tasks.refresh(sync, false);
+    auto replies = sync.handle(m);
+    if (draining())
+      return;
+    archive(std::move(replies));
+    if (tasks.refresh(sync))
       title();
-    }
     return;
   }
   if (t == "computer.commands") {
@@ -266,6 +270,11 @@ void Protocol::dispatch(TimePoint now) try {
   // A failed restoration leaves the visible desktop uncertain.
   stop();
   throw;
+}
+void Protocol::drain() {
+  check(active());
+  phase = SessionPhase::Draining;
+  scheduler.stop();
 }
 void Protocol::stop() {
   if (closing())

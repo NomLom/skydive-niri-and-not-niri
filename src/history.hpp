@@ -35,6 +35,7 @@ struct History {
   std::vector<Array> pages;
   size_t nextPage{};
   int64_t origin;
+  int64_t taskRevision{};
   double deadline{};
   std::function<int64_t()> now;
   History(

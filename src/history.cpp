@@ -1,6 +1,7 @@
 #include "history.hpp"
 #include <zlib.h>
 #include <regex>
+#include <utility>
 #include <double-conversion/double-conversion.h>
 using namespace std::literals;
 constexpr size_t chunk = 32768, limit = chunk * 256, budget = 7 << 20, pageLimit = 256 << 10;
@@ -324,7 +325,7 @@ History::History(Database &db, string scope, bool fresh, int mode, std::function
                       : Object{{"version", 1},     {"revision", 0},    {"next_task_id", 1},
                                {"tasks", Array{}}, {"files", Array{}}, {"items", Array{}}};
   if (preserve) {
-    check(previous.at("revision") == snapshot.at("revision"));
+    check(integer(previous.at("revision")) == revision());
     digest = previous.at("last_digest");
     if (!previous.at("last_update").is_null())
       digest = sha(canonical(parseJson(field(previous, "last_update"))));
@@ -344,6 +345,7 @@ History::History(Database &db, string scope, bool fresh, int mode, std::function
     return true;
   });
   origin = revision();
+  taskRevision = origin;
   restore = plan(snapshot, hist, mode, pages);
   original = attachments(snapshot);
   std::erase_if(original, [&](auto &pair) { return !refs.contains(pair.second.item); });
@@ -496,6 +498,9 @@ Packet History::advance() {
   }
   auto hash = sha(canonical(update));
   auto refs = attachments(next);
+  bool tasksChanged =
+      (!update.at("upsert_tasks").as_array().empty() || !update.at("delete_task_ids").as_array().empty()) &&
+      next.at("tasks") != snapshot.at("tasks");
   std::map<string, string> saved;
   db.transaction([&] {
     db.query("UPDATE sync_state SET revision=?,snapshot=?,last_update=NULL,last_digest=?,last_activity=? "
@@ -515,6 +520,9 @@ Packet History::advance() {
   });
   retired.merge(saved);
   snapshot = std::move(next);
+  // Only publish task changes once the entire edit, including attachments, commits.
+  if (tasksChanged)
+    taskRevision = revision();
   digest = hash;
   return reply();
 }
@@ -624,7 +632,7 @@ Replies History::archive(Object m) {
   auto type = field(m, "type");
   if (type == "memory.history.request") {
     size_t page = integer(m.at("page_index"));
-    check(get(m, "origin_revision") == origin && page <= nextPage && page < pages.size(),
+    check(integer(m.at("origin_revision")) == origin && page <= nextPage && page < pages.size(),
           "Unknown history page");
     check(get(m, "stream").is_null() || get(m, "stream") == "gzip-binary-v1");
     bool stream = !page && get(m, "stream") == "gzip-binary-v1";
@@ -709,7 +717,8 @@ Replies History::handle(const Object &m) {
               field(m, "transfer_id") == transfer && field(m, "attachment_id") == missing.front().id);
       auto &c = edit ? m.at("chunk").as_object() : m;
       size_t n = integer(c.at("count"), 1);
-      check(n <= 256 && (!count || count == n) && get(c, "index") == index && index < n);
+      check(n <= 256 && (!count || count == n) && std::cmp_equal(integer(c.at("index")), index) &&
+            index < n);
       count = n;
       string encoded = field(c, "data");
       check(!encoded.empty());

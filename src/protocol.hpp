@@ -56,7 +56,7 @@ public:
   void stop();
 };
 
-enum class SessionPhase { Opening, Negotiating, Starting, Active, Closing, Closed };
+enum class SessionPhase { Opening, Negotiating, Starting, Active, Draining, Closing, Closed };
 enum class TurnPhase { Idle, Submitted, Running, Completed };
 class Protocol {
   Database &db;
@@ -95,7 +95,8 @@ public:
     phase = SessionPhase::Negotiating;
   }
   bool active() const { return phase == SessionPhase::Active; }
-  bool ready() const { return phase == SessionPhase::Starting || phase == SessionPhase::Active; }
+  bool draining() const { return phase == SessionPhase::Draining; }
+  bool ready() const { return phase == SessionPhase::Starting || active() || draining(); }
   bool closing() const { return phase == SessionPhase::Closing || phase == SessionPhase::Closed; }
   bool remoteClosed() const { return phase == SessionPhase::Closed; }
   bool finished() const { return turnPhase == TurnPhase::Completed; }
@@ -112,6 +113,7 @@ public:
   std::expected<void, PromptError> submit(string text);
   void dispatch(TimePoint now = monotonicNow());
   void invalidate();
+  void drain();
   void stop();
   bool waiting() const;
   void activity(const Activity &);

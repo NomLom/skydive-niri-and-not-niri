@@ -12,7 +12,10 @@ Json TaskStore::title() const {
   auto s = selected(*selection, *tasks);
   return s.task ? Json(field(s.task->row, "title", field(s.task->row, "request"))) : nil;
 }
-void TaskStore::refresh(const History &sync, bool initial) {
+bool TaskStore::refresh(const History &sync) {
+  if (taskRevision == sync.taskRevision)
+    return false;
+  bool initial = !taskRevision;
   auto table = std::make_shared<Tasks>();
   std::optional<Remote> activated;
   for (auto &row : sync.snapshot.at("tasks").as_array()) {
@@ -26,9 +29,11 @@ void TaskStore::refresh(const History &sync, bool initial) {
       activated = r;
   }
   tasks = table;
+  taskRevision = sync.taskRevision;
   if (initial || activated)
     selection = std::make_shared<Selection>(
         Selection{activated ? db.local(get(activated->row, "submission_id")) : nil, activated});
+  return true;
 }
 
 void TaskStore::submit(string id, string text, string sub) {

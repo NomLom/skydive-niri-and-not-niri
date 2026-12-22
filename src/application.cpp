@@ -120,6 +120,7 @@ static void diagnose() {
       peer.shutdown();
       return;
     }
+    check(!peer.status().closed, "Connection closed before session.created");
   }
   throw std::runtime_error("Session timeout");
 }
@@ -205,11 +206,8 @@ private:
   void local() {
     loop->poll();
     desktop->tick();
-    controls->ui.poll();
-    if (overlay->lost) {
-      loop->stop();
+    if (!loop->pollOverlay(*overlay))
       return;
-    }
     while (!desktop->events.empty()) {
       if (!desktop->events.front().reason.empty())
         std::cerr << "[desktop] " << desktop->events.front().reason << "\n";
@@ -268,6 +266,7 @@ public:
         throw BackendError("First frame unavailable");
       pollEvents();
     }
+    check(!peer.status().closed, "Session closed");
     protocol->started();
     for (auto &event : controls->ui.events)
       if (auto on = std::get_if<bool>(&event))
@@ -276,22 +275,12 @@ public:
     microphone(mic);
   }
   void microphone(bool enable) {
-    if (enable && peer.opus < 0) {
-      std::cerr << "[mic] Opus unavailable\n";
-      enable = false;
-    }
-    if (enable != peer.sound.enabled)
+    if (peer.setMicrophone(enable, settings.target))
       protocol->invalidate();
-    if (peer.sound.enabled)
-      peer.send({encode(Object{{"type", "audio_clear"}})});
-    if (enable)
-      peer.sound.start(settings.target);
-    else
-      peer.sound.stop();
-    controls->ui.microphone(enable);
+    controls->ui.microphone(peer.micEnabled());
   }
-  bool micEnabled() const { return peer.sound.enabled; }
-  Object micStatus() { return peer.sound.status(); }
+  bool micEnabled() const { return peer.micEnabled(); }
+  Object micStatus() { return peer.micStatus(); }
   void requestFrame() { protocol->requestFrame(); }
   Object syncStatus() const {
     return {{"revision", history.revision()},
@@ -299,6 +288,10 @@ public:
             {"tasks", history.snapshot.at("tasks")}};
   }
   void submit(const string &text) {
+    if (peer.status().closed) {
+      std::cerr << "Session closed\n";
+      return;
+    }
     if (!protocol->submit(text))
       std::cerr << "Input must be 1–8192 UTF-8 bytes\n";
   }
@@ -309,33 +302,32 @@ public:
   void stop() { loop->stop(); }
   bool tick() {
     pollEvents();
+    if (!loop->active())
+      return false;
+    // A queued cancellation or safety event must precede command dispatch.
+    if (peer.status().pending || !beforeAction())
+      return loop->active();
     return loop->advance();
   }
 
 private:
+  bool beforeAction() {
+    return loop->beforeAction(peer, *overlay, [this](const ui::Event &event) {
+      if (auto on = std::get_if<bool>(&event))
+        microphone(*on);
+      else if (auto &text = std::get<string>(event); !text.empty())
+        submit(text);
+    });
+  }
   void pollEvents() {
     local();
-    if (!loop->active())
-      return;
     auto &app = desktop->state();
     auto &p = *protocol;
-    for (auto &s : peer.poll(p.ready())) {
-      p.receive(parseJson(s).as_object());
-      if (!loop->active())
-        return;
-    }
-    if (!p.ready() || !loop->active())
+    if (!loop->active() || !loop->receive(peer, *overlay) || !beforeAction() || !p.ready())
       return;
-    if (p.active()) {
-      for (auto &e : controls->ui.events) {
-        if (auto on = std::get_if<bool>(&e))
-          microphone(*on);
-        else if (auto &text = std::get<string>(e); !text.empty())
-          submit(text);
-      }
-      controls->ui.events.clear();
-      // A queued mute must discard buffered samples before any are sent.
-      peer.sound.tick(*peer.audio);
+    if (p.active() && peer.tickMicrophone()) {
+      p.invalidate();
+      controls->ui.microphone(peer.micEnabled());
     }
     if (history.incomplete() && now_ms() >= history.deadline)
       archive.push_back(singleReply(history.expire()));
@@ -354,15 +346,17 @@ private:
       if (*chunk == archive.front().end()) {
         chunk.reset();
         archive.pop_front();
-      } else
+      } else {
+        if (!beforeAction())
+          return;
         peer.send(**chunk);
+      }
       blocked = 0;
     }
-    if (!loop->active())
-      return;
     if (auto f = video.take()) {
-      if (!app.paused && f->at > app.restored_at && epoch == controls->frames.generation &&
-          loop->active()) {
+      if (!beforeAction())
+        return;
+      if (!app.paused && f->at > app.restored_at && epoch == controls->frames.generation) {
         auto at = f->at;
         auto ntp = f->ntp;
         peer.frame(std::move(*f));
@@ -370,7 +364,7 @@ private:
       }
     }
     if (!video.pending() && peer.video->isOpen() && !app.paused &&
-        (p.needsFrame() || now_ms() >= periodic) && loop->active()) {
+        (p.needsFrame() || now_ms() >= periodic) && beforeAction()) {
       epoch = controls->frames.generation;
       periodic = now_ms() + 1000;
       p.capturing();
@@ -475,81 +469,71 @@ static int run(Settings s) {
     return 0;
   }
   Terminal terminal;
+  auto command = [&](const string &line) {
+    if (line == "/mic-list") {
+      g_autofree char *out = nullptr;
+      g_spawn_command_line_sync("pactl list short sources", &out, nullptr, nullptr, nullptr);
+      std::cout << (out ? out : "No sources found\n");
+      return;
+    }
+    if (line == "/mic-status") {
+      std::cout << (client ? js::serialize(client->micStatus()) : "Microphone inactive") << '\n';
+      return;
+    }
+    if (line == "/mic" || line.starts_with("/mic ")) {
+      if (line.size() > 5)
+        s.target = line.substr(5);
+      if (client)
+        client->microphone(line.size() > 5 || !client->micEnabled());
+      else
+        connect(true);
+      return;
+    }
+    if (line == "/frame") {
+      if (client)
+        client->requestFrame();
+      return;
+    }
+    if (line == "/sync") {
+      if (client)
+        std::cout << js::serialize(client->syncStatus()) << '\n';
+      else
+        std::cout << "No active history\n";
+      return;
+    }
+    if (line == "/tasks" || line == "/history") {
+      auto rows =
+          db.query(line == "/tasks" ? "SELECT id,request,state,source FROM tasks ORDER BY id DESC LIMIT 10"
+                                    : "SELECT created_at,kind,substr(payload,1,120) AS payload FROM "
+                                      "history_items ORDER BY id DESC LIMIT 10");
+      for (auto &row : rows | std::views::reverse)
+        std::cout << js::serialize(row) << '\n';
+      return;
+    }
+    if (line.starts_with("/effort ")) {
+      s.effort = line.substr(8);
+      std::cout << "[effort] " << s.effort << " on next connection\n";
+      return;
+    }
+    if (!validatePrompt(line)) {
+      std::cerr << "Input must be 1–8192 UTF-8 bytes\n";
+      return;
+    }
+    connect(s.mic);
+    client->submit(line);
+  };
   bool startMic = s.mic;
   while (!interrupted) {
     try {
       if (std::exchange(startMic, false))
         connect(true);
-      auto input = terminal.read(bool(client));
-      if (!input || input->empty()) {
-        if (client && !client->tick())
-          client.reset();
-        continue;
+      auto stop = replTurn(client, terminal.read(bool(client)), command);
+      if (stop == StopRequest::Exit)
+        break;
+      if (stop == StopRequest::NewHistory) {
+        s.fresh = true;
+        std::cout << "[history] Next connection will start a new history.\n";
       }
-      auto &line = *input;
-      if (auto stop = stopRequest(line)) {
-        if (client)
-          client->stop();
-        client.reset();
-        if (*stop == StopRequest::Exit)
-          break;
-        if (*stop == StopRequest::NewHistory) {
-          s.fresh = true;
-          std::cout << "[history] Next connection will start a new history.\n";
-        }
-        continue;
-      }
-      if (line == "/mic-list") {
-        g_autofree char *out = nullptr;
-        g_spawn_command_line_sync("pactl list short sources", &out, nullptr, nullptr, nullptr);
-        std::cout << (out ? out : "No sources found\n");
-        continue;
-      }
-      if (line == "/mic-status") {
-        std::cout << (client ? js::serialize(client->micStatus()) : "Microphone inactive") << '\n';
-        continue;
-      }
-      if (line == "/mic" || line.starts_with("/mic ")) {
-        if (line.size() > 5)
-          s.target = line.substr(5);
-        if (client)
-          client->microphone(line.size() > 5 || !client->micEnabled());
-        else
-          connect(true);
-        continue;
-      }
-      if (line == "/frame") {
-        if (client)
-          client->requestFrame();
-        continue;
-      }
-      if (line == "/sync") {
-        if (client)
-          std::cout << js::serialize(client->syncStatus()) << '\n';
-        else
-          std::cout << "No active history\n";
-        continue;
-      }
-      if (line == "/tasks" || line == "/history") {
-        auto rows = db.query(line == "/tasks"
-                                 ? "SELECT id,request,state,source FROM tasks ORDER BY id DESC LIMIT 10"
-                                 : "SELECT created_at,kind,substr(payload,1,120) AS payload FROM "
-                                   "history_items ORDER BY id DESC LIMIT 10");
-        for (auto &row : rows | std::views::reverse)
-          std::cout << js::serialize(row) << '\n';
-        continue;
-      }
-      if (line.starts_with("/effort ")) {
-        s.effort = line.substr(8);
-        std::cout << "[effort] " << s.effort << " on next connection\n";
-        continue;
-      }
-      if (!validatePrompt(line)) {
-        std::cerr << "Input must be 1–8192 UTF-8 bytes\n";
-        continue;
-      }
-      connect(s.mic);
-      client->submit(line);
     } catch (const BackendError &) {
       throw;
     } catch (const std::exception &e) {

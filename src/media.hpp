@@ -4,6 +4,7 @@
 #include <rtc/rtc.hpp>
 #include <gst/gst.h>
 #include <mutex>
+#include <optional>
 using Pump = std::function<void()>;
 struct Auth {
   string token, account;
@@ -49,7 +50,7 @@ struct Inbox {
   std::mutex lock;
   std::deque<string> messages;
   std::deque<rtc::binary> audio;
-  bool failed{};
+  bool failed{}, closed{};
 };
 struct Peer {
   std::shared_ptr<Inbox> inbox = std::make_shared<Inbox>();
@@ -57,8 +58,6 @@ struct Peer {
   std::shared_ptr<rtc::DataChannel> dc;
   std::shared_ptr<rtc::Track> video, audio;
   uint32_t vs = g_random_int(), as = g_random_int(), base = g_random_int();
-  int opus = -1;
-  Microphone sound;
   AudioPlayer player;
   explicit Peer(bool local = false, string playbackSink = "pipewiresink");
   ~Peer();
@@ -66,6 +65,21 @@ struct Peer {
   void answer(string sdp);
   void send(const Packet &);
   void frame(Frame data);
+  // Both operations report whether the effective microphone state changed.
+  bool setMicrophone(bool enable, const string &target = {});
+  bool tickMicrophone();
+  bool micEnabled() const { return sound.enabled; }
+  Object micStatus() { return sound.status(); }
+  struct Status {
+    bool closed;
+    size_t pending;
+  };
+  Status status() const;
   std::deque<string> poll(bool play);
   void shutdown();
+
+private:
+  friend struct Loopback;
+  std::optional<int> sendOpus, receiveOpus;
+  Microphone sound;
 };

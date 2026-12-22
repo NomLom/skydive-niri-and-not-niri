@@ -1,5 +1,6 @@
 #pragma once
 #include "protocol.hpp"
+#include "media.hpp"
 
 enum class StopRequest { Disconnect, NewHistory, Exit };
 inline std::optional<StopRequest> stopRequest(string_view line) {
@@ -9,6 +10,22 @@ inline std::optional<StopRequest> stopRequest(string_view line) {
     return StopRequest::NewHistory;
   if (line == "exit" || line == "quit")
     return StopRequest::Exit;
+  return {};
+}
+
+inline std::optional<StopRequest> replTurn(auto &client, const std::optional<string> &line,
+                                           auto &&command) {
+  if (line && !line->empty()) {
+    if (auto stop = stopRequest(*line)) {
+      if (client)
+        client->stop();
+      client.reset();
+      return stop;
+    }
+    command(*line);
+  }
+  if (client && !client->tick())
+    client.reset();
   return {};
 }
 
@@ -24,15 +41,66 @@ inline void pumpEvents(bool idle) {
 class EventLoop {
   Protocol &protocol;
   std::optional<TimePoint> deadline;
+  size_t finalMessages{};
 
 public:
   explicit EventLoop(Protocol &protocol) : protocol(protocol) {}
   void poll() const { pumpEvents(!protocol.canContinueTyping()); }
   void singleTurn(TimePoint until) { deadline = until; }
   bool active(TimePoint now = monotonicNow()) {
-    if (interrupted || (deadline && (now >= *deadline || protocol.finished())))
+    if (interrupted || (deadline && (now >= *deadline || (protocol.finished() && !finalMessages))))
       protocol.stop();
     return !protocol.closing();
+  }
+  bool pollOverlay(Overlay &ui) {
+    // GTK has its own event queue. GNOME signals arrive on the worker context.
+    pumpEvents(false);
+    ui.poll();
+    if (ui.lost)
+      stop();
+    return active();
+  }
+  bool receive(Peer &peer, Overlay &ui) {
+    auto batch = peer.poll(protocol.ready() && !protocol.draining());
+    while (!batch.empty()) {
+      protocol.receive(parseJson(batch.front()).as_object());
+      batch.pop_front();
+      if (finalMessages)
+        --finalMessages;
+      else if (deadline && protocol.active() && protocol.finished()) {
+        // Stop desktop work now. Only messages already delivered at completion
+        // may extend a single turn, even if the server keeps sending.
+        finalMessages = batch.size() + peer.status().pending;
+        if (finalMessages) {
+          protocol.drain();
+          peer.setMicrophone(false);
+        }
+      }
+      if (!pollOverlay(ui))
+        return false;
+    }
+    return true;
+  }
+  bool beforeAction(Peer &peer, Overlay &ui, auto &&handle) {
+    if (protocol.draining())
+      return false;
+    while (pollOverlay(ui)) {
+      auto [closed, pending] = peer.status();
+      if (closed) {
+        // More batches may contain the final response and session.closed.
+        peer.setMicrophone(false);
+        if (!pending)
+          stop();
+        return false;
+      }
+      if (!protocol.active() || ui.events.empty())
+        return true;
+      auto event = std::move(ui.events.front());
+      ui.events.pop_front();
+      handle(event);
+      // Processing text or changing the microphone may itself have blocked.
+    }
+    return false;
   }
   bool advance(TimePoint now = monotonicNow()) {
     if (!active(now))

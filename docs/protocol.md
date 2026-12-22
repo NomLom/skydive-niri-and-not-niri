@@ -78,8 +78,9 @@ A standard page response is a `memory.history.page` JSON event carrying a Base64
 
 Each [session](../src/application.cpp) owns its [desktop backends](../src/desktop/desktop.cpp),
 overlay, protocol and peer. The [event loop](../src/event_loop.hpp) checks
-single-turn completion and deadlines between command steps. The REPL reads
-terminal input before advancing a command. Closing the session cancels pending
+single-turn completion and deadlines between command steps. The REPL gives the
+session a turn after each input line. Disconnect and exit requests take priority
+over the next command step. Closing the session cancels pending
 work, releases held input and signals any capture in progress to stop.
 The session worker handles protocol events, local activity and input using
 its own thread-default GLib context. Each capture
@@ -89,10 +90,20 @@ generation before sending, and waits for capture to finish before closing the di
 The input backend checks freshness and held state immediately before injecting input.
 
 [libdatachannel](../src/media.cpp) negotiates WebRTC, packetizes H.264 and
-Opus, and manages RTCP. Its callbacks queue incoming messages for the session
-worker. The worker applies queued microphone changes before sending audio
-and discards buffered samples on mute. GStreamer handles the microphone and
-playback separately. A playback failure disables the player for that session
+Opus, and manages RTCP. The worker reads up to eight DataChannel messages per
+iteration and checks the overlay again before sending media or advancing a
+desktop command. On orderly closure it drains queued messages in order without
+advancing desktop commands. Transport errors still end the session immediately.
+When a single turn completes, the worker releases held input and stops media.
+It applies history updates already in the receive queue before exiting, subject
+to the original deadline. Later messages do not extend the turn.
+
+The microphone requires a remote audio direction of `recvonly` or `sendrecv` and
+negotiated Opus. Muting discards buffered samples. If the microphone fails to
+start or restart, the overlay returns to muted and screen sharing and text
+remain available. A source that has sent audio can restart after a failure.
+An error or timeout before the first packet of an attempt ends that attempt
+without scheduling another restart. A playback failure disables the player for that session
 and leaves the data channel and microphone available. libportal manages RemoteDesktop
 and ScreenCast sessions, opening the PipeWire connection and connecting to
 EIS. The Notify backend submits one input event at a time over GDBus and

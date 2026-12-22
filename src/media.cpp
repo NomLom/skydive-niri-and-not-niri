@@ -91,7 +91,7 @@ void Microphone::stop() {
   retry = 0;
   halt(mic, sink);
 }
-void Microphone::start(string name) {
+void Microphone::start(string name) try {
   stop();
   target = std::move(name);
   mic =
@@ -110,6 +110,9 @@ void Microphone::start(string name) {
   enabled = true;
   last = now_ms();
   packets = peak = 0;
+} catch (const std::exception &e) {
+  stop();
+  std::cerr << "[mic] " << e.what() << '\n';
 }
 Object Microphone::status() {
   auto level = std::exchange(peak, 0u);
@@ -183,13 +186,21 @@ void Microphone::tick(rtc::Track &track) {
     gst_message_unref(m);
   }
   if (error || now_ms() - last > 4000) {
+    // PLAYING can complete asynchronously. A source that never delivered a
+    // packet failed to start, including on an automatic restart.
+    if (!packets) {
+      stop();
+      std::cerr << "[mic] Microphone unavailable\n";
+      return;
+    }
     halt(mic, sink);
     retry = now_ms() + 500;
     return;
   }
   if (!track.isOpen())
     return;
-  while (auto sample = gst_app_sink_try_pull_sample(GST_APP_SINK(sink), 0)) {
+  // Return to the control queue between buffered audio frames.
+  if (auto sample = gst_app_sink_try_pull_sample(GST_APP_SINK(sink), 0)) {
     auto b = gst_sample_get_buffer(sample);
     rtc::binary data(gst_buffer_get_size(b));
     gst_buffer_extract(b, 0, data.data(), data.size());
@@ -223,11 +234,18 @@ Peer::Peer(bool local, string playbackSink) : player(std::move(playbackSink)) {
     std::lock_guard l(box->lock);
     box->failed = true;
   };
-  pc->onStateChange([fail](auto state) {
-    if (state == rtc::PeerConnection::State::Failed || state == rtc::PeerConnection::State::Closed)
+  auto close = [box] {
+    std::lock_guard l(box->lock);
+    box->closed = true;
+  };
+  pc->onStateChange([fail, close](auto state) {
+    if (state == rtc::PeerConnection::State::Failed)
       fail();
+    else if (state == rtc::PeerConnection::State::Closed)
+      close();
   });
-  dc->onClosed(fail);
+  dc->onError([fail](const string &) { fail(); });
+  dc->onClosed(close);
   dc->onMessage([box](rtc::message_variant v) {
     std::lock_guard l(box->lock);
     std::visit(
@@ -260,6 +278,9 @@ string Peer::offer(const Pump &pump) {
 }
 void Peer::answer(string sdp) {
   rtc::Description description(sdp, "answer");
+  using Direction = rtc::Description::Direction;
+  sendOpus.reset();
+  receiveOpus.reset();
   int h264 = -1;
   for (int i = 0; i < description.mediaCount(); ++i) {
     auto media = description.media(i);
@@ -271,12 +292,17 @@ void Peer::answer(string sdp) {
       auto map = m->rtpMap(pt);
       if (!map)
         continue;
-      if (m->mid() == "video" && m->direction() == rtc::Description::Direction::RecvOnly &&
+      if (m->mid() == "video" && m->direction() == Direction::RecvOnly &&
           !g_ascii_strcasecmp(map->format.c_str(), "H264") && map->clockRate == 90000)
         h264 = pt;
       if (m->mid() == "audio" && !g_ascii_strcasecmp(map->format.c_str(), "opus") &&
-          map->clockRate == 48000)
-        opus = pt;
+          map->clockRate == 48000) {
+        // Directions in the answer are relative to the remote peer.
+        if (m->direction() == Direction::RecvOnly || m->direction() == Direction::SendRecv)
+          sendOpus = pt;
+        if (m->direction() == Direction::SendOnly || m->direction() == Direction::SendRecv)
+          receiveOpus = pt;
+      }
     }
   }
   check(h264 >= 0, "H264 not negotiated");
@@ -285,16 +311,21 @@ void Peer::answer(string sdp) {
   h->addToChain(std::make_shared<rtc::RtcpSrReporter>(cfg));
   h->addToChain(std::make_shared<rtc::RtcpNackResponder>());
   video->setMediaHandler(h);
-  if (opus >= 0) {
-    auto acfg = std::make_shared<rtc::RtpPacketizationConfig>(as, "audio", opus, 48000);
+  if (sendOpus) {
+    auto acfg = std::make_shared<rtc::RtpPacketizationConfig>(as, "audio", *sendOpus, 48000);
     auto handler = std::make_shared<rtc::OpusRtpPacketizer>(acfg);
     handler->addToChain(std::make_shared<rtc::RtcpSrReporter>(acfg));
-    handler->addToChain(std::make_shared<rtc::RtcpReceivingSession>());
+    if (receiveOpus)
+      handler->addToChain(std::make_shared<rtc::RtcpReceivingSession>());
     audio->setMediaHandler(handler);
-  }
+  } else if (receiveOpus)
+    audio->setMediaHandler(std::make_shared<rtc::RtcpReceivingSession>());
   pc->setRemoteDescription(std::move(description));
 }
 void Peer::send(const Packet &p) {
+  // A previously delivered event may produce a reply while we drain a closed channel.
+  if (status().closed)
+    return;
   check(dc->isOpen() && p.data.size() <= dc->maxMessageSize(), "DataChannel unavailable");
   if (p.binary)
     dc->send((const std::byte *)p.data.data(), p.data.size());
@@ -305,17 +336,52 @@ void Peer::frame(Frame f) {
   check(video->isOpen(), "Video unavailable");
   video->sendFrame(std::move(f.bytes), rtc::FrameInfo(base + uint32_t(llround(f.at * 90))));
 }
+bool Peer::setMicrophone(bool enable, const string &target) {
+  bool wasEnabled = sound.enabled;
+  if (status().closed) {
+    sound.stop();
+    return wasEnabled;
+  }
+  if (enable && !sendOpus) {
+    std::cerr << "[mic] Outgoing Opus audio unavailable\n";
+    enable = false;
+  }
+  if (wasEnabled)
+    send({encode(Object{{"type", "audio_clear"}})});
+  if (enable)
+    sound.start(target);
+  else
+    sound.stop();
+  return wasEnabled != sound.enabled;
+}
+bool Peer::tickMicrophone() {
+  if (!sound.enabled)
+    return false;
+  sound.tick(*audio);
+  return !sound.enabled;
+}
+Peer::Status Peer::status() const {
+  bool closed = dc->isClosed();
+  std::lock_guard l(inbox->lock);
+  check(!inbox->failed, "WebRTC disconnected");
+  return {closed || inbox->closed, inbox->messages.size()};
+}
 std::deque<string> Peer::poll(bool play) {
   std::deque<string> events;
   std::deque<rtc::binary> packets;
   {
     std::lock_guard l(inbox->lock);
     check(!inbox->failed, "WebRTC disconnected");
-    events.swap(inbox->messages);
+    // Leave the rest in the bounded callback queue until the next local turn.
+    while (!inbox->messages.empty() && events.size() < 8) {
+      events.push_back(std::move(inbox->messages.front()));
+      inbox->messages.pop_front();
+    }
     packets.swap(inbox->audio);
+    play = play && !inbox->closed;
   }
-  if (play && opus >= 0)
-    player.poll(packets, opus);
+  if (play && receiveOpus)
+    player.poll(packets, *receiveOpus);
   return events;
 }
 void Peer::shutdown() {
