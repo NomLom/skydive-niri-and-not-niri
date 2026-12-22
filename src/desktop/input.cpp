@@ -175,19 +175,32 @@ struct InputController::State {
     steps.push_back({kind, MOVE, 0, x, y});
     return true;
   }
-  bool plan(const PointerAction &a) {
-    if (a.kind == PointerAction::Move)
-      return a.to && move(button_held() ? CLICK : MOTION, a.to);
-    bool drag = a.kind == PointerAction::Drag;
-    if (button_held() || !move(CLICK, drag ? a.from : a.to))
+  bool plan(const PointerAction &pointer) {
+    return std::visit([&](const auto &op) { return planPointer(op); }, pointer.operation);
+  }
+  bool planPointer(const PointerAction::Move &op) { return move(button_held() ? CLICK : MOTION, op.to); }
+  template <class T> bool planPointer(const T &op) {
+    if (button_held())
       return false;
-    int code = a.button == "right" ? BTN_RIGHT : a.button == "middle" ? BTN_MIDDLE : BTN_LEFT;
-    for (int i = 0; i < (a.twice ? 2 : 1); ++i) {
-      steps.push_back({CLICK, BUTTON, code, 1, 0});
-      if (a.kind == PointerAction::Down)
-        return true;
-      if (drag && !move(CLICK, a.to))
+    if constexpr (std::is_same_v<T, PointerAction::Drag>) {
+      if (!move(CLICK, op.from))
         return false;
+    } else if (!move(CLICK, op.to))
+      return false;
+    int code = op.button == MouseButton::Right    ? BTN_RIGHT
+               : op.button == MouseButton::Middle ? BTN_MIDDLE
+                                                  : BTN_LEFT;
+    int count = 1;
+    if constexpr (!std::is_same_v<T, PointerAction::Down>)
+      count += op.twice;
+    for (int i = 0; i < count; ++i) {
+      steps.push_back({CLICK, BUTTON, code, 1, 0});
+      if constexpr (std::is_same_v<T, PointerAction::Down>)
+        return true;
+      if constexpr (std::is_same_v<T, PointerAction::Drag>) {
+        if (!move(CLICK, op.to))
+          return false;
+      }
       steps.push_back({-1, BUTTON, code, 0, 0});
     }
     return true;
@@ -215,6 +228,17 @@ bool InputController::pending() const {
   return state->pending();
 }
 bool InputController::advance() {
+  return state->advance();
+}
+// A normal release is a command. Only cancellation and teardown may bypass
+// the reply queue to release everything before the connection disappears.
+bool InputController::releaseHeld() {
+  if (pending())
+    return false;
+  state->app.held_keys.clear();
+  for (int i = KEY_CNT - 1; i > 0; --i)
+    if (state->down[i])
+      state->steps.push_back({-1, i >= BTN_MISC ? BUTTON : KEY, i, 0, 0});
   return state->advance();
 }
 void InputController::release() {

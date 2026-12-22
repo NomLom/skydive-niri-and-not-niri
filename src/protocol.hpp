@@ -11,42 +11,41 @@ string offerBody(Object session, string sdp);
 class CommandScheduler {
   struct Batch {
     TaskStore::Snapshot snapshot;
-    std::optional<Reason> failure;
-  };
-  struct PreviewUpdate {
-    Object fields;
-    FrameRef stamp;
-    bool suppressed;
+    std::map<TurnId, Reason> failures;
   };
   struct Work {
     std::shared_ptr<Command> command;
     std::shared_ptr<Batch> batch;
-    std::optional<PreviewUpdate> preview;
+    std::optional<Command::PreviewUpdate> preview;
   };
   CommandExecutor &control;
   SafetyGate safety;
   int64_t batch{}, serial{};
   std::map<CommandId, std::shared_ptr<Command>> pending;
   std::set<CommandId> terminal;
-  std::deque<Work> queue;
-  std::optional<Render> previewRender;
-  bool cleanupPending{};
-  void interrupt(Reason reason, int64_t from = 0, const Activity *activity = nullptr);
-  bool processPreview(Work &, const DispatchContext &);
+  struct LocalClear {
+    std::variant<ClearAnnotations, Rendering, DrawingRollback> state;
+    bool step(CommandExecutor &, TimePoint);
+  };
+  // A cancellation may preempt an open review. Keep its original targets
+  // while the safety verdict is pending, without prolonging their lifetime.
+  std::vector<std::weak_ptr<Command>> cancellations;
+  void dispatchCancellations();
+  std::deque<std::variant<Work, LocalClear>> queue;
+  void skipDependents(TurnId turn, Reason reason, ReadyOrder from);
 
 public:
   explicit CommandScheduler(CommandExecutor &control) : control(control) {}
   CommandScheduler(const CommandScheduler &) = delete;
   CommandScheduler &operator=(const CommandScheduler &) = delete;
   void enqueue(const Object &, TurnId, bool, TaskStore::Snapshot, TimePoint);
-  void clear(TimePoint);
+  void clear();
   void invalidate(bool acknowledged = false);
-  void activity(const Activity &e) { interrupt(Reason::Stale, 0, &e); }
+  void activity(const Activity &e);
   void safetyStarted(string id) { safety.start(id); }
   void safetyFinished(string id, bool allowed) { safety.finish(id, allowed); }
   struct Report {
     CommandId id;
-    CommandKind kind;
     TurnId turn;
     TaskStore::Snapshot snapshot;
     CommandCompletion completion;

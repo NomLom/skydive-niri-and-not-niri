@@ -14,6 +14,7 @@ session = path + "/session/mock/one"
 bus = Gio.bus_get_sync(Gio.BusType.SESSION)
 V = GLib.Variant
 requests = 0
+modifiers = []
 loop = GLib.MainLoop()
 
 
@@ -31,6 +32,18 @@ def method(conn, sender, obj, interface, name, args, call):
     if name.startswith("Notify") or name == "Close":
         if name == "NotifyKeyboardKeycode":
             key, pressed = args.unpack()[2:]
+            if key in (29, 42):
+                modifiers.append((key, pressed))
+                if (key, pressed) == (42, 0):
+                    def acknowledge():
+                        Path(runtime, "shift-ack").touch()
+                        call.return_value(V("()", ()))
+                        return False
+                    GLib.timeout_add(100, acknowledge)
+                    return
+                if (key, pressed) == (29, 0):
+                    assert Path(runtime, "shift-ack").exists()
+                return call.return_value(V("()", ()))
             assert key == 30
             if pressed:
                 GLib.timeout_add(120, lambda: call.return_value(V("()", ())) or False)
@@ -38,6 +51,7 @@ def method(conn, sender, obj, interface, name, args, call):
             Path(runtime, "key-released").touch()
         if name == "NotifyPointerMotionAbsolute":
             assert Path(runtime, "key-released").exists()
+            assert modifiers == [(42, 1), (29, 1), (42, 0), (29, 0)]
             if args.unpack()[2:] == (node, 200.0, 150.0):
                 # Let PipeWire deliver the injected motion before the D-Bus reply.
                 Path(runtime, "cursor-echo").touch()

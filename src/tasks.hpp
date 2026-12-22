@@ -1,7 +1,7 @@
 #pragma once
 #include "history.hpp"
 
-#include "command_kind.hpp"
+#include "controls.hpp"
 class TaskStore {
   struct Remote {
     Json row;
@@ -28,6 +28,6 @@ public:
   void refresh(const History &, bool initial);
   void submit(string id, string text, string sub);
   bool reject(string sub);
-  Json local(const Snapshot &, CommandKind type, std::optional<TaskId> target) const;
-  bool complete(const Snapshot &, CommandKind type, std::optional<TaskId> target, Json local);
+  Json local(const Snapshot &, const CommandInfo &command) const;
+  bool complete(const Snapshot &, const Succeeded &operation);
 };

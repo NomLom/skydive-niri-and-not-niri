@@ -33,7 +33,10 @@ string offerBody(Object session, string sdp) {
       10 << 20);
 }
 bool Protocol::waiting() const {
-  return std::ranges::any_of(inputs, [](auto &pair) { return pair.second.kind != "commandResult"; });
+  return std::ranges::any_of(inputs, [&](const auto &pair) {
+    const auto &input = pair.second;
+    return input.kind == "user" || (input.kind == "reviewResult" && input.turn == turn);
+  });
 }
 void Protocol::invalidate() {
   scheduler.invalidate();
@@ -133,7 +136,7 @@ void Protocol::receive(const Object &m, TimePoint now) {
     return;
   }
   if (t == "annotations.clear") {
-    scheduler.clear(now);
+    scheduler.clear();
     return;
   }
   if (t == "input.accepted") {
@@ -198,42 +201,36 @@ static string_view code(Reason reason) {
   std::unreachable();
 }
 
-static Object wireResult(const CommandResult &result, TimePoint completed) {
-  return std::visit(
-      [&](const auto &value) -> Object {
-        using T = std::decay_t<decltype(value)>;
-        if constexpr (std::is_same_v<T, Succeeded>) {
-          Object msg{{"status", "succeeded"}, {"timestamp", completed.time_since_epoch().count() / 1000}};
-          if (auto review = std::get_if<ReviewOutcome>(&value.output))
-            msg["output"] = Object{{"review", review->decision}};
-          if (auto list = std::get_if<CanvasList>(&value.output)) {
-            Array out;
-            for (auto &canvas : *list)
-              out.emplace_back(
-                  Object{{"canvas_id", canvas.id}, {"status", canvas.open ? "open" : "closed"}});
-            msg["output"] = Object{{"canvases", std::move(out)}};
-          }
-          return msg;
-        } else if constexpr (std::is_same_v<T, Cancelled>)
-          throw std::logic_error("Withdrawn command has no wire result");
-        else
-          return {{"status", std::is_same_v<T, Failed>    ? "failed"
-                             : std::is_same_v<T, Skipped> ? "skipped"
-                                                          : "interrupted"},
-                  {"code", code(value.reason)}};
-      },
-      result);
+static Object wireResult(const CommandCompletion &completion, TimePoint completed) {
+  const auto &result = completion.result;
+  if (result) {
+    Object msg{{"status", "succeeded"}, {"timestamp", completed.time_since_epoch().count() / 1000}};
+    if (auto review = std::get_if<ui::ReviewOutcome>(&*result))
+      msg["output"] = Object{{"review", *review == ui::ReviewOutcome::Continued ? "continued" : "elapsed"}};
+    if (auto list = std::get_if<CanvasList>(&*result)) {
+      Array out;
+      for (auto &canvas : *list)
+        out.emplace_back(Object{{"canvas_id", canvas.id}, {"status", canvas.open ? "open" : "closed"}});
+      msg["output"] = Object{{"canvases", std::move(out)}};
+    }
+    return msg;
+  }
+  return {{"status", completion.failed()                ? "failed"
+                     : completion.failedWith<Skipped>() ? "skipped"
+                                                        : "interrupted"},
+          {"code", code(*completion.failure())}};
 }
 
 void Protocol::report(CommandScheduler::Report w) {
-  auto &outcome = w.completion.result;
-  auto success = std::get_if<Succeeded>(&outcome);
-  auto local = tasks.local(w.snapshot, w.kind, w.completion.target);
-  auto result = wireResult(outcome, w.completed);
+  auto &completion = w.completion;
+  auto &outcome = completion.result;
+  const auto info = completion.info();
+  auto local = tasks.local(w.snapshot, info);
+  auto result = wireResult(completion, w.completed);
   result["command_id"] = w.id.value;
-  db.log(id, "command", w.completion.original, local);
+  db.log(id, "command", completion.original, local);
   db.log(id, "command_result", result, local);
-  if (std::holds_alternative<Failed>(outcome))
+  if (completion.failed())
     transmit(message("client.error", {{"command_id", w.id.value},
                                       {"code", "command_failed"},
                                       {"message", "Command did not complete"},
@@ -241,28 +238,32 @@ void Protocol::report(CommandScheduler::Report w) {
   auto m = message("computer.command.results",
                    {{"results", Array{result}}, {"held_modifiers", control.modifiers()}});
   transmit(m);
-  bool review = w.kind == CommandKind::Confirm;
-  if (review || !success || !std::holds_alternative<std::monostate>(success->output))
+  bool review = kindOf(info) == CommandKind::Confirm;
+  if (review || !outcome || std::holds_alternative<CanvasList>(*outcome))
     inputs[field(m, "event_id")] = {review ? "reviewResult" : "commandResult", w.turn};
-  if (!success)
+  if (!outcome)
     return;
-  if (w.kind == CommandKind::Hangup) {
+  if (kindOf(info) == CommandKind::Hangup) {
     stop();
     return;
   }
   sync.touch();
-  if (tasks.complete(w.snapshot, w.kind, w.completion.target, local))
+  if (tasks.complete(w.snapshot, *outcome))
     turnPhase = TurnPhase::Completed;
-  if (targetsTask(w.kind) || w.kind == CommandKind::Finish)
+  if (std::holds_alternative<TaskCommand>(info) || kindOf(info) == CommandKind::Finish)
     title();
 }
-void Protocol::dispatch(TimePoint now) {
+void Protocol::dispatch(TimePoint now) try {
   if (!active())
     return;
   if (auto result = scheduler.step(waiting(), now)) {
     report(std::move(*result));
     frameDue = now.time_since_epoch().count() + 120;
   }
+} catch (...) {
+  // A failed restoration leaves the visible desktop uncertain.
+  stop();
+  throw;
 }
 void Protocol::stop() {
   if (closing())

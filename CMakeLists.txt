@@ -13,7 +13,7 @@ find_package(ZLIB REQUIRED)
 find_program(SCANNER wayland-scanner REQUIRED)
 pkg_check_modules(DESK REQUIRED IMPORTED_TARGET
   gio-unix-2.0 libpipewire-0.3 libei-1.0 libdrm libudev libsystemd
-  wayland-client xkbcommon x11 xext xtst xrandr x264 libswscale libavutil libportal>=0.11)
+  wayland-client xkbcommon x11 xext x11-xcb xcb xcb-xtest xrandr x264 libswscale libavutil libportal>=0.11)
 pkg_check_modules(UI REQUIRED IMPORTED_TARGET gtk+-3.0>=3.24 gtk-layer-shell-0>=0.6 wayland-client x11)
 pkg_check_modules(MEDIA REQUIRED IMPORTED_TARGET libsoup-3.0 gstreamer-app-1.0>=1.20 readline double-conversion)
 add_compile_options(-Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
@@ -61,7 +61,7 @@ add_custom_target(i18n-update COMMAND ${extract} WORKING_DIRECTORY ${PROJECT_SOU
 foreach(po IN LISTS catalogs)
   add_custom_command(TARGET i18n-update POST_BUILD COMMAND msgmerge --update --backup=none ${po} ${PROJECT_BINARY_DIR}/skydive-linux.pot)
 endforeach()
-add_library(core src/command.cpp src/scheduler.cpp src/tasks.cpp src/history.cpp src/drawing.cpp src/media.cpp src/overlay.cpp src/controls.cpp src/protocol.cpp)
+add_library(core src/json.cpp src/command.cpp src/scheduler.cpp src/tasks.cpp src/history.cpp src/drawing.cpp src/media.cpp src/overlay.cpp src/controls.cpp src/protocol.cpp)
 target_link_libraries(core PUBLIC desktop overlay Boost::json SQLite3::SQLite3 ZLIB::ZLIB PkgConfig::MEDIA
   LibDataChannel::LibDataChannel)
 add_executable(skydive-linux src/main.cpp src/application.cpp)

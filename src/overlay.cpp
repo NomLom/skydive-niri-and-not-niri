@@ -106,9 +106,12 @@ void Overlay::poll() {
   std::erase_if(inbox->lines, [&](const auto &s) {
     if (s.starts_with("ui_confirm_")) {
       if (review && !inbox->pendingCancels) {
-        review->set_value(s == "ui_confirm_ok"        ? "continued"
-                          : s == "ui_confirm_elapsed" ? "elapsed"
-                                                      : "cancelled");
+        if (s == "ui_confirm_ok")
+          review->set_value(ui::ReviewOutcome::Continued);
+        else if (s == "ui_confirm_elapsed")
+          review->set_value(ui::ReviewOutcome::Elapsed);
+        else
+          review->set_value(ui::cancelledReview);
         review.reset();
       }
     } else if (s.starts_with("ui_text ")) {
@@ -175,7 +178,7 @@ std::future<bool> Overlay::render(Object scene) {
                [result, key](string reply) { result->set_value(reply == key + "ok"); });
   return result->get_future();
 }
-std::future<string> Overlay::confirm(int x, int y, int ms, string text) {
+std::future<ui::ReviewResponse> Overlay::confirm(int x, int y, int ms, string text) {
   if (gtk)
     return gtk->confirm(x, y, ms, std::move(text));
   gnomeCommand(std::format("confirm_hex {} {} {} {}", x, y, ms, hex(text)));
@@ -185,7 +188,7 @@ void Overlay::cancel() {
   if (gtk)
     gtk->cancel();
   else if (review) {
-    review->set_value("cancelled");
+    review->set_value(ui::cancelledReview);
     review.reset();
     // Signals and method replies share this D-Bus connection. Ignore replies
     // to the previous review until Shell has processed its cancellation.

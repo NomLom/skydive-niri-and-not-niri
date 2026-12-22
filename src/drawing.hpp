@@ -21,13 +21,6 @@ struct Drawings {
   // Returns no frame once the final scene is due.
   std::optional<Object> animationFrame(const Drawings &old, double speed, double elapsed) const;
 };
-inline string commandType(string type) {
-  return type.starts_with("computer.") ? type.substr(9) : type;
-}
-inline bool drawing(string_view t) {
-  return one(t, {"box", "fill", "rect", "line", "circle", "arc", "polyline", "platter", "label", "canvas",
-                 "canvas.list", "ink", "annotations.clear"});
-}
 inline Object xy(double x, double y) {
   return {{"x", x}, {"y", y}};
 }

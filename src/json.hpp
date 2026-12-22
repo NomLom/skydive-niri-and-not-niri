@@ -51,19 +51,10 @@ inline string uuid() {
   g_autofree auto p = g_uuid_string_random();
   return p;
 }
-// Protocol limits count escaped UTF-8 bytes. Measure in bounded chunks
-// without allocating or retaining a serialized copy of the scene or snapshot.
-inline size_t wireBytes(const auto &value, size_t limit = SIZE_MAX) {
-  js::serializer writer;
-  writer.reset(&value);
-  char scratch[4096];
-  size_t size = 0;
-  while (!writer.done()) {
-    size += writer.read(scratch).size();
-    check(size <= limit, "Message exceeds byte limit");
-  }
-  return size;
-}
+// Exact UTF-8 size for protocol budgets. No serialized scene or snapshot is produced.
+size_t wireBytes(const Json &, size_t limit = SIZE_MAX);
+size_t wireBytes(const Object &, size_t limit = SIZE_MAX);
+size_t wireBytes(const Array &, size_t limit = SIZE_MAX);
 inline string encode(const Json &j, size_t limit = 65536) {
   auto s = js::serialize(j);
   check(s.size() <= limit, "Message exceeds byte limit");
@@ -95,8 +86,11 @@ template <class P> void remove_if(Array &a, P pred) {
 inline Json parseJson(string_view input) {
   return js::parse(input, {}, {.numbers = js::number_precision::precise});
 }
-struct TaskId {
+class TaskId {
   int64_t value;
+  explicit TaskId(int64_t id) : value(id) {}
+
+public:
   static std::optional<TaskId> tryParse(const Json &v) {
     if (!v.is_number())
       return {};

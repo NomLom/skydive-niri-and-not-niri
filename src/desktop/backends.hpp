@@ -112,6 +112,7 @@ public:
   void open(InputDevice &);
   bool perform(const InputAction &, double);
   bool advance();
+  bool releaseHeld();
   bool pending() const;
   void release();
   bool buttonHeld() const;

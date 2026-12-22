@@ -15,8 +15,8 @@ worker waits for a reply. GNOME Shell can also host the controls.
 - Development packages for libdatachannel 0.24+ with media support, libportal
   0.11+, libsoup 3, GStreamer 1.20+ with gst-app, Boost.JSON, double-conversion,
   SQLite, zlib, readline, GLib/GIO, PipeWire, libei, libdrm, libudev,
-  libsystemd, Wayland, xkbcommon, X11, Xext, Xtst, XRandR, x264, libswscale
-  and libavutil.
+  libsystemd, Wayland, xkbcommon, X11, Xext, X11-XCB, XCB, xcb-xtest,
+  XRandR, x264, libswscale and libavutil.
 - For live audio, install the GStreamer PipeWire, Opus, level, RTP and
   rtpmanager plugins. The optional `/mic-list` command uses `pactl`.
 - Tests require GoogleTest, Fontconfig and libeis development files. Pass

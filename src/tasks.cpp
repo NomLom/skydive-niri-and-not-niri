@@ -50,30 +50,34 @@ bool TaskStore::reject(string sub) {
   selection = std::make_shared<Selection>();
   return true;
 }
-Json TaskStore::local(const Snapshot &b, CommandKind type, std::optional<TaskId> target) const {
-  if (!targetsTask(type))
-    return selected(*b.selection, *b.tasks).local;
-  if (!target)
+Json TaskStore::local(const Snapshot &b, const CommandInfo &command) const {
+  if (std::holds_alternative<InvalidTask>(command))
     return nil;
-  auto it = b.tasks->find(*target);
+  auto task = std::get_if<TaskCommand>(&command);
+  if (!task)
+    return selected(*b.selection, *b.tasks).local;
+  auto it = b.tasks->find(task->target);
   return it == b.tasks->end() ? nil : db.local(get(it->second.row, "submission_id"));
 }
-bool TaskStore::complete(const Snapshot &b, CommandKind type, std::optional<TaskId> target, Json local) {
-  auto sel = selected(*b.selection, *b.tasks);
-  bool targeted = targetsTask(type);
-  if (targeted && !target)
+bool TaskStore::complete(const Snapshot &b, const Succeeded &operation) {
+  const auto command = describe(operation);
+  if (!std::holds_alternative<TaskCommand>(command) && kindOf(command) != CommandKind::Finish)
     return false;
-  auto it = target ? b.tasks->find(*target) : b.tasks->end();
-  if (type == CommandKind::ActivateTask) {
+  const auto local = this->local(b, command);
+  auto sel = selected(*b.selection, *b.tasks);
+  auto task = std::get_if<TaskCommand>(&command);
+  if (task && task->action == TaskCommand::Action::Activate) {
+    auto it = b.tasks->find(task->target);
     if (it == b.tasks->end())
       return false;
     db.query("UPDATE tasks SET state='active',activated=?,deactivated=NULL WHERE id=?",
              {g_get_real_time() / 1e6, local});
     *b.selection = {local, it->second};
-  } else if (targeted || type == CommandKind::Finish) {
+  } else if (task || kindOf(command) == CommandKind::Finish) {
     db.query("UPDATE tasks SET state=?,deactivated=? WHERE id=?",
-             {type == CommandKind::DismissTask ? "dismissed" : "done", g_get_real_time() / 1e6, local});
-    if (targeted && (!sel.task || target != TaskId::parse(sel.task->row.at("id"))) &&
+             {task && task->action == TaskCommand::Action::Dismiss ? "dismissed" : "done",
+              g_get_real_time() / 1e6, local});
+    if (task && (!sel.task || task->target != TaskId::parse(sel.task->row.at("id"))) &&
         (local.is_null() || sel.local != local))
       return false;
     *b.selection = {};

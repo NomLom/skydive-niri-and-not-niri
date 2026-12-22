@@ -1,5 +1,6 @@
 #pragma once
 #include "json.hpp"
+#include <expected>
 #include <future>
 #include <variant>
 
@@ -14,6 +15,10 @@ struct Geometry {
     bool demo = false;
 };
 using Event = std::variant<string, bool>; // Submitted text or requested microphone state.
+enum class ReviewOutcome { Continued, Elapsed };
+struct ReviewCancelled {};
+using ReviewResponse = std::expected<ReviewOutcome, ReviewCancelled>;
+inline constexpr auto cancelledReview = std::unexpected(ReviewCancelled{});
 struct Channel;
 class GtkControls {
   public:
@@ -28,7 +33,7 @@ class GtkControls {
     void pointer(int x, int y, bool click);
     void angle(double degrees);
     std::future<bool> render(Object scene);
-    std::future<string> confirm(int x, int y, int ms, string action);
+    std::future<ReviewResponse> confirm(int x, int y, int ms, string action);
     void cancel();
 
   private:

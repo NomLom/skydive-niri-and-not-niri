@@ -6,23 +6,25 @@ void CommandScheduler::invalidate(bool acknowledged) {
     if (acknowledged)
       command->acknowledgeInput();
     else
-      command->interrupt(Reason::Stale);
+      command->interrupt(Interruption::Stale);
   }
-  cleanupPending = true;
 }
 
-void CommandScheduler::interrupt(Reason reason, int64_t from, const Activity *activity) {
+void CommandScheduler::skipDependents(TurnId turn, Reason reason, ReadyOrder from) {
+  for (auto &[_, command] : pending)
+    if (command->remote().turn == turn && (!command->order() || command->order() >= from))
+      command->skip(reason);
+}
+void CommandScheduler::activity(const Activity &activity) {
+  if (activity.dragging)
+    control.pointerInterrupted();
   for (auto &[_, command] : pending) {
-    if (command->order() && command->order() < from)
+    auto kind = command->kind();
+    int k = activity.dragging && kind == CommandKind::Move ? CLICK : control.category(kind);
+    if (k < 0 || (!control.cursorMonitor() && k != CLICK && activity.kind != "click" &&
+                  !(activity.kind == "keyboard" && k == KEYBOARD)))
       continue;
-    if (activity) {
-      auto type = command->type();
-      int k = activity->dragging && type == "move" ? CLICK : control.category(type);
-      if (k < 0 || (!control.cursorMonitor() && k != CLICK && activity->kind != "click" &&
-                    !(activity->kind == "keyboard" && k == KEYBOARD)))
-        continue;
-    }
-    command->interrupt(reason);
+    command->interrupt(Interruption::Stale);
   }
 }
 
@@ -36,14 +38,6 @@ void CommandScheduler::enqueue(const Object &m, TurnId turn, bool waiting, TaskS
   if (!stamp.is_null())
     integer(stamp);
   auto group = std::make_shared<Batch>(Batch{std::move(snapshot)});
-  int64_t from = INT64_MAX;
-  auto cancelReview = [&](Command &command) {
-    if (command.kind() != CommandKind::Confirm)
-      return;
-    if (command.order())
-      from = std::min(from, command.order());
-    command.interrupt(Reason::ReviewCancelled);
-  };
   for (auto &v : updates) {
     auto &u = v.as_object();
     CommandId key{ident(u.at("command_id"))};
@@ -54,7 +48,7 @@ void CommandScheduler::enqueue(const Object &m, TurnId turn, bool waiting, TaskS
     if (final || !kind.is_null())
       check(ident(kind).starts_with("computer."), "Invalid command prefix");
     auto capture = fallback(get(u, "input_video_capture_ntp_ms"), stamp);
-    FrameRef ref;
+    WireStamp ref;
     if (!capture.is_null())
       ref = integer(capture);
     if (terminal.contains(key))
@@ -66,12 +60,13 @@ void CommandScheduler::enqueue(const Object &m, TurnId turn, bool waiting, TaskS
         continue;
       }
       auto &command = *it->second;
+      bool preview = command.receiving();
       if (!command.withdraw())
         continue;
-      cancelReview(command);
-      // A ready command already has exactly one slot in its original batch.
-      if (!command.order())
-        queue.push_back({it->second, group});
+      if (preview) {
+        terminal.insert(key);
+        pending.erase(it);
+      }
       continue;
     }
     auto &ptr = pending[key];
@@ -79,110 +74,96 @@ void CommandScheduler::enqueue(const Object &m, TurnId turn, bool waiting, TaskS
       ptr = std::make_shared<Command>(key, turn, control, safety);
     if (!ptr->receiving())
       continue;
-    auto frame = ptr->update(commandType(str(kind)), ref, waiting);
     if (!final) {
-      queue.push_back({ptr, group, PreviewUpdate{u, frame, waiting}});
+      queue.emplace_back(Work{ptr, group, ptr->update(u, ref, waiting)});
       continue;
     }
-    ptr->ready(u.at("command").as_object(), ++serial, now, waiting);
-    if (ptr->kind() == CommandKind::CancelReview)
-      for (auto &[_, command] : pending)
-        cancelReview(*command);
-    queue.push_back({ptr, group});
+    ptr->ready(u.at("command").as_object(), ++serial, now, waiting, ref);
+    if (ptr->kind() == CommandKind::CancelReview) {
+      for (auto &[_, candidate] : pending)
+        ptr->targetReview(candidate);
+      cancellations.emplace_back(ptr);
+    }
+    queue.emplace_back(Work{ptr, group});
   }
   ++batch;
-  if (from != INT64_MAX)
-    interrupt(Reason::ReviewCancelled, from);
 }
-
-void CommandScheduler::clear(TimePoint now) {
+void CommandScheduler::dispatchCancellations() {
+  if (safety.pending())
+    return;
+  for (auto &cancel : cancellations)
+    if (auto request = cancel.lock())
+      request->dispatchCancellation();
+  cancellations.clear();
+}
+void CommandScheduler::clear() {
   check(queue.size() < 4096, "Desktop queue full");
-  auto command = std::make_shared<Command>(Command::ClearOverlay{}, control, safety, now);
-  queue.push_back({command, std::make_shared<Batch>()});
+  queue.emplace_back(LocalClear{});
 }
-
-bool CommandScheduler::processPreview(Work &work, const DispatchContext &ctx) {
-  auto &u = *work.preview;
-  auto &scene = control.drawingState;
-  auto &id = work.command->id.value;
-  auto action = work.command->preview(ctx, u.suppressed);
-  if (action == Command::Preview::Wait)
-    return false;
-  if (action == Command::Preview::Ignore)
-    return true;
-  if (action == Command::Preview::Show && control.frames.match(u.stamp)) {
+bool CommandScheduler::LocalClear::step(CommandExecutor &control, TimePoint now) {
+  if (auto restoration = std::get_if<DrawingRollback>(&state))
+    return restoration->advance(now);
+  if (auto rendering = std::get_if<Rendering>(&state)) {
     try {
-      previewRender = scene.preview(id, u.fields, control.ui, ctx.now);
-      return true;
+      return rendering->advance(now).has_value();
     } catch (const std::exception &) {
-      // Remove the partial draft before processing subsequent updates.
+      state = std::move(*rendering).rollback(now);
+      return false;
     }
   }
-  if (scene.previewId == id)
-    previewRender = scene.discard(control.ui, ctx.now);
-  return true;
+  if (!control.inputPending())
+    state = control.clearOverlay(now);
+  return false;
 }
-
 std::optional<CommandScheduler::Report> CommandScheduler::step(bool waiting, TimePoint now) {
-  auto &scene = control.drawingState;
-  if (previewRender) {
-    try {
-      if (!previewRender->ready(now))
-        return {};
-      previewRender.reset();
-    } catch (const std::exception &) {
-      previewRender.reset();
-      if (scene.previewId.empty())
-        throw;
-      previewRender = scene.discard(control.ui, now);
-      return {};
-    }
-  }
-  if (cleanupPending) {
-    cleanupPending = false;
-    control.release();
-    previewRender = scene.discard(control.ui, now);
-    if (previewRender)
-      return {};
-  }
+  dispatchCancellations();
+  if (!control.advanceOverlay(now))
+    return {};
   if (queue.empty())
     return {};
-  auto &work = queue.front();
-  DispatchContext ctx{waiting, work.batch->failure, now};
-  if (work.preview) {
-    if (processPreview(work, ctx))
+  if (auto clear = std::get_if<LocalClear>(&queue.front())) {
+    if (clear->step(control, now))
       queue.pop_front();
     return {};
   }
+  auto &work = std::get<Work>(queue.front());
+  DispatchContext ctx{waiting, {}, now};
+  const auto &remote = work.command->remote();
+  auto &failures = work.batch->failures;
+  if (auto it = failures.find(remote.turn); it != failures.end())
+    ctx.batchFailure = it->second;
+  if (work.preview) {
+    if (!work.command->processPreview(*work.preview, ctx))
+      return {};
+    queue.pop_front();
+    return {};
+  }
   auto &command = *work.command;
-  auto completion = command.step(ctx);
-  if (!completion)
+  auto event = command.step(ctx);
+  if (!event)
     return {};
   auto done = std::move(work);
   queue.pop_front();
-  if (command.id.value.empty())
+  pending.erase(remote.id);
+  terminal.insert(remote.id);
+  auto propagate = [&](Reason reason, ReadyOrder order, CommandKind kind) {
+    done.batch->failures.try_emplace(remote.turn, reason);
+    if (kind == CommandKind::Confirm)
+      skipDependents(remote.turn, reason, order);
+  };
+  if (auto withdrawn = std::get_if<ReadyWithdrawn>(&*event)) {
+    propagate(withdrawn->reason(), withdrawn->order, withdrawn->kind);
     return {};
-  pending.erase(command.id);
-  terminal.insert(command.id);
-  if (!command.order())
-    return {}; // Preview-only withdrawal has no dependent effects.
-  if (auto failure = completion->failure()) {
-    control.release();
-    if (!done.batch->failure)
-      done.batch->failure = failure;
-    if (command.kind() == CommandKind::Confirm)
-      interrupt(*failure);
   }
-  if (!completion->reportable())
-    return {};
-  return Report{command.id,           command.kind(),         command.turn,
-                done.batch->snapshot, std::move(*completion), now};
+  auto &completion = std::get<CommandCompletion>(*event);
+  if (auto failure = completion.failure())
+    propagate(*failure, completion.order, kindOf(completion.info()));
+  return Report{remote.id, remote.turn, done.batch->snapshot, std::move(completion), now};
 }
 
 void CommandScheduler::stop() {
-  control.release();
-  control.ui.cancel();
+  cancellations.clear();
   queue.clear();
   pending.clear();
-  previewRender.reset();
+  control.release();
 }

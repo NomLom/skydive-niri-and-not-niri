@@ -75,11 +75,30 @@ struct Image {
 struct Position {
   int x, y;
 };
+enum class MouseButton { Left, Middle, Right };
 struct PointerAction {
-  enum Kind { Move, Click, Down, Drag } kind;
-  std::optional<Position> to, from;
-  string button = "left";
-  bool twice{};
+  struct Move {
+    Position to;
+  };
+  struct Click {
+    std::optional<Position> to;
+    MouseButton button = MouseButton::Left;
+    bool twice{};
+  };
+  struct Down {
+    std::optional<Position> to;
+    MouseButton button;
+  };
+  struct Drag {
+    Position to;
+    std::optional<Position> from;
+    MouseButton button;
+    bool twice{};
+  };
+  std::variant<Move, Click, Down, Drag> operation;
+  std::optional<Position> destination() const {
+    return std::visit([](const auto &op) -> std::optional<Position> { return op.to; }, operation);
+  }
 };
 struct ScrollAction {
   int dx, dy;
@@ -115,6 +134,7 @@ struct Desktop {
   virtual bool perform(const InputAction &action, double acquired);
   bool inputPending() const;
   bool advanceInput();
+  bool releaseHeld();
   void release();
   bool buttonHeld() const;
   Frame capture();

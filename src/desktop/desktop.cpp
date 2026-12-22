@@ -225,6 +225,9 @@ bool Desktop::inputPending() const {
 bool Desktop::advanceInput() {
   return backends->input.advance();
 }
+bool Desktop::releaseHeld() {
+  return backends->input.releaseHeld();
+}
 void Desktop::release() {
   backends->input.release();
 }

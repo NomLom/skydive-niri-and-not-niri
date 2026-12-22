@@ -1,4 +1,4 @@
-#include "command.hpp"
+#include "protocol.hpp"
 #include "desktop/backends.hpp"
 struct DesktopTest {
   static bool badKey(Desktop &d) { return d.backends->device().send(KEY, -8, 1, 0); }
@@ -40,7 +40,7 @@ static void actOn(CommandExecutor &controls, string type, Object fields) {
     auto done = action.step({false, {}, monotonicNow()});
     if (!done)
       return false;
-    check(std::holds_alternative<Succeeded>(done->result), "Command failed: " + type);
+    check(std::get<CommandCompletion>(*done).result.has_value(), "Command failed: " + type);
     return true;
   });
 }
@@ -52,6 +52,49 @@ static Frame frame(Desktop &d) {
     if (data[i - 3] == 0 && data[i - 2] == 0 && data[i - 1] == 1 && (data[i] & 31) == 5)
       return f;
   throw std::runtime_error("Missing IDR");
+}
+// Use the real Notify queue with the mock portal delaying replies.
+static void notifyCommands(Desktop &desktop, double acquired) {
+  struct PointerOverlay : Overlay {
+    std::vector<Position> positions;
+    void pointer(int x, int y, bool) override { positions.push_back({x, y}); }
+  } overlay;
+  CommandExecutor executor(desktop, overlay);
+  executor.frames.sent(0, ntp_ms(), acquired);
+  actOn(executor, "hold", {{"key", "shift"}});
+  actOn(executor, "hold", {{"key", "ctrl"}});
+  check(executor.modifiers().size() == 2);
+  actOn(executor, "release", {});
+  desktop.tick();
+  check(!desktop.state().quit && executor.modifiers().empty(), "Notify release failed");
+
+  CommandScheduler scheduler(executor);
+  auto enqueue = [&](int sequence, Object update) {
+    scheduler.enqueue({{"batch_seq", sequence}, {"updates", Array{update}}}, {1}, false, {},
+                      monotonicNow());
+  };
+  enqueue(1, {{"op", "ready"},
+              {"command_id", "drag"},
+              {"command",
+               Object{{"type", "computer.drag"}, {"from", Array{400, 300}}, {"to", Array{600, 300}}}}});
+  check(!scheduler.step(false, monotonicNow()) && desktop.inputPending());
+  enqueue(2, {{"op", "cancelled"}, {"command_id", "drag"}});
+  auto cancelled = scheduler.step(false, monotonicNow());
+  check(cancelled && cancelled->completion.failedWith<Interrupted>());
+  // A click without coordinates must use the physical cursor, never the
+  // unexecuted endpoint of the drag.
+  enqueue(3, {{"op", "ready"}, {"command_id", "click"}, {"command", Object{{"type", "computer.click"}}}});
+  waitFor([&] {
+    desktop.tick();
+    check(!desktop.state().quit);
+    auto result = scheduler.step(false, monotonicNow());
+    if (!result)
+      return false;
+    check(result->completion.result.has_value());
+    return true;
+  });
+  check(overlay.positions.size() == 1 && overlay.positions.front().x == 300,
+        "Cancelled drag committed its destination");
 }
 static void portal() {
   check(g_getenv("SDN_TEST_DIR") && string(g_getenv("SDN_TEST_DIR")) == g_get_home_dir());
@@ -72,8 +115,8 @@ static void portal() {
     check(n >= 2 && app.input == (n == 3 ? InputBackend::LibEi : InputBackend::Notify) &&
           app.activity == ActivityBackend::Cursor);
     auto at = frame(d).at;
-    auto move = PointerAction{PointerAction::Move, Position{123, 234}};
-    auto click = PointerAction{PointerAction::Click, Position{200, 150}};
+    auto move = PointerAction{PointerAction::Move{Position{123, 234}}};
+    auto click = PointerAction{PointerAction::Click{Position{200, 150}}};
     check(!d.perform(click, 0));
     if (n == 2) {
       // The mock defers the first key acknowledgment. Stopping while it is
@@ -86,6 +129,7 @@ static void portal() {
         return !d.inputPending();
       });
       check(!app.quit);
+      notifyCommands(d, at);
       check(d.perform(click, at));
       check(d.inputPending());
       waitFor([&] {
@@ -108,7 +152,7 @@ static void portal() {
     if (n == 3) {
       expect("restored");
       check(!d.perform(click, at));
-      check(d.perform(PointerAction{PointerAction::Move, Position{400, 100}}, frame(d).at));
+      check(d.perform(PointerAction{PointerAction::Move{Position{400, 100}}}, frame(d).at));
     } else {
       expect("revoked");
       check(app.quit);
@@ -124,7 +168,7 @@ static void x11() {
     const auto &app = d.state();
     d.open(select_backends(d.caps, opts), opts);
     check(app.w == 800 && app.h == 600);
-    auto move = PointerAction{PointerAction::Move, Position{123, 234}};
+    auto move = PointerAction{PointerAction::Move{Position{123, 234}}};
     check(!d.perform(move, 0));
     check(d.perform(move, frame(d).at));
     check(command("xdotool getmouselocation").contains("x:123 y:234"));
@@ -132,7 +176,7 @@ static void x11() {
       check(!DesktopTest::badKey(d), "No XTEST error before GTK");
       // Do not iterate the worker context. The UI must continue painting and
       // counting down on its own, and disconnect must resolve a pending review.
-      std::future<string> pending;
+      std::future<ui::ReviewResponse> pending;
       {
         ui::GtkControls overlay;
         auto ready = overlay.open({800, 600, 0, 0, 0, true});
@@ -142,15 +186,14 @@ static void x11() {
         check(!DesktopTest::badKey(d), "XTEST error was ignored");
         auto countdown = overlay.confirm(300, 300, 150, "実行");
         check(countdown.wait_for(std::chrono::seconds(2)) == std::future_status::ready &&
-                  countdown.get() == "elapsed",
+                  countdown.get() == ui::ReviewOutcome::Elapsed,
               "Review stalled while the worker was blocked");
         pending = overlay.confirm(300, 300, 5000, "Continue");
         command("xdotool search --onlyvisible --name ^sdn-controls$ windowunmap");
         std::deque<ui::Event> events;
         waitFor([&] { return !overlay.poll(events); });
       }
-      check(pending.wait_for(std::chrono::seconds(1)) == std::future_status::ready &&
-                pending.get() == "cancelled",
+      check(pending.wait_for(std::chrono::seconds(1)) == std::future_status::ready && !pending.get(),
             "Review survived disconnect");
       continue;
     }
@@ -187,7 +230,7 @@ static void x11() {
       });
       auto r = await(ui.confirm(step == 2 ? 420 : 300, step == 2 ? 320 : 300, 2000, "continue"));
       f.get();
-      check(r == (step ? "continued" : "cancelled"), r);
+      check(step ? r == ui::ReviewOutcome::Continued : !r, "Unexpected confirmation response");
     }
     auto f = frame(d);
     c.frames.sent(0, f.ntp, f.at);
@@ -200,16 +243,16 @@ static void x11() {
     actOn(c, "hold", {{"key", "ctrl"}});
     check(c.modifiers() == Array{"ctrl"});
     d.activity(KEYBOARD, now_ms(), true);
-    check(c.modifiers().empty() && !c.allows("press", {}));
+    check(c.modifiers().empty() && !c.allows(CommandKind::Press, {}));
     d.activity(KEYBOARD, now_ms() - 100, false);
     check(app.held[KEYBOARD], "Ignore out-of-order release");
     d.activity(KEYBOARD, now_ms(), false);
     c.release();
-    check(await(ui.render(c.drawingState.drawings.scene())));
+    check(await(ui.render(c.drawings().scene())));
     auto cancelled = ui.confirm(300, 300, 5000, "cancel");
     ui.cancel();
-    check(await(std::move(cancelled)) == "cancelled");
-    check(await(ui.confirm(300, 300, 200, "continue")) == "elapsed");
+    check(!await(std::move(cancelled)));
+    check(await(ui.confirm(300, 300, 200, "continue")) == ui::ReviewOutcome::Elapsed);
     frame(d);
     command("xdotool search --onlyvisible --name ^sdn-controls$ windowunmap");
     waitFor([&] {
@@ -311,8 +354,8 @@ static void wayland() {
         });
         check(std::get<bool>(c.ui.events.front()), "The first mic click should enable the microphone");
       }
-      check(await(c.ui.render(c.drawingState.drawings.scene())));
-      check(await(c.ui.confirm(200, 200, 300, "Continue")) == "elapsed");
+      check(await(c.ui.render(c.drawings().scene())));
+      check(await(c.ui.confirm(200, 200, 300, "Continue")) == ui::ReviewOutcome::Elapsed);
       frame(d);
     }
     waitFor([] { return seat("sdn-ai").at("capabilities") == 0; });

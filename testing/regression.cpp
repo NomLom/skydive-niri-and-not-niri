@@ -4,6 +4,10 @@
 #include <fstream>
 #include <sstream>
 #include <zlib.h>
+#include "desktop/backends.hpp"
+struct DesktopTest {
+  static void connect(Desktop &d, InputDevice &device) { d.backends->input.open(device); }
+};
 namespace {
 using namespace std::chrono_literals;
 Array load(string name) {
@@ -66,6 +70,12 @@ Object handle(History &h, Object m) {
 Object apply(History &h, Object u) {
   return handle(h, {{"type", "memory.update"}, {"update", u}});
 }
+std::optional<CommandCompletion> stepForResult(Command &command, const DispatchContext &ctx) {
+  auto event = command.step(ctx);
+  if (!event)
+    return {};
+  return std::get<CommandCompletion>(std::move(*event));
+}
 struct Scenario : testing::TestWithParam<Json> {};
 struct DrawingCase : Scenario {};
 TEST_P(DrawingCase, Scene) {
@@ -78,18 +88,17 @@ TEST_P(DrawingCase, Scene) {
     if (step.at(2) == "disconnected") {
       Desktop desktop(false);
       Overlay ui;
-      CommandExecutor c(desktop, ui);
-      c.drawingState.drawings = d;
+      CommandExecutor c(desktop, ui, d);
       c.frames.sent(0, ntp_ms(), now_ms());
       SafetyGate safety;
       Command action({"drawing"}, {}, c, safety);
       auto fields = step.at(1).as_object();
       fields["type"] = "computer." + str(step.at(0));
       action.ready(std::move(fields), 1, monotonicNow(), false);
-      auto done = action.step({false, {}, monotonicNow()});
+      auto done = stepForResult(action, {false, {}, monotonicNow()});
       ASSERT_TRUE(done);
-      EXPECT_TRUE(std::holds_alternative<Failed>(done->result));
-      EXPECT_EQ(c.drawingState.drawings.shapes, d.shapes);
+      EXPECT_TRUE(done->failedWith<Failed>());
+      EXPECT_EQ(c.drawings().shapes, d.shapes);
       continue;
     }
     auto run = [&] {
@@ -113,15 +122,60 @@ TEST_P(DrawingCase, Scene) {
   EXPECT_EQ(canonical(d.shapes), canonical(example.at("shapes")));
 }
 INSTANTIATE_TEST_SUITE_P(Compatibility, DrawingCase, testing::ValuesIn(load("drawing")));
+
+struct FakeDevice : InputDevice {
+  bool openInput() override { return true; }
+  Desktop *desktop{};
+  bool interruptMove{};
+  bool deferKeyUp{};
+  bool pending() const override { return deferKeyUp && keys.size() == 1; }
+  std::vector<int> xs;
+  std::vector<std::pair<int, int>> keys;
+  bool send(int type, int code, int a, int b) override {
+    if (type == KEY)
+      keys.emplace_back(code, a);
+    if (type == MOVE) {
+      xs.push_back(a);
+      if (std::exchange(interruptMove, false))
+        desktop->activity(MOTION, now_ms(), false);
+    }
+    return true;
+  }
+};
 struct TestDesktop : Desktop {
+  bool useDevice{};
   TestDesktop() : Desktop(DesktopState{.w = 800, .h = 600, .video_w = 800, .video_h = 600, .open = true}) {}
   int sent{};
-  bool perform(const InputAction &, double) override {
+  std::vector<Position> moves;
+  bool perform(const InputAction &action, double time) override {
+    if (useDevice)
+      return Desktop::perform(action, time);
+    if (auto pointer = std::get_if<PointerAction>(&action))
+      if (auto to = pointer->destination())
+        moves.push_back(*to);
     ++sent;
     return true;
   }
 };
 struct TestOverlay : Overlay {
+  ui::ReviewResponse decision = ui::ReviewOutcome::Continued;
+  bool deferReview{};
+  unsigned cancellations{};
+  void cancel() override {
+    ++cancellations;
+    if (review) {
+      review->set_value(ui::cancelledReview);
+      review.reset();
+    }
+  }
+  std::future<ui::ReviewResponse> confirm(int, int, int, string) override {
+    if (deferReview)
+      return review.emplace().get_future();
+    std::promise<ui::ReviewResponse> p;
+    p.set_value(decision);
+    return p.get_future();
+  }
+  void pointer(int, int, bool) override {}
   std::vector<Object> scenes;
   std::deque<std::promise<bool>> renders;
   std::future<bool> render(Object scene) override {
@@ -137,6 +191,7 @@ struct TestOverlay : Overlay {
 struct Session : testing::Test {
   Database db{":memory:"};
   History h{db, "local"};
+  FakeDevice input;
   TestDesktop desktop;
   TestOverlay ui;
   CommandExecutor ctl{desktop, ui};
@@ -158,6 +213,11 @@ struct Session : testing::Test {
                {"session",
                 Object{{"id", "local"}, {"history", h.restore.at("history")}, {"state_revision", 0}}}});
     p.started();
+  }
+  void useInputDevice() {
+    input.desktop = &desktop;
+    DesktopTest::connect(desktop, input);
+    desktop.useDevice = true;
   }
   int seq{};
   void batch(Array updates) {
@@ -656,20 +716,20 @@ TEST(Protocol, Handshake) {
 }
 TEST(Desktop, Frames) {
   Frames f;
-  EXPECT_FALSE(f.match(std::nullopt, 0));
+  EXPECT_FALSE(f.match(ImplicitFrame{}, 0));
   f.sent(0, 100, 9, 105, 10);
-  EXPECT_EQ(f.match(50, 10), 9);
-  EXPECT_EQ(f.match(155, 10), 9);
-  EXPECT_FALSE(f.match(49, 10));
-  EXPECT_FALSE(f.match(156, 10));
-  EXPECT_FALSE(f.match(100, 5011));
+  EXPECT_EQ(f.match(ExplicitFrame{50}, 10), 9);
+  EXPECT_EQ(f.match(ExplicitFrame{155}, 10), 9);
+  EXPECT_FALSE(f.match(ExplicitFrame{49}, 10));
+  EXPECT_FALSE(f.match(ExplicitFrame{156}, 10));
+  EXPECT_FALSE(f.match(ExplicitFrame{100}, 5011));
   f.invalidate();
   f.sent(0, 120, 11, 125, 12);
-  EXPECT_FALSE(f.match(120, 12));
+  EXPECT_FALSE(f.match(ExplicitFrame{120}, 12));
   f.sent(1, 110, 10, 120, 11);
-  EXPECT_FALSE(f.match(std::nullopt, 12));
-  EXPECT_FALSE(f.match(105, 12));
-  EXPECT_EQ(f.match(110, 12), 10);
+  EXPECT_FALSE(f.match(ImplicitFrame{}, 12));
+  EXPECT_FALSE(f.match(ExplicitFrame{105}, 12));
+  EXPECT_EQ(f.match(ExplicitFrame{110}, 12), 10);
   for (int i = 0; i < 65; i++)
     f.sent(1, 200 + i, 20, 200 + i, 30);
   EXPECT_EQ(f.recent.size(), 64u);
@@ -680,17 +740,17 @@ TEST(Desktop, UserActivity) {
   CommandExecutor c(desktop, ui);
   c.frames.sent(0, 100, 99, 100, now_ms());
   desktop.activity(MOTION, 100, false);
-  EXPECT_FALSE(c.allows("click", 100));
-  EXPECT_TRUE(c.allows("press", 100));
+  EXPECT_FALSE(c.allows(CommandKind::Click, ExplicitFrame{100}));
+  EXPECT_TRUE(c.allows(CommandKind::Press, ExplicitFrame{100}));
   c.frames.sent(0, 200, 100, 200);
-  EXPECT_FALSE(c.allows("click", 200));
+  EXPECT_FALSE(c.allows(CommandKind::Click, ExplicitFrame{200}));
   c.frames.sent(0, 300, 101, 300);
-  EXPECT_TRUE(c.allows("click", 300));
+  EXPECT_TRUE(c.allows(CommandKind::Click, ExplicitFrame{300}));
   desktop.activity(KEYBOARD, 101, true);
-  EXPECT_FALSE(c.allows("click", 300));
-  EXPECT_TRUE(c.allows("move", 300));
+  EXPECT_FALSE(c.allows(CommandKind::Click, ExplicitFrame{300}));
+  EXPECT_TRUE(c.allows(CommandKind::Move, ExplicitFrame{300}));
   desktop.activity(CLICK, 102, true);
-  EXPECT_FALSE(c.allows("move", 300));
+  EXPECT_FALSE(c.allows(CommandKind::Move, ExplicitFrame{300}));
 }
 TEST(Desktop, Selection) {
   auto all = choices;
@@ -724,11 +784,11 @@ TEST_F(Session, Receipts) {
   EXPECT_ANY_THROW(accept(id, false));
   EXPECT_TRUE(p.waiting());
   accept(id);
-  EXPECT_FALSE(ctl.frames.match(std::nullopt));
+  EXPECT_FALSE(ctl.frames.match(ImplicitFrame{}));
   EXPECT_FALSE(p.waiting());
   stamp();
   accept(id);
-  EXPECT_FALSE(ctl.frames.match(std::nullopt));
+  EXPECT_FALSE(ctl.frames.match(ImplicitFrame{}));
   EXPECT_EQ(ctl.frames.recent.size(), 1u);
   batch({ready("a", "canvas.list")});
   dispatch();
@@ -1054,9 +1114,9 @@ TEST_F(Session, StartsAndReportsOnlyOnce) {
   EXPECT_ANY_THROW(command.ready(fields, 2, now, false));
   EXPECT_FALSE(command.step(context));
   context.now += 10ms;
-  auto complete = command.step(context);
+  auto complete = stepForResult(command, context);
   ASSERT_TRUE(complete);
-  EXPECT_TRUE(std::holds_alternative<Succeeded>(complete->result));
+  EXPECT_TRUE(complete->result.has_value());
   EXPECT_TRUE(command.finished());
   EXPECT_FALSE(command.withdraw());
   EXPECT_FALSE(command.step(context));
@@ -1069,10 +1129,10 @@ TEST_F(Session, CancellationWhilePreparingPreventsStart) {
   command.ready({{"type", "computer.type"}, {"text", "abc"}}, 1, now, false);
   DispatchContext ctx{false, {}, now};
   EXPECT_FALSE(command.step(ctx));
-  command.interrupt(Reason::Stale);
-  auto result = command.step(ctx);
+  command.interrupt(Interruption::Stale);
+  auto result = stepForResult(command, ctx);
   ASSERT_TRUE(result);
-  EXPECT_TRUE(std::holds_alternative<Skipped>(result->result));
+  EXPECT_TRUE(result->failedWith<Skipped>());
   EXPECT_EQ(desktop.sent, 0);
 }
 TEST(Desktop, ActivityAndInputStateArePerSession) {
@@ -1169,6 +1229,10 @@ TEST_F(Session, CheckBeforeFirstKey) {
   p.receive({{"type", "computer.safety.finished"}, {"check_id", "a"}, {"outcome", "allowed"}});
   dispatch();
   EXPECT_EQ(desktop.sent, 1);
+  dispatch();
+  dispatch();
+  EXPECT_EQ(desktop.sent, 3);
+  EXPECT_EQ(last().at("status"), "succeeded");
 }
 TEST_F(Session, QueuedCancelStopsSameBatch) {
   stamp();
@@ -1214,6 +1278,7 @@ TEST_F(Session, SuppressedPreviewDoesNotCancelFreshReady) {
   batch({Object{{"op", "begin"},
                 {"command_id", "x"},
                 {"command_type", "computer.label"},
+                {"input_video_capture_ntp_ms", 42},
                 {"preview", Object{{"text", "draft"}, {"at", Array{20, 10}}}}}});
   dispatch();
   accept(sub);
@@ -1238,4 +1303,849 @@ TEST_F(Session, DenialBeforeFirstKey) {
   dispatch();
   EXPECT_EQ(desktop.sent, 0);
   EXPECT_EQ(last().at("status"), "skipped");
+}
+
+TEST_F(Session, ReviewAckAllowsFreshReadyAfterStalePreview) {
+  batch({ready("review", "confirm", {{"at", Array{10, 20}}, {"ms", 1000}, {"action", "Continue"}})});
+  dispatch();
+  ASSERT_TRUE(p.waiting());
+  auto id = field(responses.back(), "event_id");
+  batch({Object{{"op", "begin"},
+                {"command_id", "x"},
+                {"command_type", "computer.label"},
+                {"input_video_capture_ntp_ms", 100}}});
+  dispatch();
+  accept(id, false);
+  ctl.frames.sent(ctl.frames.generation, 9000, now_ms(), 9000);
+  auto r = ready("x", "label", {{"text", "final"}, {"at", Array{20, 10}}});
+  r["input_video_capture_ntp_ms"] = 9000;
+  batch({r});
+  dispatch();
+  ASSERT_EQ(ui.scenes.size(), 1u);
+  ui.finish();
+  dispatch();
+  EXPECT_EQ(last().at("status"), "succeeded");
+}
+TEST_F(Session, InputAckKeepsQueuedList) {
+  ASSERT_TRUE(p.submit("one"));
+  auto id = field(responses.back(), "event_id");
+  batch({ready("x", "canvas.list")});
+  accept(id);
+  dispatch();
+  EXPECT_EQ(last().at("status"), "succeeded") << js::serialize(last());
+}
+TEST_F(Session, InputAckKeepsRunningClear) {
+  ASSERT_TRUE(p.submit("one"));
+  auto id = field(responses.back(), "event_id");
+  batch({ready("x", "annotations.clear")});
+  dispatch();
+  ASSERT_EQ(ui.scenes.size(), 1u);
+  accept(id);
+  ui.finish();
+  dispatch();
+  ASSERT_EQ(ui.scenes.size(), 1u);
+  EXPECT_EQ(last().at("status"), "succeeded") << js::serialize(last());
+}
+TEST_F(Session, OldReviewFailureDoesNotInterruptNextTurn) {
+  ASSERT_TRUE(p.submit("one"));
+  accept(field(responses.back(), "event_id"));
+  ctl.frames.sent(ctl.frames.generation, 1000, now_ms(), 1000);
+  auto confirm = ready("a", "confirm", {{"at", Array{10, 20}}, {"ms", 1000}, {"action", "Continue"}});
+  confirm["input_video_capture_ntp_ms"] = 1000;
+  batch({confirm});
+  ASSERT_TRUE(p.submit("two"));
+  auto id = field(responses.back(), "event_id");
+  accept(id);
+  ctl.frames.sent(ctl.frames.generation, 9000, now_ms(), 9000);
+  auto r = ready("b", "type", {{"text", "hi"}});
+  r["input_video_capture_ntp_ms"] = 9000;
+  batch({r});
+  dispatch();
+  ASSERT_EQ(last().at("command_id"), "a");
+  EXPECT_FALSE(p.waiting());
+  accept(field(responses.back(), "event_id"), false);
+  dispatch();
+  dispatch();
+  dispatch();
+  EXPECT_EQ(desktop.sent, 2) << js::serialize(last());
+}
+TEST_F(Session, ReviewAckRejectsStaleReadyDespiteFreshPreview) {
+  batch({ready("review", "confirm", {{"at", Array{10, 20}}, {"ms", 1000}, {"action", "Continue"}})});
+  dispatch();
+  ASSERT_TRUE(p.waiting());
+  auto id = field(responses.back(), "event_id");
+  ctl.frames.sent(ctl.frames.generation, 9000, now_ms(), 9000);
+  batch({Object{{"op", "begin"},
+                {"command_id", "x"},
+                {"command_type", "computer.type"},
+                {"input_video_capture_ntp_ms", 9000}}});
+  dispatch();
+  accept(id, false);
+  auto r = ready("x", "type", {{"text", "a"}});
+  r["input_video_capture_ntp_ms"] = 42;
+  batch({r});
+  dispatch();
+  dispatch();
+  EXPECT_EQ(desktop.sent, 0);
+  ASSERT_EQ(last().at("status"), "skipped");
+  EXPECT_EQ(last().at("code"), "stale_context");
+}
+TEST(Protocol, WireBudgetMatchesEscapingAndNumericTokens) {
+  string escaped = "日本語\\\"/";
+  for (char c = 0; c < 32; ++c)
+    escaped += c;
+  Array values{nil,
+               true,
+               false,
+               escaped,
+               INT64_MIN,
+               UINT64_MAX,
+               0.,
+               -0.,
+               1.,
+               1e-10,
+               1e-9,
+               1e10,
+               1e100,
+               1.2345678901234567,
+               std::numeric_limits<double>::denorm_min(),
+               std::numeric_limits<double>::max(),
+               Array{},
+               Object{},
+               Object{{escaped, escaped}}};
+  for (auto &value : values)
+    EXPECT_EQ(wireBytes(value), js::serialize(value).size()) << js::serialize(value);
+  EXPECT_EQ(wireBytes(values), js::serialize(values).size());
+  Object envelope{{"values", values}};
+  size_t limit = js::serialize(envelope).size();
+  EXPECT_EQ(wireBytes(envelope, limit), limit);
+  EXPECT_ANY_THROW(wireBytes(envelope, limit - 1));
+}
+
+TEST(Protocol, DrawingByteBudgetIncludesEscapedText) {
+  Drawings drawings{800, 600};
+  drawings.shapes.emplace_back(Object{{"text", ""}});
+  auto available = (1u << 20) - wireBytes(drawings.scene());
+  auto &text = drawings.shapes.front().at("text");
+  text = string(available / 2, '\n') + string(available % 2, 'a');
+  EXPECT_EQ(js::serialize(drawings.scene()).size(), 1u << 20);
+  text.as_string().push_back('a');
+  EXPECT_ANY_THROW(drawings.scene());
+}
+
+TEST_F(Session, RelativeMovementResolvesAfterEarlierQueuedMove) {
+  stamp();
+  batch({ready("first", "move", {{"to", Array{30, 40}}}),
+         ready("second", "move", {{"to", Array{Object{{"relative", 2}}, Object{{"relative", -4}}}}})});
+  dispatch();
+  dispatch();
+  ASSERT_EQ(desktop.moves.size(), 2u);
+  EXPECT_EQ(desktop.moves.back().x, 32);
+  EXPECT_EQ(desktop.moves.back().y, 36);
+}
+TEST_F(Session, RollbackKeepsItsOriginalOutcomeUntilRestored) {
+  SafetyGate safety;
+  Command command({"drawing"}, {1}, ctl, safety);
+  auto now = monotonicNow();
+  DispatchContext ctx{false, {}, now};
+  command.ready({{"type", "computer.annotations.clear"}}, 1, now, false);
+  ASSERT_FALSE(command.step(ctx));
+  ui.finish(false);
+  ASSERT_FALSE(command.step(ctx));
+  ASSERT_EQ(ui.scenes.size(), 2u);
+  command.interrupt(Interruption::Stale);
+  EXPECT_FALSE(command.withdraw());
+  EXPECT_FALSE(command.step(ctx));
+  ui.finish();
+  auto done = stepForResult(command, ctx);
+  ASSERT_TRUE(done);
+  EXPECT_TRUE(done->failedWith<Failed>());
+  EXPECT_EQ(done->failure(), Reason::ExecutionFailed);
+  EXPECT_TRUE(command.finished());
+  EXPECT_FALSE(command.step(ctx));
+}
+TEST_F(PreviewSession, LocalClearCommitsWhileSafetyCheckPending) {
+  p.receive({{"type", "computer.safety.started"}, {"check_id", "pending"}});
+  p.receive({{"type", "annotations.clear"}});
+  dispatch();
+  ASSERT_EQ(ui.scenes.size(), 2u);
+  ui.finish();
+  dispatch();
+  EXPECT_TRUE(ui.scenes.back().at("shapes").as_array().empty());
+  EXPECT_TRUE(responses.empty());
+  p.receive({{"type", "computer.safety.finished"}, {"check_id", "pending"}, {"outcome", "allowed"}});
+  batch({ready("list", "canvas.list")});
+  dispatch();
+  EXPECT_EQ(last().at("command_id"), "list");
+}
+
+TEST_F(Session, ReviewStartsWaitingBeforePreviewDispatch) {
+  ctl.frames.sent(0, 9000, now_ms(), 9000);
+  batch({ready("r", "confirm", {{"at", Array{10, 20}}, {"action", "Continue"}, {"ms", 500}})});
+  dispatch();
+  ASSERT_FALSE(p.waiting());
+  batch({Object{{"op", "begin"},
+                {"command_id", "x"},
+                {"command_type", "computer.type"},
+                {"input_video_capture_ntp_ms", 9000}}});
+  dispatch();
+  ASSERT_TRUE(p.waiting());
+  ASSERT_EQ(last().at("status"), "succeeded");
+  dispatch();
+  accept(field(responses.back(), "event_id"), false);
+  auto t = ready("x", "type", {{"text", "a"}});
+  t["input_video_capture_ntp_ms"] = 42;
+  batch({t});
+  dispatch();
+  dispatch();
+  EXPECT_EQ(desktop.sent, 0) << js::serialize(last());
+}
+TEST_F(Session, SuppressionAtDispatchAllowsFreshDrawing) {
+  ctl.frames.sent(0, 9000, now_ms(), 9000);
+  batch({ready("r", "confirm", {{"at", Array{10, 20}}, {"action", "Continue"}, {"ms", 500}})});
+  dispatch();
+  batch({Object{{"op", "begin"},
+                {"command_id", "x"},
+                {"command_type", "computer.label"},
+                {"preview", Object{{"text", "draft"}, {"at", Array{20, 10}}}},
+                {"input_video_capture_ntp_ms", 42}}});
+  dispatch();
+  ASSERT_TRUE(p.waiting());
+  dispatch();
+  accept(field(responses.back(), "event_id"), false);
+  auto t = ready("x", "label", {{"text", "final"}, {"at", Array{20, 10}}});
+  t["input_video_capture_ntp_ms"] = 9000;
+  batch({t});
+  dispatch();
+  ASSERT_EQ(ui.scenes.size(), 1u);
+  ui.finish();
+  dispatch();
+  EXPECT_EQ(last().at("status"), "succeeded");
+}
+TEST_F(Session, MixedBatchSeparatesTurnFailures) {
+  ASSERT_TRUE(p.submit("one"));
+  accept(field(responses.back(), "event_id"));
+  batch({Object{{"op", "begin"}, {"command_id", "r"}, {"command_type", "computer.confirm"}}});
+  dispatch();
+  ASSERT_TRUE(p.submit("two"));
+  accept(field(responses.back(), "event_id"));
+  ctl.frames.sent(ctl.frames.generation, 9000, now_ms(), 9000);
+  auto t = ready("x", "type", {{"text", "a"}});
+  t["input_video_capture_ntp_ms"] = 9000;
+  batch({ready("r", "confirm", {{"at", Array{10, 20}}, {"action", "Continue"}, {"ms", 500}}), t});
+  dispatch();
+  ASSERT_FALSE(p.waiting());
+  dispatch();
+  dispatch();
+  EXPECT_EQ(desktop.sent, 1) << js::serialize(last());
+}
+
+TEST_F(Session, OldReviewPreservesNewTurnModifiers) {
+  useInputDevice();
+  ASSERT_TRUE(p.submit("one"));
+  accept(field(responses.back(), "event_id"));
+  batch({Object{{"op", "begin"}, {"command_id", "r"}, {"command_type", "computer.confirm"}}});
+  dispatch();
+  ASSERT_TRUE(p.submit("two"));
+  accept(field(responses.back(), "event_id"));
+  ctl.frames.sent(ctl.frames.generation, 9000, now_ms(), 9000);
+  auto t = ready("x", "hold", {{"key", "ctrl"}});
+  t["input_video_capture_ntp_ms"] = 9000;
+  batch({t});
+  dispatch();
+  ASSERT_EQ(ctl.modifiers(), Array{"ctrl"});
+  batch({ready("r", "confirm", {{"at", Array{10, 20}}, {"action", "Continue"}, {"ms", 500}})});
+  dispatch();
+  ASSERT_EQ(last().at("status"), "skipped");
+  EXPECT_EQ(ctl.modifiers(), Array{"ctrl"}) << js::serialize(responses.back());
+  EXPECT_EQ(input.keys.size(), 1u) << testing::PrintToString(input.keys);
+}
+TEST_F(Session, InterruptedSynchronousDragForgetsCursor) {
+  useInputDevice();
+  ctl.frames.sent(0, 1000, now_ms(), 1000);
+  auto s = ready("s", "move", {{"to", Array{10, 20}}});
+  s["input_video_capture_ntp_ms"] = 1000;
+  batch({s});
+  dispatch();
+  ASSERT_EQ(last().at("status"), "succeeded");
+  input.interruptMove = true;
+  auto drag = ready("d", "drag", {{"from", Array{200, 100}}, {"to", Array{300, 300}}});
+  drag["input_video_capture_ntp_ms"] = 1000;
+  batch({drag});
+  dispatch();
+  ASSERT_EQ(last().at("status"), "failed");
+  while (!desktop.events.empty()) {
+    p.activity(desktop.events.front());
+    desktop.events.pop_front();
+  }
+  ctl.frames.sent(0, 9000, now_ms(), 9000);
+  auto t = ready("x", "click");
+  t["input_video_capture_ntp_ms"] = 9000;
+  batch({t});
+  dispatch();
+  ASSERT_EQ(last().at("status"), "succeeded");
+  EXPECT_EQ(input.xs, (std::vector<int>{10, 200}));
+}
+TEST_F(Session, RejectedRollbackIsTerminal) {
+  SafetyGate gate;
+  Command command({"clear"}, {1}, ctl, gate);
+  DispatchContext ctx{false, {}, monotonicNow()};
+  command.ready({{"type", "computer.annotations.clear"}}, 1, ctx.now, false);
+  ASSERT_FALSE(command.step(ctx));
+  ui.finish(false);
+  ASSERT_FALSE(command.step(ctx));
+  ui.finish(false);
+  EXPECT_THROW(command.step(ctx), std::runtime_error);
+  EXPECT_TRUE(command.finished());
+  EXPECT_FALSE(command.step(ctx));
+}
+
+TEST_F(PreviewSession, RejectedDiscardClosesSession) {
+  batch({ready("preview", "label", {{"at", Array{5, 10}}, {"text", "final"}})});
+  dispatch();
+  ASSERT_EQ(ui.scenes.size(), 2u);
+  ui.finish(false);
+  EXPECT_THROW(dispatch(), std::runtime_error);
+  EXPECT_TRUE(p.closing());
+  EXPECT_NO_THROW(dispatch());
+}
+TEST_F(Session, TimedOutRollbackIsTerminal) {
+  SafetyGate gate;
+  Command command({"clear"}, {1}, ctl, gate);
+  DispatchContext ctx{false, {}, monotonicNow()};
+  command.ready({{"type", "computer.annotations.clear"}}, 1, ctx.now, false);
+  ASSERT_FALSE(command.step(ctx));
+  ui.finish(false);
+  ASSERT_FALSE(command.step(ctx));
+  ctx.now += std::chrono::seconds(3);
+  EXPECT_THROW(command.step(ctx), std::runtime_error);
+  ASSERT_TRUE(command.finished());
+  ui.finish();
+  EXPECT_FALSE(command.step(ctx));
+}
+TEST_F(Session, FailureReleasesHeldKeysInOwningTurn) {
+  useInputDevice();
+  stamp();
+  batch({ready("held", "hold", {{"key", "ctrl"}}), ready("invalid", "press", {{"key", "unknown"}})});
+  dispatch();
+  ASSERT_EQ(ctl.modifiers(), Array{"ctrl"});
+  dispatch();
+  EXPECT_EQ(last().at("status"), "failed");
+  EXPECT_EQ(input.keys, (std::vector<std::pair<int, int>>{{29, 1}, {29, 0}}));
+  EXPECT_EQ(ctl.modifiers(), Array{});
+}
+TEST(Protocol, WireBudgetAtDecimalExponentBoundaries) {
+  auto checkSize = [](double n) {
+    Json token(n);
+    auto expected = js::serialize(token);
+    EXPECT_EQ(wireBytes(token), expected.size()) << expected;
+  };
+  for (int i = -323; i <= 308; ++i) {
+    double n = std::pow(10., i);
+    for (double v : {std::nextafter(n, 0.), n, std::nextafter(n, INFINITY)}) {
+      checkSize(v);
+      checkSize(-v);
+    }
+  }
+  checkSize(INFINITY);
+  checkSize(-INFINITY);
+  checkSize(NAN);
+}
+TEST_F(Session, DiscardRevokesQueuedInheritedFrame) {
+  ctl.frames.sent(0, 1000, now_ms(), 1000);
+  ASSERT_TRUE(p.submit("test"));
+  accept(field(responses.back(), "event_id"));
+  ctl.frames.sent(ctl.frames.generation, 9000, now_ms(), 9000);
+  auto review = ready("r", "confirm", {{"at", Array{10, 20}}, {"action", "Continue"}, {"ms", 500}});
+  review["input_video_capture_ntp_ms"] = 9000;
+  batch({review});
+  dispatch();
+  batch({Object{{"op", "begin"},
+                {"command_id", "x"},
+                {"command_type", "computer.type"},
+                {"input_video_capture_ntp_ms", 9000}},
+         ready("x", "type", {{"text", "a"}})});
+  dispatch();
+  ASSERT_TRUE(p.waiting());
+  ASSERT_EQ(last().at("status"), "succeeded");
+  dispatch();
+  accept(field(responses.back(), "event_id"), false);
+  dispatch();
+  ASSERT_EQ(last().at("command_id"), "x");
+  EXPECT_EQ(last().at("code"), "stale_context");
+  EXPECT_EQ(desktop.sent, 0);
+}
+
+TEST_F(Session, LocalClearCommitsBeforeInvalidatedPreviewResets) {
+  stamp();
+  batch({ready("old", "label", {{"at", Array{5, 10}}, {"text", "old"}})});
+  dispatch();
+  ui.finish();
+  dispatch();
+  ASSERT_EQ(ui.scenes.back().at("shapes").as_array().size(), 1u);
+  batch({Object{{"op", "begin"},
+                {"command_id", "preview"},
+                {"command_type", "computer.label"},
+                {"preview", Object{{"at", Array{5, 10}}, {"text", "draft"}}}}});
+  dispatch();
+  ui.finish();
+  ASSERT_EQ(ui.scenes.back().at("shapes").as_array().size(), 2u);
+  p.receive({{"type", "annotations.clear"}});
+  dispatch();
+  ui.finish();
+  EXPECT_EQ(ui.scenes.back().at("shapes").as_array().size(), 0u);
+  ASSERT_TRUE(p.submit("one"));
+  dispatch();
+  if (!ui.renders.empty())
+    ui.finish();
+  dispatch();
+  EXPECT_EQ(ctl.drawings().shapes.size(), 0u);
+  EXPECT_EQ(ui.scenes.back().at("shapes").as_array().size(), 0u);
+}
+TEST_F(Session, SuppressedWithoutReadyTimestamp) {
+  stamp();
+  batch({ready("review", "confirm", {{"at", Array{10, 20}}, {"ms", 1000}, {"action", "Continue"}})});
+  dispatch();
+  dispatch();
+  ASSERT_TRUE(p.waiting());
+  auto id = field(responses.back(), "event_id");
+  batch({Object{{"op", "begin"},
+                {"command_id", "x"},
+                {"command_type", "computer.click"},
+                {"input_video_capture_ntp_ms", 100}}});
+  dispatch();
+  accept(id, false);
+  batch({ready("x", "click")});
+  dispatch();
+  EXPECT_EQ(desktop.sent, 0);
+  ASSERT_EQ(last().at("command_id"), "x");
+  EXPECT_EQ(last().at("status"), "skipped");
+}
+TEST_F(Session, SuppressionRevokesInheritedStampBeforeFirstInvalidation) {
+  ctl.frames.sent(0, 9000, now_ms(), 9000);
+  auto review = ready("r", "confirm", {{"at", Array{10, 20}}, {"action", "Continue"}, {"ms", 500}});
+  review["input_video_capture_ntp_ms"] = 9000;
+  batch({review});
+  dispatch();
+  batch({Object{{"op", "begin"},
+                {"command_id", "x"},
+                {"command_type", "computer.type"},
+                {"input_video_capture_ntp_ms", 9000}},
+         ready("x", "type", {{"text", "a"}})});
+  dispatch();
+  ASSERT_TRUE(p.waiting());
+  ASSERT_EQ(last().at("status"), "succeeded");
+  dispatch();
+  accept(field(responses.back(), "event_id"), false);
+  dispatch();
+  dispatch();
+  ASSERT_EQ(last().at("command_id"), "x");
+  EXPECT_EQ(last().at("status"), "skipped");
+  EXPECT_EQ(desktop.sent, 0);
+}
+
+TEST_F(Session, InvalidMouseButtonFailsBeforeClick) {
+  stamp();
+  batch({ready("bad", "click", {{"button", "lef"}})});
+  dispatch();
+  EXPECT_EQ(desktop.sent, 0);
+  EXPECT_EQ(last().at("status"), "failed");
+}
+
+TEST_F(PreviewSession, InvalidatedRollbackWaitsForCommittedScene) {
+  batch({ready("clear", "annotations.clear")});
+  dispatch();
+  ui.finish(false);
+  dispatch();
+  ASSERT_EQ(ui.scenes.back(), ui.scenes.front());
+  ASSERT_TRUE(p.submit("next"));
+  auto n = responses.size();
+  ui.finish();
+  dispatch();
+  ASSERT_EQ(ui.scenes.back(), ctl.drawings().scene());
+  EXPECT_EQ(responses.size(), n);
+  ui.finish();
+  dispatch();
+  EXPECT_EQ(last().at("command_id"), "clear");
+  EXPECT_EQ(last().at("status"), "failed");
+}
+
+TEST_F(Session, CompletedOperationDeterminesOutput) {
+  stamp();
+  SafetyGate gate;
+  DispatchContext ctx{false, {}, monotonicNow()};
+  Command list({"list"}, {1}, ctl, gate);
+  list.ready({{"type", "computer.canvas.list"}}, 1, ctx.now, false);
+  auto canvases = stepForResult(list, ctx);
+  ASSERT_TRUE(canvases && canvases->result);
+  EXPECT_TRUE(std::holds_alternative<CanvasList>(*canvases->result));
+  EXPECT_EQ(kindOf(canvases->info()), CommandKind::ListCanvases);
+
+  Command hangup({"end"}, {1}, ctl, gate);
+  hangup.ready({{"type", "computer.hangup"}}, 2, ctx.now, false);
+  auto end = stepForResult(hangup, ctx);
+  ASSERT_TRUE(end && end->result);
+  EXPECT_TRUE(std::holds_alternative<Completed<CommandKind::Hangup>>(*end->result));
+  EXPECT_EQ(kindOf(end->info()), CommandKind::Hangup);
+
+  Command task({"task"}, {1}, ctl, gate);
+  task.ready({{"type", "computer.task.finish"}, {"task_id", 12.0}}, 3, ctx.now, false);
+  auto finished = stepForResult(task, ctx);
+  ASSERT_TRUE(finished && finished->result);
+  auto target = std::get_if<TaskCommand>(&*finished->result);
+  ASSERT_TRUE(target);
+  EXPECT_EQ(target->action, TaskCommand::Action::Finish);
+  EXPECT_EQ(target->target, TaskId::parse(12));
+}
+TEST_F(Session, FailedBatchStillRevokesPreviewFrame) {
+  ctl.frames.sent(0, 9000, now_ms(), 9000);
+  batch({ready("r", "confirm", {{"at", Array{10, 20}}, {"action", "Continue"}, {"ms", 500}})});
+  dispatch();
+  ASSERT_FALSE(p.waiting());
+  batch({ready("skip", "sleep", {{"ms", 0}}), Object{{"op", "begin"},
+                                                     {"command_id", "x"},
+                                                     {"command_type", "computer.click"},
+                                                     {"input_video_capture_ntp_ms", 9000}}});
+  dispatch();
+  ASSERT_TRUE(p.waiting());
+  const auto id = field(responses.back(), "event_id");
+  ASSERT_EQ(last().at("status"), "succeeded");
+  dispatch();
+  ASSERT_EQ(last().at("code"), "stale_context");
+  dispatch();
+  accept(id, false);
+  ASSERT_FALSE(p.waiting());
+  batch({ready("x", "click")});
+  dispatch();
+  ASSERT_EQ(last().at("command_id"), "x");
+  EXPECT_EQ(last().at("status"), "skipped") << js::serialize(last());
+  EXPECT_EQ(desktop.sent, 0);
+}
+TEST_F(Session, MalformedReadyLosesInheritedFrame) {
+  ctl.frames.sent(0, 9000, now_ms(), 9000);
+  batch({ready("r", "confirm", {{"at", Array{10, 20}}, {"action", "Continue"}, {"ms", 500}})});
+  dispatch();
+  batch({Object{{"op", "begin"},
+                {"command_id", "x"},
+                {"command_type", "computer.click"},
+                {"input_video_capture_ntp_ms", 9000}},
+         ready("x", "click", {{"button", "wrong"}})});
+  dispatch();
+  ASSERT_TRUE(p.waiting());
+  dispatch();
+  accept(field(responses.back(), "event_id"), false);
+  dispatch();
+  ASSERT_EQ(last().at("command_id"), "x");
+  EXPECT_EQ(last().at("code"), "stale_context") << js::serialize(last());
+}
+TEST_F(Session, EmptyBeginKeepsVisiblePreviewForRollback) {
+  stamp();
+  batch({Object{{"op", "begin"},
+                {"command_id", "x"},
+                {"command_type", "computer.label"},
+                {"preview", Object{{"at", Array{10, 20}}, {"text", "old"}}}}});
+  dispatch();
+  ui.finish();
+  auto visible = ui.scenes.back();
+  batch({Object{{"op", "begin"},
+                {"command_id", "x"},
+                {"command_type", "computer.label"},
+                {"preview", Object{{"at", Array{30, 40}}}}}});
+  dispatch();
+  ASSERT_EQ(ui.scenes.back(), visible);
+  batch({ready("clear", "annotations.clear")});
+  dispatch();
+  ui.finish(false);
+  dispatch();
+  EXPECT_EQ(ui.scenes.back(), visible);
+}
+TEST_F(Session, CancelledPreviewCannotReturnDuringRollback) {
+  stamp();
+  batch({Object{{"op", "begin"},
+                {"command_id", "a"},
+                {"command_type", "computer.label"},
+                {"preview", Object{{"at", Array{5, 10}}, {"text", "draft"}}}}});
+  dispatch();
+  ui.finish();
+  batch({ready("c", "annotations.clear")});
+  dispatch();
+  batch({ready("other", "sleep", {{"ms", 60000}})});
+  batch({Object{{"op", "cancelled"}, {"command_id", "a"}}});
+  ui.finish(false);
+  dispatch();
+  ui.finish();
+  dispatch();
+  ASSERT_EQ(last().at("status"), "failed");
+  dispatch();
+  p.dispatch(monotonicNow() + std::chrono::seconds(30));
+  EXPECT_EQ(ui.scenes.back().at("shapes").as_array().size(), 0u);
+}
+
+TEST_F(Session, ReviewDeadlineProducesElapsedOutput) {
+  stamp();
+  ui.decision = ui::ReviewOutcome::Elapsed;
+  batch({ready("review", "confirm", {{"at", Array{10, 20}}, {"action", "Continue"}, {"ms", 500}})});
+  dispatch();
+  dispatch();
+  ASSERT_EQ(last().at("status"), "succeeded");
+  EXPECT_EQ(last().at("output").at("review"), "elapsed");
+}
+
+TEST_F(Session, OverlayCancellationInterruptsReviewAndSkipsDependentInput) {
+  stamp();
+  ui.decision = ui::cancelledReview;
+  batch({ready("review", "confirm", {{"at", Array{10, 20}}, {"action", "Continue"}, {"ms", 500}})});
+  batch({ready("dependent", "click")});
+  dispatch();
+  dispatch();
+  ASSERT_EQ(last().at("status"), "interrupted");
+  EXPECT_EQ(last().at("code"), "review_cancelled");
+  accept(field(responses.back(), "event_id"), false);
+  dispatch();
+  ASSERT_EQ(last().at("status"), "skipped");
+  EXPECT_EQ(last().at("code"), "review_cancelled");
+  EXPECT_EQ(desktop.sent, 0);
+}
+
+TEST_F(Session, CanvasLimitFailureIdentifiesTheListCommand) {
+  Drawings initial{800, 600};
+  for (int id = 0; id < 32; ++id)
+    initial.closed.push_back(std::to_string(id));
+  initial.panels.emplace_back(Object{{"id", "open"}});
+  CommandExecutor executor(desktop, ui, std::move(initial));
+  SafetyGate gate;
+  Command list({"list"}, {1}, executor, gate);
+  auto now = monotonicNow();
+  list.ready({{"type", "computer.canvas.list"}}, 1, now, false);
+  auto done = stepForResult(list, {false, {}, now});
+  ASSERT_TRUE(done);
+  EXPECT_TRUE(done->failedWith<CanvasLimitExceeded>());
+  EXPECT_TRUE(done->failed());
+  EXPECT_EQ(done->failure(), Reason::TooManyCanvases);
+  EXPECT_EQ(kindOf(done->info()), CommandKind::ListCanvases);
+}
+
+TEST_F(Session, DrawingTransactionDeterminesCommitAndRollbackOperation) {
+  DrawingState drawing(ui, Drawings{800, 600});
+  auto now = monotonicNow();
+  auto draw = drawing.apply(
+      DrawingCommand{Object{{"type", "computer.label"}, {"at", Array{10, 20}}, {"text", "keep"}}}, now);
+  ui.finish();
+  ASSERT_EQ(draw.advance(now), DrawingOperation::Draw);
+  auto visible = drawing.committed().scene();
+  auto interrupted = drawing.apply(ClearAnnotations{}, now);
+  ASSERT_EQ(interrupted.operation(), DrawingOperation::Clear);
+  auto rollback = std::move(interrupted).rollback(now);
+  EXPECT_EQ(ui.scenes.back(), visible);
+  ui.finish(); // The interrupted clear no longer owns the reply.
+  ui.finish();
+  ASSERT_TRUE(rollback.advance(now));
+  EXPECT_EQ(drawing.committed().scene(), visible);
+  auto clear = drawing.apply(ClearAnnotations{}, now);
+  ui.finish();
+  EXPECT_EQ(clear.advance(now), DrawingOperation::Clear);
+  EXPECT_TRUE(drawing.committed().shapes.empty());
+}
+
+TEST_F(Session, DeniedCancellationLeavesReviewIntact) {
+  stamp();
+  batch({ready("r", "confirm", {{"at", Array{10, 20}}, {"action", "Continue"}, {"ms", 500}})});
+  dispatch();
+  p.receive({{"type", "computer.safety.started"}, {"check_id", "check"}});
+  batch({ready("c", "confirm.cancel")});
+  p.receive({{"type", "computer.safety.finished"}, {"check_id", "check"}, {"outcome", "blocked"}});
+  dispatch();
+  EXPECT_EQ(last().at("status"), "succeeded") << js::serialize(last());
+  dispatch();
+  EXPECT_EQ(last().at("code"), "safety_blocked") << js::serialize(last());
+}
+TEST_F(Session, QueuedUpdatesShareRevocation) {
+  ctl.frames.sent(0, 9000, now_ms(), 9000);
+  batch({ready("r", "confirm", {{"at", Array{10, 20}}, {"action", "Continue"}, {"ms", 500}})});
+  dispatch();
+  auto begin = [](string text) {
+    return Object{{"op", "begin"},
+                  {"command_id", "x"},
+                  {"command_type", "computer.label"},
+                  {"input_video_capture_ntp_ms", 9000},
+                  {"preview", Object{{"at", Array{10, 20}}, {"text", text}}}};
+  };
+  batch({begin("first"), begin("second")});
+  dispatch();
+  ASSERT_TRUE(p.waiting());
+  auto ack = field(responses.back(), "event_id");
+  dispatch();
+  ASSERT_TRUE(ui.scenes.empty());
+  accept(ack, false);
+  dispatch();
+  EXPECT_TRUE(ui.scenes.empty());
+}
+TEST_F(Session, SkippedPreviewCannotBeRestored) {
+  stamp();
+  batch({Object{{"op", "begin"},
+                {"command_id", "x"},
+                {"command_type", "computer.label"},
+                {"preview", Object{{"at", Array{10, 20}}, {"text", "draft"}}}}});
+  dispatch();
+  ui.finish();
+  ui.decision = ui::cancelledReview;
+  batch({ready("r", "confirm", {{"at", Array{10, 20}}, {"action", "Continue"}, {"ms", 500}})});
+  dispatch();
+  dispatch();
+  ASSERT_EQ(last().at("code"), "review_cancelled");
+  accept(field(responses.back(), "event_id"), false);
+  dispatch();
+  if (!ui.renders.empty())
+    ui.finish();
+  dispatch();
+  EXPECT_EQ(ui.scenes.back(), ctl.drawings().scene()) << js::serialize(ui.scenes.back());
+  batch({ready("clear", "annotations.clear")});
+  dispatch();
+  ui.finish(false);
+  dispatch();
+  EXPECT_EQ(ui.scenes.back(), ctl.drawings().scene()) << js::serialize(ui.scenes.back());
+}
+TEST_F(Session, KeyReleaseDoesNotWaitForPreviewRemoval) {
+  useInputDevice();
+  input.deferKeyUp = true;
+  stamp();
+  batch({Object{{"op", "begin"},
+                {"command_id", "x"},
+                {"command_type", "computer.label"},
+                {"preview", Object{{"at", Array{10, 20}}, {"text", "draft"}}}}});
+  dispatch();
+  ui.finish();
+  batch({ready("tap", "press", {{"key", "a"}})});
+  dispatch();
+  ASSERT_EQ(input.keys, (std::vector<std::pair<int, int>>{{30, 1}}));
+  batch({Object{{"op", "cancelled"}, {"command_id", "x"}},
+         Object{{"op", "cancelled"}, {"command_id", "tap"}}});
+  EXPECT_EQ(input.keys, (std::vector<std::pair<int, int>>{{30, 1}, {30, 0}}));
+  input.deferKeyUp = false;
+  dispatch();
+  p.dispatch(monotonicNow() + std::chrono::seconds(2));
+  EXPECT_EQ(input.keys, (std::vector<std::pair<int, int>>{{30, 1}, {30, 0}}));
+  ui.finish();
+  dispatch();
+  EXPECT_EQ(input.keys, (std::vector<std::pair<int, int>>{{30, 1}, {30, 0}}));
+  EXPECT_EQ(last().at("status"), "interrupted");
+}
+TEST_F(Session, DroppedRenderingRestoresBeforeNextCommand) {
+  stamp();
+  SafetyGate gate;
+  DispatchContext ctx{false, {}, monotonicNow()};
+  {
+    Command clear({"early"}, {1}, ctl, gate);
+    clear.ready({{"type", "computer.annotations.clear"}}, 1, ctx.now, false);
+    ASSERT_FALSE(clear.step(ctx));
+  }
+  ui.finish();
+  EXPECT_FALSE(ctl.advanceOverlay(ctx.now));
+  ASSERT_EQ(ui.scenes.size(), 2u);
+  EXPECT_EQ(ui.scenes.back(), ctl.drawings().scene());
+  ui.finish();
+  ASSERT_TRUE(ctl.advanceOverlay(ctx.now));
+  Command next({"later"}, {1}, ctl, gate);
+  next.ready({{"type", "computer.annotations.clear"}}, 2, ctx.now, false);
+  auto completion = next.step(ctx);
+  EXPECT_FALSE(completion);
+  ASSERT_EQ(ui.scenes.size(), 3u);
+  ui.finish();
+  auto done = stepForResult(next, ctx);
+  ASSERT_TRUE(done && done->result);
+}
+
+TEST_F(Session, AllowedCancellationPreemptsOnceAndKeepsItsResult) {
+  stamp();
+  ui.deferReview = true;
+  batch({ready("r", "confirm", {{"at", Array{10, 20}}, {"action", "Continue"}, {"ms", 500}})});
+  dispatch();
+  ASSERT_TRUE(ui.review);
+  p.receive({{"type", "computer.safety.started"}, {"check_id", "check"}});
+  batch({ready("cancel", "confirm.cancel")});
+  dispatch();
+  ASSERT_TRUE(ui.review);
+  p.receive({{"type", "computer.safety.finished"}, {"check_id", "check"}, {"outcome", "allowed"}});
+  dispatch();
+  ASSERT_EQ(ui.cancellations, 1u);
+  ASSERT_EQ(last().at("code"), "review_cancelled");
+  batch({Object{{"op", "cancelled"}, {"command_id", "cancel"}}});
+  dispatch();
+  EXPECT_EQ(last().at("command_id"), "cancel");
+  EXPECT_EQ(last().at("status"), "succeeded");
+  p.stop();
+  EXPECT_EQ(ui.cancellations, 1u);
+}
+TEST_F(Session, WithdrawnCancellationPreservesReview) {
+  stamp();
+  batch({ready("r", "confirm", {{"at", Array{10, 20}}, {"action", "Continue"}, {"ms", 500}})});
+  dispatch();
+  batch({ready("cancel", "confirm.cancel"), Object{{"op", "cancelled"}, {"command_id", "cancel"}}});
+  dispatch();
+  ASSERT_EQ(last().at("status"), "succeeded");
+  EXPECT_EQ(last().at("output").at("review"), "continued");
+  dispatch();
+  EXPECT_EQ(last().at("command_id"), "r");
+}
+TEST_F(Session, DroppingOpenReviewCancelsExactlyOnce) {
+  stamp();
+  ui.deferReview = true;
+  SafetyGate gate;
+  auto now = monotonicNow();
+  {
+    Command prompt({"prompt"}, {1}, ctl, gate);
+    prompt.ready({{"type", "computer.confirm"}, {"at", Array{10, 20}}, {"action", "Continue"}, {"ms", 500}},
+                 1, now, false);
+    ASSERT_FALSE(prompt.step({false, {}, now}));
+    ASSERT_TRUE(ui.review);
+  }
+  EXPECT_EQ(ui.cancellations, 1u);
+}
+TEST_F(Session, DroppingTypingReleasesPartialChord) {
+  useInputDevice();
+  stamp();
+  input.deferKeyUp = true;
+  SafetyGate gate;
+  auto now = monotonicNow();
+  {
+    Command type({"type"}, {1}, ctl, gate);
+    type.ready({{"type", "computer.type"}, {"text", "a"}}, 1, now, false);
+    ASSERT_FALSE(type.step({false, {}, now}));
+    ASSERT_FALSE(type.step({false, {}, now}));
+    ASSERT_EQ(input.keys, (std::vector<std::pair<int, int>>{{30, 1}}));
+  }
+  EXPECT_EQ(input.keys, (std::vector<std::pair<int, int>>{{30, 1}, {30, 0}}));
+}
+TEST_F(Session, DroppingRollbackTransfersItsPendingReply) {
+  SafetyGate gate;
+  DispatchContext ctx{false, {}, monotonicNow()};
+  {
+    Command clear({"clear"}, {1}, ctl, gate);
+    clear.ready({{"type", "computer.annotations.clear"}}, 1, ctx.now, false);
+    ASSERT_FALSE(clear.step(ctx));
+    ui.finish(false);
+    ASSERT_FALSE(clear.step(ctx));
+    ASSERT_EQ(ui.scenes.size(), 2u);
+  }
+  ASSERT_FALSE(ctl.advanceOverlay(ctx.now));
+  ui.finish();
+  EXPECT_TRUE(ctl.advanceOverlay(ctx.now));
+  EXPECT_EQ(ui.scenes.size(), 2u);
+}
+TEST_F(Session, WithdrawalAfterTypingPreparationProducesLocalEvent) {
+  stamp();
+  SafetyGate gate;
+  DispatchContext ctx{false, {}, monotonicNow()};
+  Command type({"type"}, {1}, ctl, gate);
+  type.ready({{"type", "computer.type"}, {"text", "a"}}, 1, ctx.now, false);
+  ASSERT_FALSE(type.step(ctx));
+  ASSERT_TRUE(type.withdraw());
+  auto event = type.step(ctx);
+  ASSERT_TRUE(event);
+  auto withdrawal = std::get_if<ReadyWithdrawn>(&*event);
+  ASSERT_TRUE(withdrawal);
+  EXPECT_EQ(withdrawal->order, ReadyOrder{1});
+  EXPECT_EQ(withdrawal->kind, CommandKind::Type);
+  EXPECT_EQ(withdrawal->reason(), Reason::Cancelled);
+  EXPECT_EQ(desktop.sent, 0);
 }

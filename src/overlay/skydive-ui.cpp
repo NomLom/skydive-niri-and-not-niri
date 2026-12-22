@@ -97,7 +97,7 @@ struct View {
     Layer layer;
     cairo_surface_t *drawing_layer{};
     std::optional<std::promise<bool>> ready;
-    std::optional<std::promise<string>> response;
+    std::optional<std::promise<ReviewResponse>> response;
     GtkCssProvider *provider{};
     cairo_region_t *last_input{}, *last_background{}, *last_shape{};
     gint64 last{};
@@ -449,7 +449,7 @@ static void finish_confirm(View &view, gboolean accept) {
     view.phase = STATE_LISTENING;
     if (view.live) {
         if (view.response) {
-            view.response->set_value(accept ? "continued" : "cancelled");
+            view.response->set_value(accept ? ReviewResponse{ReviewOutcome::Continued} : cancelledReview);
             view.response.reset();
         }
     } else if (accept) {
@@ -692,7 +692,7 @@ static gboolean tick(GtkWidget *widget, GdkFrameClock *clock, gpointer data) {
             view.confirm_rem = 0.0;
             view.phase = STATE_LISTENING;
             if (view.response) {
-                view.response->set_value("elapsed");
+                view.response->set_value(ReviewOutcome::Elapsed);
                 view.response.reset();
             }
         }
@@ -771,7 +771,7 @@ static void destroyed(GtkWidget *widget, gpointer data) {
         view.ready.reset();
     }
     if (view.response) {
-        view.response->set_value("cancelled");
+        view.response->set_value(cancelledReview);
         view.response.reset();
     }
 
@@ -922,8 +922,8 @@ std::future<bool> GtkControls::render(Object scene) {
         return true;
     });
 }
-std::future<string> GtkControls::confirm(int x, int y, int ms, string action) {
-    std::promise<string> response;
+std::future<ReviewResponse> GtkControls::confirm(int x, int y, int ms, string action) {
+    std::promise<ReviewResponse> response;
     auto result = response.get_future();
     update(channel,
            [x, y, ms, action = std::move(action), response = std::move(response)](View &view) mutable {

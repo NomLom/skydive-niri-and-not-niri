@@ -1,7 +1,8 @@
 #include "backends.hpp"
 #include "x11-errors.hpp"
 #include <X11/Xutil.h>
-#include <X11/extensions/XTest.h>
+#include <X11/Xlib-xcb.h>
+#include <xcb/xtest.h>
 #include <X11/extensions/XShm.h>
 #include <X11/extensions/Xrandr.h>
 #include <X11/extensions/shape.h>
@@ -26,7 +27,7 @@ struct XDisplayImpl final : DisplayBackend {
     x11::ErrorTrap trap(display);
     if (!display)
       return;
-    int ev, err, a, b;
+    int ev, err;
     XVisualInfo info;
     if (XMatchVisualInfo(display, DefaultScreen(display), 32, TrueColor, &info) &&
         XShapeQueryExtension(display, &ev, &err))
@@ -34,7 +35,8 @@ struct XDisplayImpl final : DisplayBackend {
     if (!native())
       return;
     offer(caps, "capture", "x11");
-    if (XTestQueryExtension(display, &ev, &err, &a, &b))
+    auto test = xcb_get_extension_data(XGetXCBConnection(display), &xcb_test_id);
+    if (test && test->present)
       offer(caps, "input", "xtest");
   }
   bool geometry(Display *d, bool setup) {
@@ -165,25 +167,45 @@ struct XDisplayImpl final : DisplayBackend {
     if (app.capture == CaptureBackend::X11 && (type == MOVE || type == SCROLL || a) &&
         !geometry(display, false))
       return false;
-    trap.failed = false;
-    bool ok = true;
-    if (type == MOVE)
-      ok = XTestFakeMotionEvent(display, DefaultScreen(display), app.x + a, app.y + b, 0);
-    if (type == KEY)
-      ok = XTestFakeKeyEvent(display, code + 8, a, 0);
-    if (type == BUTTON)
-      ok = XTestFakeButtonEvent(display, code == 272 ? 1 : code == 273 ? 3 : 2, a, 0);
-    if (type == SCROLL) {
+    if (trap.failed)
+      return false;
+    // Xlib's error handler is process-wide and may change as GTK opens a
+    // display. Checked XCB requests associate errors with this input only.
+    auto connection = XGetXCBConnection(display);
+    std::vector<xcb_void_cookie_t> requests;
+    auto emit = [&](uint8_t event, uint8_t detail, xcb_window_t root = XCB_NONE, int x = 0, int y = 0) {
+      requests.push_back(
+          xcb_test_fake_input_checked(connection, event, detail, XCB_CURRENT_TIME, root, x, y, 0));
+    };
+    switch (type) {
+    case MOVE:
+      emit(XCB_MOTION_NOTIFY, 0, DefaultRootWindow(display), app.x + a, app.y + b);
+      break;
+    case KEY:
+      emit(a ? XCB_KEY_PRESS : XCB_KEY_RELEASE, code + 8);
+      break;
+    case BUTTON:
+      emit(a ? XCB_BUTTON_PRESS : XCB_BUTTON_RELEASE, code == 272 ? 1 : code == 273 ? 3 : 2);
+      break;
+    case SCROLL:
       if (abs(a) > 120 || abs(b) > 120)
         return false;
-      for (int i = 0; i < abs(a) + abs(b); i++) {
+      for (int i = 0; i < abs(a) + abs(b); ++i) {
         int button = i < abs(a) ? (a > 0 ? 7 : 6) : (b > 0 ? 4 : 5);
-        ok = ok && XTestFakeButtonEvent(display, button, True, 0) &&
-             XTestFakeButtonEvent(display, button, False, 0);
+        emit(XCB_BUTTON_PRESS, button);
+        emit(XCB_BUTTON_RELEASE, button);
       }
+      break;
+    default:
+      return false;
     }
-    XSync(display, False);
-    return ok && !trap.failed;
+    bool ok = true;
+    for (auto request : requests) {
+      g_autofree auto error = xcb_request_check(connection, request);
+      if (error)
+        ok = false;
+    }
+    return ok && !xcb_connection_has_error(connection);
   }
   ~XDisplayImpl() override {
     x11::ErrorTrap videoTrap(video);

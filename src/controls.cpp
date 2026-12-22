@@ -2,6 +2,7 @@
 #include "command_kind.hpp"
 #include <sstream>
 #include <format>
+#include <utility>
 using namespace std::chrono_literals;
 void Frames::invalidate() {
   if (!recent.empty())
@@ -19,9 +20,10 @@ void Frames::sent(int epoch, int64_t ntp, double acquired, int64_t end, double a
 std::optional<double> Frames::match(FrameRef stamp, double now) const {
   if (recent.empty() || now - recent.back().at > 5000)
     return {};
-  if (!stamp)
+  if (std::holds_alternative<ImplicitFrame>(stamp))
     return retired ? std::nullopt : std::optional(recent.back().acquired);
-  double n = *stamp;
+  auto supplied = std::get_if<ExplicitFrame>(&stamp);
+  double n = supplied ? supplied->stamp : std::get<InheritedFrame>(stamp).stamp;
   if (n <= retired || n > 9007199254740991.)
     return {};
   double distance = 51;
@@ -35,20 +37,49 @@ std::optional<double> Frames::match(FrameRef stamp, double now) const {
   }
   return at;
 }
-int CommandExecutor::category(string_view t) const {
-  if (one(t, {"click", "left_click", "right_click", "double_click", "drag", "down", "mouse_down"}) ||
-      (t == "move" && desktop.buttonHeld()))
+int CommandExecutor::category(CommandKind t) const {
+  using enum CommandKind;
+  switch (t) {
+  case Click:
+  case RightClick:
+  case DoubleClick:
+  case Drag:
+  case Down:
     return CLICK;
-  if (one(t, {"type", "text", "press", "key", "hold", "hotkey", "spotlight"}))
+  case Move:
+    return desktop.buttonHeld() ? CLICK : MOTION;
+  case Scroll:
+    return MOTION;
+  case Type:
+  case Press:
+  case Hold:
+  case Hotkey:
+  case Spotlight:
     return KEYBOARD;
-  return one(t, {"move", "scroll"}) ? MOTION : -1;
+  default:
+    return -1;
+  }
 }
-bool CommandExecutor::allows(string_view type, FrameRef stamp) const {
+bool CommandExecutor::allows(CommandKind type, FrameRef stamp) const {
   int k = category(type);
   if (k < 0)
     return true;
   auto ref = frames.match(stamp);
   return ref && desktop.permits(k, *ref);
+}
+bool CommandExecutor::needsFrame(CommandKind kind) const {
+  return category(kind) >= 0 || kind == CommandKind::Confirm || kind == CommandKind::Hangup ||
+         kind == CommandKind::Draw;
+}
+bool CommandExecutor::canStart(CommandKind kind, FrameRef reference) const {
+  if (!needsFrame(kind))
+    return true;
+  auto ref = frames.match(reference);
+  int categoryId = category(kind);
+  return ref && (categoryId < 0 || desktop.permits(categoryId, *ref));
+}
+void CommandExecutor::preview(const string &id, const Object &fields, FrameRef reference, TimePoint now) {
+  drawingState.updatePreview(id, frames.match(reference) ? &fields : nullptr, now);
 }
 string confirmation(string s) {
   check(g_utf8_validate(s.c_str(), s.size(), nullptr) && s.find_first_of("\r\n") == s.npos &&
@@ -62,27 +93,55 @@ string confirmation(string s) {
              ? clean
              : "continue";
 }
-static Position coords(const DesktopState &app, const Json &value, std::optional<Position> prev = {}) {
+static PointerPlan::Destination destination(const DesktopState &app, const Json &value,
+                                            bool relative = false) {
   bool pair = value.is_array();
   if (pair)
     check(value.as_array().size() == 2);
-  auto axis = [&](const char *k, size_t i, int logical, int picture) {
-    auto &v = pair ? value.at(i) : value.at(k);
+  auto axis = [&](const char *key, size_t i, int logical, int picture) -> PointerPlan::Axis {
+    auto &v = pair ? value.at(i) : value.at(key);
     if (v.is_object()) {
       auto &r = get(v, "relative");
       auto &a = get(v, "absolute");
       check(r.is_null() != a.is_null());
       if (!r.is_null()) {
-        check(prev.has_value());
-        return int(
-            number((i ? prev->y : prev->x) + floor(number(r, -65536, 65536) * logical / picture + .5), 0,
-                   logical - 1));
+        check(relative);
+        return PointerPlan::Relative{int(floor(number(r, -65536, 65536) * logical / picture + .5))};
       }
     }
     return std::min(logical - 1, int(round(number(v.is_object() ? v.at("absolute") : v, 0, picture) *
                                            logical / picture)));
   };
   return {axis("x", 0, app.w, app.video_w), axis("y", 1, app.h, app.video_h)};
+}
+static Position coords(const DesktopState &app, const Json &value) {
+  auto p = destination(app, value);
+  return {std::get<int>(p.x), std::get<int>(p.y)};
+}
+PointerAction PointerPlan::resolve(std::optional<Position> cursor, const DesktopState &app) const {
+  auto axis = [&](const Axis &v, int Position::*field, int limit) {
+    if (auto absolute = std::get_if<int>(&v))
+      return *absolute;
+    check(cursor.has_value());
+    int p = (*cursor).*field + std::get<Relative>(v).offset;
+    check(p >= 0 && p < limit);
+    return p;
+  };
+  return std::visit(
+      [&](auto op) -> PointerAction {
+        using T = decltype(op);
+        if constexpr (std::is_same_v<T, Destination>) {
+          return {PointerAction::Move{{axis(op.x, &Position::x, app.w), axis(op.y, &Position::y, app.h)}}};
+        } else {
+          if constexpr (std::is_same_v<T, PointerAction::Drag>) {
+            if (!op.from)
+              op.from = cursor;
+          } else if (!op.to)
+            op.to = cursor;
+          return {std::move(op)};
+        }
+      },
+      operation);
 }
 static const std::map<string, int> keys = {
     {"escape", 1},  {"esc", 1},       {"1", 2},      {"2", 3},          {"3", 4},          {"4", 5},
@@ -108,10 +167,10 @@ Array CommandExecutor::modifiers() const {
       result.emplace_back(name);
   return result;
 }
-static std::vector<InputAction> typing(const DesktopState &app, string text) {
+static std::vector<TextChunk> typing(const DesktopState &app, string text) {
   check(!text.empty() && text.find('\0') == text.npos &&
         g_utf8_validate(text.data(), text.size(), nullptr));
-  std::vector<InputAction> out;
+  std::vector<TextChunk> out;
   if (app.utf8) {
     for (const char *p = text.c_str(); *p;) {
       auto begin = p;
@@ -137,58 +196,120 @@ static std::vector<InputAction> typing(const DesktopState &app, string text) {
   }
   return out;
 }
-void DrawingState::commit(Rendering &rendered) {
-  drawings = std::move(rendered.next);
-  // A commit replaces the entire visible scene, even when a different
-  // command still has an unfinished draft.
-  visiblePreview.reset();
-  if (rendered.clear)
-    clearPreview();
+DrawingState::Render DrawingState::render(Object scene, TimePoint now) {
+  return {ui.render(std::move(scene)), now + 2500ms};
 }
-void DrawingState::clearPreview() {
-  if (previewId.empty())
+void DrawingState::invalidate() {
+  if (!draft)
     return;
-  previewId.clear();
-  draft.clear();
-  visiblePreview.reset();
+  draft.reset();
+  auto restore = std::get_if<Restoring>(&pending);
+  if (auto detached = std::get_if<Detached>(&pending))
+    restore = &detached->restore;
+  if (restore) {
+    if (restore->target == Restoring::Target::Draft)
+      restore->target = Restoring::Target::InvalidatedDraft;
+  } else if (std::holds_alternative<std::monostate>(pending))
+    pending = ResetPreview{};
+  // A pending preview checks draft ownership when its reply arrives.
+  // An active edit will already replace the scene or roll back to the
+  // committed one, so neither path needs a separate reset.
 }
-std::optional<Render> DrawingState::discard(Overlay &ui, TimePoint now) {
-  if (previewId.empty())
+bool DrawingState::advancePreview(TimePoint now) {
+  if (std::holds_alternative<Applying>(pending) || std::holds_alternative<Restoring>(pending))
+    return true; // The command at the head of the queue owns this reply.
+  if (std::holds_alternative<Abandoned>(pending)) {
+    pending = Detached{restoreScene(now)};
+    return false;
+  }
+  if (auto detached = std::get_if<Detached>(&pending))
+    return restored(detached->restore, now);
+  if (auto showing = std::get_if<Showing>(&pending)) {
+    bool accepted = false;
+    try {
+      if (!showing->render.ready(now))
+        return false;
+      accepted = true;
+    } catch (const std::exception &) {
+      // A rejected preview must be removed before the next command.
+    }
+    if (!accepted || !draft || draft->id != showing->owner) {
+      removePreview(now);
+      return false;
+    }
+    draft->visible = std::move(showing->scene);
+  } else if (auto removing = std::get_if<RemovingPreview>(&pending)) {
+    if (!removing->render.ready(now))
+      return false;
+  } else if (std::holds_alternative<ResetPreview>(pending)) {
+    removePreview(now);
+    return false;
+  }
+  pending = std::monostate{};
+  return true;
+}
+void DrawingState::updatePreview(const string &id, const Object *fields, TimePoint now) {
+  check(std::holds_alternative<std::monostate>(pending));
+  if (!fields)
+    return dismiss(id, now);
+  try {
+    if (auto scene = preview(id, *fields)) {
+      auto reply = render(*scene, now);
+      pending = Showing{id, std::move(*scene), std::move(reply)};
+    }
+  } catch (const std::exception &) {
+    dismiss(id, now);
+  }
+}
+void DrawingState::removePreview(TimePoint now) {
+  draft.reset();
+  pending = RemovingPreview{render(drawings.scene(), now)};
+}
+void DrawingState::dismiss(string_view id, TimePoint now) {
+  if (draft && draft->id == id)
+    removePreview(now);
+}
+std::optional<Restoration> DrawingState::discardForCommand(string_view id, TimePoint now) {
+  if (!draft || draft->id != id)
     return {};
-  clearPreview();
-  return Render{ui.render(drawings.scene()), now + 2500ms};
+  check(std::holds_alternative<std::monostate>(pending));
+  draft.reset();
+  pending = Restoring{render(drawings.scene(), now)};
+  return Restoration{*this};
 }
-std::optional<Render> DrawingState::preview(string id, const Object &u, Overlay &ui, TimePoint now) {
+std::optional<Object> DrawingState::preview(string id, const Object &u) {
   if (get(u, "op") == "begin") {
     auto p = fallback(get(u, "preview"), Object{}).as_object();
     auto t = commandType(field(u, "command_type", field(p, "type", p.contains("at") ? "label" : "")));
-    if (!one(t, {"label", "ink"}) || (!previewId.empty() && previewId != id))
+    if (!one(t, {"label", "ink"}) || (draft && draft->id != id))
       return {};
-    previewId = id;
-    draft = p;
-    draft["type"] = t;
+    p["type"] = t;
+    if (draft)
+      draft->fields = std::move(p);
+    else
+      draft.emplace(id, std::move(p));
   }
-  if (previewId != id)
+  if (!draft || draft->id != id)
     return {};
+  auto &fields = draft->fields;
   auto &a = get(u, "append");
   if (a.is_string())
-    draft["text"] = field(draft, "text") + str(a);
+    fields["text"] = field(fields, "text") + str(a);
   if (a.is_array()) {
-    auto pts = list(get(draft, "points"));
+    auto pts = list(get(fields, "points"));
     append(pts, a.as_array());
     check(pts.size() <= 8192);
-    draft["points"] = pts;
+    fields["points"] = pts;
   }
-  auto type = field(draft, "type");
-  if (field(draft, "text").empty() && (type != "ink" || list(get(draft, "points")).empty()))
+  auto type = field(fields, "type");
+  if (field(fields, "text").empty() && (type != "ink" || list(get(fields, "points")).empty()))
     return {};
   auto next = drawings;
-  next.edit(type, draft);
-  visiblePreview = next.scene();
-  return Render{ui.render(*visiblePreview), now + 2500ms};
+  next.edit(type, fields);
+  return next.scene();
 }
 
-bool Render::ready(TimePoint now) {
+bool DrawingState::Render::ready(TimePoint now) {
   if (response.wait_for(0s) != std::future_status::ready) {
     check(now < deadline, "Render timeout");
     return false;
@@ -197,47 +318,231 @@ bool Render::ready(TimePoint now) {
   return true;
 }
 
-CommandPayload CommandExecutor::decode(string type, const Object &c, TimePoint received,
-                                       TimePoint now) const {
-  if (one(type, {"release", "up", "mouse_up", "stop", "finish", "hangup"}))
-    return Release{};
-  if (targetsTask(commandKind(type)))
-    return Release{};
-  if (type == "confirm.cancel")
-    return CancelReview{};
-  if (type == "sleep" || type == "wait") {
+CommandKind describe(DrawingOperation operation) {
+  return operation == DrawingOperation::Clear ? CommandKind::ClearAnnotations : CommandKind::Draw;
+}
+Rendering DrawingState::apply(const DrawingCommand &command, TimePoint now) {
+  auto next = drawings;
+  auto shape = command.shape();
+  const auto &fields = command.fields();
+  next.edit(shape, fields);
+  double speed{};
+  if (shape == "ink" && !get(fields, "speed").is_null() && get(fields, "tool") != "selection")
+    speed = number(fields.at("speed"), 1, 10000);
+  return begin(DrawingOperation::Draw, std::move(next), speed, now);
+}
+Rendering DrawingState::apply(const ClearAnnotations &command, TimePoint now) {
+  auto next = drawings;
+  next.edit("annotations.clear", command.fields);
+  return begin(DrawingOperation::Clear, std::move(next), 0, now);
+}
+Rendering DrawingState::begin(DrawingOperation operation, Drawings next, double speed, TimePoint now) {
+  check(std::holds_alternative<std::monostate>(pending));
+  Applying edit{operation, std::move(next), speed, now, Applying::Due{now}};
+  renderFrame(edit, now);
+  pending = std::move(edit);
+  return Rendering{*this};
+}
+void DrawingState::renderFrame(Applying &edit, TimePoint now) {
+  auto partial = edit.speed ? edit.next.animationFrame(drawings, edit.speed, (now - edit.began).count())
+                            : std::nullopt;
+  if (partial)
+    edit.frame = Applying::Partial{render(std::move(*partial), now), now + 33ms};
+  else
+    edit.frame = Applying::Final{render(edit.next.scene(), now)};
+}
+std::optional<DrawingOperation> DrawingState::advance(TimePoint now) {
+  auto &edit = std::get<Applying>(pending);
+  if (auto final = std::get_if<Applying::Final>(&edit.frame)) {
+    if (!final->render.ready(now))
+      return {};
+    auto operation = edit.operation;
+    drawings = std::move(edit.next);
+    if (operation == DrawingOperation::Clear)
+      draft.reset();
+    else if (draft)
+      draft->visible.reset();
+    pending = std::monostate{};
+    return operation;
+  }
+  if (auto partial = std::get_if<Applying::Partial>(&edit.frame)) {
+    if (!partial->render.ready(now))
+      return {};
+    edit.frame = Applying::Due{partial->next};
+  }
+  if (now >= std::get<Applying::Due>(edit.frame).at)
+    renderFrame(edit, now);
+  return {};
+}
+DrawingState::Restoring DrawingState::restoreScene(TimePoint now) {
+  if (draft && draft->visible)
+    return Restoring{render(*draft->visible, now), Restoring::Target::Draft};
+  return Restoring{render(drawings.scene(), now)};
+}
+bool DrawingState::restored(Restoring &restore, TimePoint now) {
+  if (!restore.render.ready(now))
+    return false;
+  if (restore.target == Restoring::Target::InvalidatedDraft) {
+    restore = Restoring{render(drawings.scene(), now)};
+    return false;
+  }
+  pending = std::monostate{};
+  return true;
+}
+void Rendering::Abandon::operator()(DrawingState *state) const noexcept {
+  state->pending = DrawingState::Abandoned{};
+}
+DrawingOperation Rendering::operation() const {
+  check(owner != nullptr, "Drawing transaction already settled");
+  return std::get<DrawingState::Applying>(owner->pending).operation;
+}
+std::optional<DrawingOperation> Rendering::advance(TimePoint now) {
+  check(owner != nullptr, "Drawing transaction already settled");
+  auto done = owner->advance(now);
+  if (done)
+    owner.release();
+  return done;
+}
+DrawingRollback Rendering::rollback(TimePoint now) && {
+  auto original = operation();
+  auto &state = *owner;
+  state.pending = state.restoreScene(now);
+  owner.release();
+  return DrawingRollback{original, Restoration{state}};
+}
+void Restoration::Detach::operator()(DrawingState *state) const noexcept {
+  auto restore = std::move(std::get<DrawingState::Restoring>(state->pending));
+  state->pending = DrawingState::Detached{std::move(restore)};
+}
+bool Restoration::advance(TimePoint now) {
+  check(owner != nullptr, "Restoration already settled");
+  if (!owner->restored(std::get<DrawingState::Restoring>(owner->pending), now))
+    return false;
+  owner.release();
+  return true;
+}
+
+CommandInfo describe(const Succeeded &success) {
+  return std::visit(
+      [](const auto &value) -> CommandInfo {
+        using T = std::decay_t<decltype(value)>;
+        if constexpr (std::is_same_v<T, TaskCommand>)
+          return value;
+        else if constexpr (std::is_same_v<T, ui::ReviewOutcome>)
+          return CommandKind::Confirm;
+        else if constexpr (std::is_same_v<T, CanvasList>)
+          return CommandKind::ListCanvases;
+        else if constexpr (std::is_same_v<T, DrawingOperation>)
+          return describe(value);
+        else
+          return T::kind;
+      },
+      success);
+}
+
+namespace {
+// The same mapping classifies queued and running actions and constructs
+// their final result. Operations with output must provide it explicitly.
+struct Complete {
+  using K = CommandKind;
+  Succeeded operator()(const Sleeping &) const { return Completed<K::Sleep>{}; }
+  Succeeded operator()(const Angle &) const { return Completed<K::Angle>{}; }
+  Succeeded operator()(const Release &) const { return Completed<K::Release>{}; }
+  Succeeded operator()(const Up &) const { return Completed<K::Up>{}; }
+  Succeeded operator()(const Finish &) const { return Completed<K::Finish>{}; }
+  Succeeded operator()(const Hangup &) const { return Completed<K::Hangup>{}; }
+  Succeeded operator()(const TaskCommand &task) const { return task; }
+  Succeeded operator()(const ReleaseAction &item) const { return std::visit(*this, item); }
+  Succeeded operator()(const PointerPlan &item) const { return std::visit(*this, item.operation); }
+  Succeeded operator()(const PointerAction &item) const { return std::visit(*this, item.operation); }
+  Succeeded operator()(const PointerPlan::Destination &) const { return Completed<K::Move>{}; }
+  Succeeded operator()(const PointerAction::Move &) const { return Completed<K::Move>{}; }
+  Succeeded operator()(const PointerAction::Drag &) const { return Completed<K::Drag>{}; }
+  Succeeded operator()(const PointerAction::Down &) const { return Completed<K::Down>{}; }
+  Succeeded operator()(const PointerAction::Click &) const { return Completed<K::Click>{}; }
+  Succeeded operator()(const KeyChord &item) const {
+    if (item.hold.empty())
+      return Completed<K::Press>{};
+    return Completed<K::Hold>{};
+  }
+  Succeeded operator()(const Shortcut &) const { return Completed<K::Hotkey>{}; }
+  Succeeded operator()(const ScrollAction &) const { return Completed<K::Scroll>{}; }
+  Succeeded operator()(const Sending &item) const { return std::visit(*this, item.action); }
+};
+struct Describe {
+  using K = CommandKind;
+  CommandInfo operator()(const ListCanvases &) const { return K::ListCanvases; }
+  CommandInfo operator()(const TypeText &) const { return K::Type; }
+  CommandInfo operator()(const Confirm &) const { return K::Confirm; }
+  CommandInfo operator()(const Reviewing &) const { return K::Confirm; }
+  CommandInfo operator()(const DrawingCommand &) const { return K::Draw; }
+  CommandInfo operator()(const ClearAnnotations &) const { return K::ClearAnnotations; }
+  CommandInfo operator()(const auto &item) const { return describe(Complete{}(item)); }
+};
+} // namespace
+CommandInfo describe(const CommandPayload &payload) {
+  return std::visit(Describe{}, payload);
+}
+CommandInfo describe(const Execution &execution) {
+  if (std::holds_alternative<Typing>(execution))
+    return CommandKind::Type;
+  return std::visit(
+      [&](const auto &item) -> CommandInfo {
+        if constexpr (std::is_same_v<std::decay_t<decltype(item)>, Rendering>)
+          return describe(item.operation());
+        else
+          return Describe{}(item);
+      },
+      std::get<Started>(execution));
+}
+
+CommandPayload CommandExecutor::decode(const Object &c, const CommandInfo &info, TimePoint received) const {
+  using K = CommandKind;
+  if (auto task = std::get_if<TaskCommand>(&info))
+    return ReleaseAction{*task};
+  auto type = kindOf(info);
+  if (type == K::Release)
+    return ReleaseAction{Release{}};
+  if (type == K::Up)
+    return ReleaseAction{Up{}};
+  if (type == K::Finish)
+    return ReleaseAction{Finish{}};
+  if (type == K::Hangup)
+    return ReleaseAction{Hangup{}};
+  if (type == K::Sleep || type == K::Wait) {
     auto target =
-        type == "wait"
+        type == K::Wait
             ? TimePoint{Milliseconds{number(c.at("timestamp"), 0, 9007199254740991.) * 1000}}
             : received + Milliseconds{number(fallback(get(c, "ms"), fallback(get(c, "duration_ms"), 500)),
                                              0, 60000)};
-    check(target <= now + 60s);
     return Sleeping{target};
   }
-  if (type == "angle")
+  if (type == K::Angle)
     return Angle{number(c.at("degrees"), -360, 360)};
-  if (drawing(type))
-    return DrawingCommand{type, c};
-  if (type == "confirm") {
-    check(app.held_keys.empty() && !desktop.buttonHeld() && c.at("at").is_array());
+  if (type == K::ListCanvases)
+    return ListCanvases{};
+  if (type == K::ClearAnnotations)
+    return ClearAnnotations{c};
+  if (type == K::Draw)
+    return DrawingCommand{c};
+  if (type == K::Confirm) {
+    check(c.at("at").is_array());
     auto ms = number(c.at("ms"), 0, 10000);
     check(ms > 0);
     return Confirm{coords(app, c.at("at")), std::max(1, int(round(ms))),
                    confirmation(ident(c.at("action")))};
   }
-  if (type == "text" || type == "type") {
-    check(app.held_keys.empty());
-    return Typing{typing(app, str(fallback(get(c, "text"), get(c, "character"))))};
-  }
-  if (type == "scroll")
-    return InputAction{ScrollAction{
+  if (type == K::Type)
+    return TypeText{str(fallback(get(c, "text"), get(c, "character")))};
+  if (type == K::Scroll)
+    return ScrollAction{
         int(round(number(fallback(get(c, "dx"), fallback(get(c, "delta_x"), 0)), -10000, 10000))),
-        int(round(number(fallback(get(c, "dy"), fallback(get(c, "delta_y"), 0)), -10000, 10000)))}};
+        int(round(number(fallback(get(c, "dy"), fallback(get(c, "delta_y"), 0)), -10000, 10000)))};
   if (category(type) == KEYBOARD) {
     Array names;
     std::vector<int> codes;
-    bool hot = one(type, {"hotkey", "spotlight"});
-    if (type == "spotlight")
+    bool hot = type == K::Hotkey || type == K::Spotlight;
+    if (type == K::Spotlight)
       names.emplace_back("super");
     else if (!hot)
       names.push_back(fallback(get(c, "key"), get(c, "character")));
@@ -250,8 +555,6 @@ CommandPayload CommandExecutor::decode(string type, const Object &c, TimePoint r
         names.emplace_back(k);
     }
     check(!names.empty() && names.size() <= 16);
-    if (hot && names.size() == 1)
-      check(app.held_keys.empty() && !desktop.buttonHeld());
     string name;
     for (auto &k : names) {
       name = ident(k);
@@ -260,34 +563,40 @@ CommandPayload CommandExecutor::decode(string type, const Object &c, TimePoint r
         name = "super";
       codes.emplace_back(keys.at(name));
     }
-    if (!hot && type != "hold")
-      check(!app.held_keys.contains(codes.front()));
-    return InputAction{KeyChord{std::move(codes), type == "hold" ? name : ""}};
+    if (hot)
+      return Shortcut{std::move(codes)};
+    return KeyChord{std::move(codes), type == K::Hold ? name : ""};
   }
   check(category(type) >= 0);
   auto dest = fallback(get(c, "to"), get(c, "at"));
   if (dest.is_null() && (c.contains("x") || c.contains("y")))
     dest = c;
-  bool drag = type == "drag", move = type == "move";
-  if (drag && dest.is_null()) {
+  if (type == K::Drag && dest.is_null()) {
     check(get(c, "from").is_null());
     ident(c.at("button"));
-    type = "down";
-    drag = false;
+    type = K::Down;
   }
-  check(!move || !dest.is_null());
-  auto p = dest.is_null() ? cursor : std::optional(coords(app, dest, move ? cursor : std::nullopt));
-  PointerAction action{move                     ? PointerAction::Move
-                       : drag                   ? PointerAction::Drag
-                       : type.ends_with("down") ? PointerAction::Down
-                                                : PointerAction::Click,
-                       p};
-  action.twice = type == "double_click" || get(c, "button") == "double";
-  action.button = type == "right_click" ? "right" : field(c, "button", "left");
-  if (drag)
-    action.from = get(c, "from").is_null() ? cursor : std::optional(coords(app, c.at("from")));
-
-  return InputAction{action};
+  if (type == K::Move)
+    return PointerPlan{destination(app, dest, true)};
+  bool twice = type == K::DoubleClick || get(c, "button") == "double";
+  auto &rawButton = get(c, "button");
+  auto name = rawButton.is_null() ? "left" : ident(rawButton);
+  check(one(name, {"left", "middle", "right", "double"}), "Unknown mouse button");
+  auto button = type == K::RightClick || name == "right" ? MouseButton::Right
+                : name == "middle"                       ? MouseButton::Middle
+                                                         : MouseButton::Left;
+  if (type == K::Drag) {
+    std::optional<Position> from;
+    if (!get(c, "from").is_null())
+      from = coords(app, c.at("from"));
+    return PointerPlan{PointerAction::Drag{coords(app, dest), from, button, twice}};
+  }
+  std::optional<Position> to;
+  if (!dest.is_null())
+    to = coords(app, dest);
+  if (type == K::Down)
+    return PointerPlan{PointerAction::Down{to, button}};
+  return PointerPlan{PointerAction::Click{to, button, twice}};
 }
 
 void CommandExecutor::send(const InputAction &action, FrameRef stamp) {
@@ -295,117 +604,143 @@ void CommandExecutor::send(const InputAction &action, FrameRef stamp) {
   check(ref && desktop.perform(action, *ref), "Input interrupted or unsupported");
 }
 
-void CommandExecutor::render(Rendering &r, TimePoint now) {
-  auto partial = r.speed ? r.next.animationFrame(drawingState.drawings, r.speed, (now - r.began).count())
-                         : std::nullopt;
-  r.finalFrame = !partial;
-  r.frame.emplace(ui.render(partial ? std::move(*partial) : r.next.scene()), now + 2500ms);
-  r.due = now + 33ms;
+InputLease::InputLease(CommandExecutor &executor, TurnId turn) : owner(nullptr, ReleaseTurn{turn}) {
+  check(!executor.inputOwner || executor.inputOwner == turn, "Input belongs to another turn");
+  executor.inputOwner = turn;
+  owner.reset(&executor);
+}
+void InputLease::ReleaseTurn::operator()(CommandExecutor *executor) const noexcept {
+  executor->settleInput(turn, false);
+}
+Reviewing::Reviewing(Overlay &ui, const Confirm &review, TimePoint deadline)
+    : point(review.point), deadline(deadline),
+      response(ui.confirm(point.x, point.y, review.ms, review.label)), session(&ui) {
+}
+void Reviewing::Cancel::operator()(Overlay *ui) const noexcept {
+  try {
+    ui->cancel();
+  } catch (...) {
+    ui->lost = true;
+  }
 }
 
-Progress CommandExecutor::start(string type, const Object &cmd, FrameRef stamp, TimePoint received,
-                                TimePoint now) {
-  auto payload = decode(type, cmd, received, now);
+Progress CommandExecutor::start(CommandPayload &payload, FrameRef stamp, TimePoint now, TurnId turn) {
   return std::visit(
       [&](auto &item) -> Progress {
         using T = std::decay_t<decltype(item)>;
-        if constexpr (std::is_same_v<T, Release>) {
-          release();
+        if constexpr (std::is_same_v<T, ListCanvases>) {
+          try {
+            return Succeeded{drawingState.committed().canvases()};
+          } catch (const TooManyCanvases &) {
+            return CanvasLimitExceeded{};
+          }
+        } else if constexpr (std::is_same_v<T, ReleaseAction>) {
+          if (inputOwner && inputOwner != turn)
+            return Complete{}(item);
+          auto input = claim(turn);
+          check(desktop.releaseHeld());
           if (desktop.inputPending())
-            return Execution{Sending{}};
-        } else if constexpr (std::is_same_v<T, Angle>)
+            return Started{Sending{std::move(input), std::move(item)}};
+          input.commit();
+          return Complete{}(item);
+        } else if constexpr (std::is_same_v<T, Angle>) {
           ui.angle(item.degrees);
-        else if constexpr (std::is_same_v<T, Sleeping>) {
+          return Complete{}(item);
+        } else if constexpr (std::is_same_v<T, Sleeping>) {
+          check(item.until <= now + 60s);
           if (now < item.until)
-            return Execution{item};
-        } else if constexpr (std::is_same_v<T, Typing>)
-          return Execution{std::move(item)};
-        else if constexpr (std::is_same_v<T, Confirm>) {
-          auto [x, y] = item.point;
-          return Execution{Reviewing{item.point, now + Milliseconds{item.ms + 1000},
-                                     ui.confirm(x, y, item.ms, item.label)}};
-        } else if constexpr (std::is_same_v<T, DrawingCommand>) {
-          if (item.type == "canvas.list")
-            return Succeeded{drawingState.drawings.canvases()};
-          auto next = drawingState.drawings;
-          next.edit(item.type, item.fields);
-          auto speed = item.type == "ink" && !get(item.fields, "speed").is_null() &&
-                               get(item.fields, "tool") != "selection"
-                           ? number(item.fields.at("speed"), 1, 10000)
-                           : 0;
-          Rendering r{std::move(next), item.type == "annotations.clear", speed, now, now};
-          render(r, now);
-          return Execution{std::move(r)};
-        } else if constexpr (std::is_same_v<T, InputAction>) {
-          auto pointer = std::get_if<PointerAction>(&item);
-          if (pointer && pointer->to)
-            ui.pointer(pointer->to->x, pointer->to->y, pointer->kind != PointerAction::Move);
-          send(item, stamp);
-          if (pointer)
-            cursor = pointer->to;
+            return Started{item};
+          return Complete{}(item);
+        } else if constexpr (std::is_same_v<T, TypeText>) {
+          check(app.held_keys.empty());
+          return PreparedTyping{typing(app, std::move(item.text))};
+        } else if constexpr (std::is_same_v<T, Confirm>) {
+          check(app.held_keys.empty() && !desktop.buttonHeld());
+          return Started{Reviewing{ui, item, now + Milliseconds{item.ms + 1000}}};
+        } else if constexpr (std::is_same_v<T, DrawingCommand> || std::is_same_v<T, ClearAnnotations>) {
+          return Started{drawingState.apply(item, now)};
+        } else if constexpr (std::is_same_v<T, PointerPlan>) {
+          auto pointer = item.resolve(cursor, app);
+          auto input = claim(turn);
+          auto to = pointer.destination();
+          if (to)
+            ui.pointer(to->x, to->y, !std::holds_alternative<PointerAction::Move>(pointer.operation));
+          // A synchronous backend can move to the start of a drag and then
+          // fail. Invalidate before the first side effect, commit only on success.
+          cursor.reset();
+          send(pointer, stamp);
           if (desktop.inputPending())
-            return Execution{Sending{}};
+            return Started{Sending{std::move(input), std::move(pointer)}};
+          input.commit();
+          cursor = to;
+          return Complete{}(item);
+        } else {
+          auto input = claim(turn);
+          if constexpr (std::is_same_v<T, Shortcut>) {
+            if (item.codes.size() == 1)
+              check(app.held_keys.empty() && !desktop.buttonHeld());
+            send(KeyChord{item.codes}, stamp);
+          } else {
+            if constexpr (std::is_same_v<T, KeyChord>)
+              if (item.hold.empty())
+                check(!app.held_keys.contains(item.codes.front()));
+            send(item, stamp);
+          }
+          if (desktop.inputPending())
+            return Started{Sending{std::move(input), std::move(item)}};
+          input.commit();
+          return Complete{}(item);
         }
-        return Succeeded{};
       },
       payload);
 }
 
 ExecutionResult CommandExecutor::advance(Execution &execution, FrameRef stamp, TimePoint now) try {
-  return std::visit(
-      [&](auto &item) -> ExecutionResult {
-        using T = std::decay_t<decltype(item)>;
-        if constexpr (std::is_same_v<T, Sending>) {
-          if (!desktop.advanceInput())
-            return Failed{Reason::ExecutionFailed};
-          if (desktop.inputPending())
-            return InProgress{};
-        } else if constexpr (std::is_same_v<T, Sleeping>) {
-          if (now < item.until)
-            return InProgress{};
-        } else if constexpr (std::is_same_v<T, Typing>) {
-          if (!desktop.advanceInput())
-            return Failed{Reason::ExecutionFailed};
-          if (desktop.inputPending())
-            return InProgress{};
-          if (item.next < item.actions.size())
-            send(item.actions.at(item.next++), stamp);
-          if (item.next < item.actions.size() || desktop.inputPending())
-            return InProgress{};
-        } else if constexpr (std::is_same_v<T, Reviewing>) {
-          if (item.response.wait_for(0s) != std::future_status::ready) {
-            check(now < item.deadline, "Review timeout");
-            return InProgress{};
-          }
-          auto outcome = item.response.get();
-          if (outcome == "cancelled")
-            return Interrupted{Reason::ReviewCancelled};
-          cursor = item.point;
-          return Succeeded{ReviewOutcome{std::move(outcome)}};
-        } else if constexpr (std::is_same_v<T, Rendering>) {
-          if (item.frame) {
-            if (!item.frame->ready(now))
-              return InProgress{};
-            item.frame.reset();
-            if (item.finalFrame) {
-              drawingState.commit(item);
-              return Succeeded{};
-            }
-          }
-          if (now >= item.due)
-            render(item, now);
+  auto step = [&](auto &item) -> ExecutionResult {
+    using T = std::decay_t<decltype(item)>;
+    if constexpr (std::is_same_v<T, Sending> || std::is_same_v<T, Typing>) {
+      if (!desktop.advanceInput())
+        return ExecutionFailed{};
+      if (desktop.inputPending())
+        return InProgress{};
+      if constexpr (std::is_same_v<T, Sending>) {
+        if (auto pointer = std::get_if<PointerAction>(&item.action))
+          cursor = pointer->destination();
+        item.input.commit();
+        return Complete{}(item);
+      } else {
+        if (item.next < item.chunks.size())
+          std::visit([&](auto &chunk) { send(std::move(chunk), stamp); }, item.chunks.at(item.next++));
+        if (item.next < item.chunks.size() || desktop.inputPending())
           return InProgress{};
-        }
-        return Succeeded{};
-      },
-      execution);
+        item.input.commit();
+        return Succeeded{Completed<CommandKind::Type>{}};
+      }
+    } else if constexpr (std::is_same_v<T, Sleeping>) {
+      check(item.until <= now + 60s);
+      if (now < item.until)
+        return InProgress{};
+      return Complete{}(item);
+    } else if constexpr (std::is_same_v<T, Reviewing>) {
+      if (item.response.wait_for(0s) != std::future_status::ready) {
+        check(now < item.deadline, "Review timeout");
+        return InProgress{};
+      }
+      auto outcome = item.response.get();
+      item.session.release();
+      if (!outcome)
+        return outcome.error();
+      cursor = item.point;
+      return Succeeded{*outcome};
+    } else if constexpr (std::is_same_v<T, Rendering>) {
+      if (auto completed = item.advance(now))
+        return Succeeded{*completed};
+      return InProgress{};
+    }
+  };
+  if (auto typing = std::get_if<Typing>(&execution))
+    return step(*typing);
+  return std::visit(step, std::get<Started>(execution));
 } catch (const std::exception &) {
-  return Failed{Reason::ExecutionFailed};
-}
-std::optional<Render> CommandExecutor::rollback(Execution &execution, TimePoint now) {
-  if (std::holds_alternative<Reviewing>(execution))
-    ui.cancel();
-  if (std::holds_alternative<Rendering>(execution))
-    return Render{ui.render(drawingState.visibleScene()), now + 2500ms};
-  return {};
+  return ExecutionFailed{};
 }
