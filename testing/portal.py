@@ -29,7 +29,15 @@ def method(conn, sender, obj, interface, name, args, call):
             index = fds.append(stream.fileno())
             return call.return_value_with_unix_fd_list(V("(h)", (index,)), fds)
     if name.startswith("Notify") or name == "Close":
+        if name == "NotifyKeyboardKeycode":
+            key, pressed = args.unpack()[2:]
+            assert key == 30
+            if pressed:
+                GLib.timeout_add(120, lambda: call.return_value(V("()", ())) or False)
+                return
+            Path(runtime, "key-released").touch()
         if name == "NotifyPointerMotionAbsolute":
+            assert Path(runtime, "key-released").exists()
             if args.unpack()[2:] == (node, 200.0, 150.0):
                 # Let PipeWire deliver the injected motion before the D-Bus reply.
                 Path(runtime, "cursor-echo").touch()
@@ -79,6 +87,7 @@ register("RemoteDesktop", {"version": 2, "AvailableDeviceTypes": 3}, {
     "CreateSession": ("a{sv}", "o"), "SelectDevices": ("o a{sv}", "o"),
     "Start": ("o s a{sv}", "o"), "ConnectToEIS": ("o a{sv}", "h"),
     "NotifyPointerMotionAbsolute": ("o a{sv} u d d", ""),
+    "NotifyKeyboardKeycode": ("o a{sv} i u", ""),
     "NotifyPointerButton": ("o a{sv} i u", "")})
 register("ScreenCast", {"version": 4, "AvailableSourceTypes": 1, "AvailableCursorModes": 5}, {
     "SelectSources": ("o a{sv}", "o"), "OpenPipeWireRemote": ("o a{sv}", "h")})

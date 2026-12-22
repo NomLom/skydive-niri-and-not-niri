@@ -1,5 +1,5 @@
 #include "controls.hpp"
-#include "tasks.hpp"
+#include "command_kind.hpp"
 #include <sstream>
 #include <format>
 using namespace std::chrono_literals;
@@ -16,15 +16,13 @@ void Frames::sent(int epoch, int64_t ntp, double acquired, int64_t end, double a
     recent.pop_front();
   recent.push_back({ntp, end, at, acquired});
 }
-std::optional<double> Frames::match(const Json &stamp, double now) const {
+std::optional<double> Frames::match(FrameRef stamp, double now) const {
   if (recent.empty() || now - recent.back().at > 5000)
     return {};
-  if (stamp.is_null())
+  if (!stamp)
     return retired ? std::nullopt : std::optional(recent.back().acquired);
-  if (!stamp.is_number())
-    return {};
-  auto n = number(stamp);
-  if (n <= retired || n != trunc(n) || n > 9007199254740991.)
+  double n = *stamp;
+  if (n <= retired || n > 9007199254740991.)
     return {};
   double distance = 51;
   std::optional<double> at;
@@ -45,7 +43,7 @@ int CommandExecutor::category(string_view t) const {
     return KEYBOARD;
   return one(t, {"move", "scroll"}) ? MOTION : -1;
 }
-bool CommandExecutor::allows(string_view type, const Json &stamp) const {
+bool CommandExecutor::allows(string_view type, FrameRef stamp) const {
   int k = category(type);
   if (k < 0)
     return true;
@@ -139,6 +137,14 @@ static std::vector<InputAction> typing(const DesktopState &app, string text) {
   }
   return out;
 }
+void DrawingState::commit(Rendering &rendered) {
+  drawings = std::move(rendered.next);
+  // A commit replaces the entire visible scene, even when a different
+  // command still has an unfinished draft.
+  visiblePreview.reset();
+  if (rendered.clear)
+    clearPreview();
+}
 void DrawingState::clearPreview() {
   if (previewId.empty())
     return;
@@ -195,7 +201,7 @@ CommandPayload CommandExecutor::decode(string type, const Object &c, TimePoint r
                                        TimePoint now) const {
   if (one(type, {"release", "up", "mouse_up", "stop", "finish", "hangup"}))
     return Release{};
-  if (targetsTask(type))
+  if (targetsTask(commandKind(type)))
     return Release{};
   if (type == "confirm.cancel")
     return CancelReview{};
@@ -284,7 +290,7 @@ CommandPayload CommandExecutor::decode(string type, const Object &c, TimePoint r
   return InputAction{action};
 }
 
-void CommandExecutor::send(const InputAction &action, const Json &stamp) {
+void CommandExecutor::send(const InputAction &action, FrameRef stamp) {
   auto ref = frames.match(stamp);
   check(ref && desktop.perform(action, *ref), "Input interrupted or unsupported");
 }
@@ -297,15 +303,17 @@ void CommandExecutor::render(Rendering &r, TimePoint now) {
   r.due = now + 33ms;
 }
 
-Progress CommandExecutor::start(string type, const Object &cmd, const Json &stamp, TimePoint received,
+Progress CommandExecutor::start(string type, const Object &cmd, FrameRef stamp, TimePoint received,
                                 TimePoint now) {
   auto payload = decode(type, cmd, received, now);
   return std::visit(
       [&](auto &item) -> Progress {
         using T = std::decay_t<decltype(item)>;
-        if constexpr (std::is_same_v<T, Release>)
+        if constexpr (std::is_same_v<T, Release>) {
           release();
-        else if constexpr (std::is_same_v<T, Angle>)
+          if (desktop.inputPending())
+            return Execution{Sending{}};
+        } else if constexpr (std::is_same_v<T, Angle>)
           ui.angle(item.degrees);
         else if constexpr (std::is_same_v<T, Sleeping>) {
           if (now < item.until)
@@ -317,15 +325,15 @@ Progress CommandExecutor::start(string type, const Object &cmd, const Json &stam
           return Execution{Reviewing{item.point, now + Milliseconds{item.ms + 1000},
                                      ui.confirm(x, y, item.ms, item.label)}};
         } else if constexpr (std::is_same_v<T, DrawingCommand>) {
-          auto next = drawingState.drawings;
-          auto output = next.edit(item.type, item.fields);
           if (item.type == "canvas.list")
-            return Success{output};
+            return Succeeded{drawingState.drawings.canvases()};
+          auto next = drawingState.drawings;
+          next.edit(item.type, item.fields);
           auto speed = item.type == "ink" && !get(item.fields, "speed").is_null() &&
                                get(item.fields, "tool") != "selection"
                            ? number(item.fields.at("speed"), 1, 10000)
                            : 0;
-          Rendering r{std::move(next), output, item.type == "annotations.clear", speed, now, now};
+          Rendering r{std::move(next), item.type == "annotations.clear", speed, now, now};
           render(r, now);
           return Execution{std::move(r)};
         } else if constexpr (std::is_same_v<T, InputAction>) {
@@ -335,53 +343,64 @@ Progress CommandExecutor::start(string type, const Object &cmd, const Json &stam
           send(item, stamp);
           if (pointer)
             cursor = pointer->to;
+          if (desktop.inputPending())
+            return Execution{Sending{}};
         }
-        return Success{};
+        return Succeeded{};
       },
       payload);
 }
 
-CommandExecutor::AdvanceResult CommandExecutor::advance(Execution &execution, const Json &stamp,
-                                                        TimePoint now) {
+ExecutionResult CommandExecutor::advance(Execution &execution, FrameRef stamp, TimePoint now) try {
   return std::visit(
-      [&](auto &item) -> AdvanceResult {
+      [&](auto &item) -> ExecutionResult {
         using T = std::decay_t<decltype(item)>;
-        if constexpr (std::is_same_v<T, Sleeping>) {
+        if constexpr (std::is_same_v<T, Sending>) {
+          if (!desktop.advanceInput())
+            return Failed{Reason::ExecutionFailed};
+          if (desktop.inputPending())
+            return InProgress{};
+        } else if constexpr (std::is_same_v<T, Sleeping>) {
           if (now < item.until)
-            return {};
+            return InProgress{};
         } else if constexpr (std::is_same_v<T, Typing>) {
-          send(item.actions.at(item.next++), stamp);
+          if (!desktop.advanceInput())
+            return Failed{Reason::ExecutionFailed};
+          if (desktop.inputPending())
+            return InProgress{};
           if (item.next < item.actions.size())
-            return {};
+            send(item.actions.at(item.next++), stamp);
+          if (item.next < item.actions.size() || desktop.inputPending())
+            return InProgress{};
         } else if constexpr (std::is_same_v<T, Reviewing>) {
           if (item.response.wait_for(0s) != std::future_status::ready) {
             check(now < item.deadline, "Review timeout");
-            return {};
+            return InProgress{};
           }
           auto outcome = item.response.get();
           if (outcome == "cancelled")
-            return std::unexpected(ReviewCancelled{});
+            return Interrupted{Reason::ReviewCancelled};
           cursor = item.point;
-          return Success{Object{{"review", outcome}}};
+          return Succeeded{ReviewOutcome{std::move(outcome)}};
         } else if constexpr (std::is_same_v<T, Rendering>) {
           if (item.frame) {
             if (!item.frame->ready(now))
-              return {};
+              return InProgress{};
             item.frame.reset();
             if (item.finalFrame) {
-              drawingState.drawings = std::move(item.next);
-              if (item.clear)
-                drawingState.clearPreview();
-              return Success{std::move(item.output)};
+              drawingState.commit(item);
+              return Succeeded{};
             }
           }
           if (now >= item.due)
             render(item, now);
-          return {};
+          return InProgress{};
         }
-        return Success{};
+        return Succeeded{};
       },
       execution);
+} catch (const std::exception &) {
+  return Failed{Reason::ExecutionFailed};
 }
 std::optional<Render> CommandExecutor::rollback(Execution &execution, TimePoint now) {
   if (std::holds_alternative<Reviewing>(execution))

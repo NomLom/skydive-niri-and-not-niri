@@ -51,6 +51,19 @@ inline string uuid() {
   g_autofree auto p = g_uuid_string_random();
   return p;
 }
+// Protocol limits count escaped UTF-8 bytes. Measure in bounded chunks
+// without allocating or retaining a serialized copy of the scene or snapshot.
+inline size_t wireBytes(const auto &value, size_t limit = SIZE_MAX) {
+  js::serializer writer;
+  writer.reset(&value);
+  char scratch[4096];
+  size_t size = 0;
+  while (!writer.done()) {
+    size += writer.read(scratch).size();
+    check(size <= limit, "Message exceeds byte limit");
+  }
+  return size;
+}
 inline string encode(const Json &j, size_t limit = 65536) {
   auto s = js::serialize(j);
   check(s.size() <= limit, "Message exceeds byte limit");

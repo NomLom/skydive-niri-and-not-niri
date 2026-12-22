@@ -50,7 +50,7 @@ bool TaskStore::reject(string sub) {
   selection = std::make_shared<Selection>();
   return true;
 }
-Json TaskStore::local(const Snapshot &b, string_view type, std::optional<TaskId> target) const {
+Json TaskStore::local(const Snapshot &b, CommandKind type, std::optional<TaskId> target) const {
   if (!targetsTask(type))
     return selected(*b.selection, *b.tasks).local;
   if (!target)
@@ -58,21 +58,21 @@ Json TaskStore::local(const Snapshot &b, string_view type, std::optional<TaskId>
   auto it = b.tasks->find(*target);
   return it == b.tasks->end() ? nil : db.local(get(it->second.row, "submission_id"));
 }
-bool TaskStore::complete(const Snapshot &b, string_view type, std::optional<TaskId> target, Json local) {
+bool TaskStore::complete(const Snapshot &b, CommandKind type, std::optional<TaskId> target, Json local) {
   auto sel = selected(*b.selection, *b.tasks);
   bool targeted = targetsTask(type);
   if (targeted && !target)
     return false;
   auto it = target ? b.tasks->find(*target) : b.tasks->end();
-  if (type == "task.activate") {
+  if (type == CommandKind::ActivateTask) {
     if (it == b.tasks->end())
       return false;
     db.query("UPDATE tasks SET state='active',activated=?,deactivated=NULL WHERE id=?",
              {g_get_real_time() / 1e6, local});
     *b.selection = {local, it->second};
-  } else if (targeted || one(type, {"finish", "stop"})) {
+  } else if (targeted || type == CommandKind::Finish) {
     db.query("UPDATE tasks SET state=?,deactivated=? WHERE id=?",
-             {type == "task.dismiss" ? "dismissed" : "done", g_get_real_time() / 1e6, local});
+             {type == CommandKind::DismissTask ? "dismissed" : "done", g_get_real_time() / 1e6, local});
     if (targeted && (!sel.task || target != TaskId::parse(sel.task->row.at("id"))) &&
         (local.is_null() || sel.local != local))
       return false;

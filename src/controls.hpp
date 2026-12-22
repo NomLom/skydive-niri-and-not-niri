@@ -36,6 +36,7 @@ private:
   string gnomeReply(string prefix, int timeout, const Pump &);
   template <class T> T await(std::future<T> result, int timeout, const Pump &pump);
 };
+using FrameRef = std::optional<int64_t>;
 struct Frames {
   struct Stamp {
     int64_t capture, sent;
@@ -46,7 +47,7 @@ struct Frames {
   int generation{};
   void invalidate();
   void sent(int epoch, int64_t ntp, double acquired, int64_t end = ntp_ms(), double at = now_ms());
-  std::optional<double> match(const Json &stamp, double now = now_ms()) const;
+  std::optional<double> match(FrameRef stamp, double now = now_ms()) const;
 };
 
 string confirmation(string);
@@ -68,7 +69,21 @@ struct Confirm {
   int ms;
   string label;
 };
-struct ReviewCancelled {};
+enum class Reason { Stale, SafetyBlocked, ReviewCancelled, Cancelled, ExecutionFailed, TooManyCanvases };
+struct ReviewOutcome {
+  string decision;
+};
+struct Succeeded {
+  std::variant<std::monostate, ReviewOutcome, CanvasList> output;
+};
+struct Failed {
+  Reason reason;
+};
+struct Interrupted {
+  Reason reason;
+};
+struct InProgress {};
+using ExecutionResult = std::variant<InProgress, Succeeded, Failed, Interrupted>;
 struct Reviewing {
   Position point;
   TimePoint deadline;
@@ -81,7 +96,6 @@ struct Render {
 };
 struct Rendering {
   Drawings next;
-  Json output;
   bool clear;
   double speed;
   TimePoint began, due;
@@ -100,11 +114,9 @@ struct DrawingCommand {
 };
 using CommandPayload =
     std::variant<Sleeping, Typing, Confirm, Angle, Release, CancelReview, DrawingCommand, InputAction>;
-using Execution = std::variant<Sleeping, Typing, Reviewing, Rendering>;
-struct Success {
-  Json output;
-};
-using Progress = std::variant<Success, Execution>;
+struct Sending {};
+using Execution = std::variant<Sleeping, Typing, Reviewing, Rendering, Sending>;
+using Progress = std::variant<Succeeded, Execution>;
 
 struct DrawingState {
   Drawings drawings;
@@ -112,6 +124,7 @@ struct DrawingState {
   Object draft;
   std::optional<Object> visiblePreview;
   Object visibleScene() const { return visiblePreview ? *visiblePreview : drawings.scene(); }
+  void commit(Rendering &rendered);
   void clearPreview();
   std::optional<Render> discard(Overlay &, TimePoint);
   std::optional<Render> preview(string id, const Object &, Overlay &, TimePoint);
@@ -121,7 +134,7 @@ class CommandExecutor {
   Desktop &desktop;
   const DesktopState &app;
   std::optional<Position> cursor;
-  void send(const InputAction &, const Json &stamp);
+  void send(const InputAction &, FrameRef stamp);
   CommandPayload decode(string type, const Object &, TimePoint received, TimePoint now) const;
   void render(Rendering &, TimePoint);
 
@@ -133,16 +146,19 @@ public:
   Frames frames;
   DrawingState drawingState;
   Array modifiers() const;
-  bool allows(string_view type, const Json &stamp) const;
+  bool allows(string_view type, FrameRef stamp) const;
   int category(string_view type) const;
   bool cursorMonitor() const { return app.activity == ActivityBackend::Cursor; }
   void invalidate() {
     frames.invalidate();
     cursor.reset();
   }
+  bool inputPending() const { return desktop.inputPending(); }
   void release() { desktop.release(); }
-  Progress start(string type, const Object &cmd, const Json &stamp, TimePoint received, TimePoint now);
-  using AdvanceResult = std::expected<std::optional<Success>, ReviewCancelled>;
-  AdvanceResult advance(Execution &, const Json &stamp, TimePoint now);
+
+private:
+  friend class Command;
+  Progress start(string type, const Object &cmd, FrameRef stamp, TimePoint received, TimePoint now);
+  ExecutionResult advance(Execution &, FrameRef stamp, TimePoint now);
   std::optional<Render> rollback(Execution &, TimePoint now);
 };

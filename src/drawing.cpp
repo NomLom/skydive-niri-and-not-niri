@@ -132,7 +132,7 @@ void Drawings::ink(const Object &c, Json target, Json id) {
   string tool = field(c, "tool", get(c, "text").is_null() ? "pen" : "text1"),
          g = field(c, "gesture", "stroke");
   auto here = [&](const Json &s) { return get(s, "canvas") == target; };
-  auto cursor = js::serialize(Array{target, tool});
+  auto cursor = std::pair{str(target), tool};
   Json prev = cursors[cursor];
   auto &a = get(c, "points");
   auto &at = get(c, "at");
@@ -295,20 +295,20 @@ Object Drawings::scene() const {
     marks.emplace_back(s);
   }
   check(marks.size() <= 1024);
-  encode(data, 1 << 20);
+  wireBytes(data, 1 << 20);
   return data;
 }
-Json Drawings::edit(string t, const Object &c) {
-  if (t == "canvas.list") {
-    if (panels.size() + closed.size() > 32)
-      throw TooManyCanvases();
-    Array out;
-    for (auto &p : panels)
-      out.emplace_back(Object{{"canvas_id", p.at("id")}, {"status", "open"}});
-    for (auto &k : closed)
-      out.emplace_back(Object{{"canvas_id", k}, {"status", "closed"}});
-    return Object{{"canvases", out}};
-  }
+CanvasList Drawings::canvases() const {
+  if (panels.size() + closed.size() > 32)
+    throw TooManyCanvases();
+  CanvasList out;
+  for (auto &p : panels)
+    out.push_back({field(p, "id"), true});
+  for (auto &k : closed)
+    out.push_back({k, false});
+  return out;
+}
+void Drawings::edit(string t, const Object &c) {
   auto name = [](const Json &n) {
     return n.is_null()     ? Json()
            : n.is_number() ? Json(std::to_string(integer(n, -9007199254740991LL)))
@@ -326,7 +326,7 @@ Json Drawings::edit(string t, const Object &c) {
     polygon.clear();
     cursors.clear();
     bg = nullptr;
-    return nullptr;
+    return;
   }
   auto panel = [&](auto &p) { return get(p, "id") == target; };
   if (t == "canvas") {
@@ -348,7 +348,7 @@ Json Drawings::edit(string t, const Object &c) {
                                {"y", y(a)},
                                {"width", x(size)},
                                {"height", y(size)}});
-    return nullptr;
+    return;
   }
   auto it = std::ranges::find_if(panels, panel);
   check(target.is_null() || it != panels.end());
@@ -368,7 +368,7 @@ Json Drawings::edit(string t, const Object &c) {
       check(number(s.at("radius")) <= std::max(width, height));
     shapes.emplace_back(s);
   }
-  return nullptr;
+  return;
 }
 std::optional<Object> Drawings::animationFrame(const Drawings &old, double speed, double elapsed) const {
   size_t i = shapes.size();

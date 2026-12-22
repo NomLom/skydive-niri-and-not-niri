@@ -26,8 +26,8 @@ void verify(const Object &s, string id, const Json &history, int64_t revision) {
 }
 string offerBody(Object session, string sdp) {
   if (session.contains("state_snapshot"))
-    encode(session.at("state_snapshot"), 7 << 20);
-  encode(session, 8 << 20);
+    wireBytes(session.at("state_snapshot"), 7 << 20);
+  wireBytes(session, 8 << 20);
   return encode(
       Object{{"session", session}, {"transport", Object{{"type", "webrtc"}, {"dcid", 0}, {"sdp", sdp}}}},
       10 << 20);
@@ -151,7 +151,8 @@ void Protocol::receive(const Object &m, TimePoint now) {
     inputs.erase(it);
     if (user) {
       accepted.insert(sub);
-      invalidate();
+      scheduler.invalidate(true);
+      requestFrame();
       sync.touch();
     }
     db.log(id, t,
@@ -179,35 +180,80 @@ void Protocol::receive(const Object &m, TimePoint now) {
     std::cout << field(m, "text") << '\n';
 }
 
+static string_view code(Reason reason) {
+  switch (reason) {
+  case Reason::Stale:
+    return "stale_context";
+  case Reason::SafetyBlocked:
+    return "safety_blocked";
+  case Reason::ReviewCancelled:
+    return "review_cancelled";
+  case Reason::Cancelled:
+    return "cancelled";
+  case Reason::ExecutionFailed:
+    return "execution_failed";
+  case Reason::TooManyCanvases:
+    return "too_many_canvases";
+  }
+  std::unreachable();
+}
+
+static Object wireResult(const CommandResult &result, TimePoint completed) {
+  return std::visit(
+      [&](const auto &value) -> Object {
+        using T = std::decay_t<decltype(value)>;
+        if constexpr (std::is_same_v<T, Succeeded>) {
+          Object msg{{"status", "succeeded"}, {"timestamp", completed.time_since_epoch().count() / 1000}};
+          if (auto review = std::get_if<ReviewOutcome>(&value.output))
+            msg["output"] = Object{{"review", review->decision}};
+          if (auto list = std::get_if<CanvasList>(&value.output)) {
+            Array out;
+            for (auto &canvas : *list)
+              out.emplace_back(
+                  Object{{"canvas_id", canvas.id}, {"status", canvas.open ? "open" : "closed"}});
+            msg["output"] = Object{{"canvases", std::move(out)}};
+          }
+          return msg;
+        } else if constexpr (std::is_same_v<T, Cancelled>)
+          throw std::logic_error("Withdrawn command has no wire result");
+        else
+          return {{"status", std::is_same_v<T, Failed>    ? "failed"
+                             : std::is_same_v<T, Skipped> ? "skipped"
+                                                          : "interrupted"},
+                  {"code", code(value.reason)}};
+      },
+      result);
+}
+
 void Protocol::report(CommandScheduler::Report w) {
-  auto &cmd = w.command;
-  auto &result = w.result;
-  auto local = tasks.local(w.snapshot, w.type, w.target);
-  result["command_id"] = w.id;
-  db.log(id, "command", cmd, local);
+  auto &outcome = w.completion.result;
+  auto success = std::get_if<Succeeded>(&outcome);
+  auto local = tasks.local(w.snapshot, w.kind, w.completion.target);
+  auto result = wireResult(outcome, w.completed);
+  result["command_id"] = w.id.value;
+  db.log(id, "command", w.completion.original, local);
   db.log(id, "command_result", result, local);
-  if (get(result, "status") == "failed")
-    transmit(message("client.error", {{"command_id", w.id},
+  if (std::holds_alternative<Failed>(outcome))
+    transmit(message("client.error", {{"command_id", w.id.value},
                                       {"code", "command_failed"},
                                       {"message", "Command did not complete"},
                                       {"observed_at_ntp_ms", ntp_ms()}}));
   auto m = message("computer.command.results",
                    {{"results", Array{result}}, {"held_modifiers", control.modifiers()}});
   transmit(m);
-  bool review = w.type == "confirm", success = get(result, "status") == "succeeded";
-  if (review || !success || result.contains("output"))
+  bool review = w.kind == CommandKind::Confirm;
+  if (review || !success || !std::holds_alternative<std::monostate>(success->output))
     inputs[field(m, "event_id")] = {review ? "reviewResult" : "commandResult", w.turn};
   if (!success)
     return;
-  if (w.type == "hangup") {
+  if (w.kind == CommandKind::Hangup) {
     stop();
     return;
   }
   sync.touch();
-
-  if (tasks.complete(w.snapshot, w.type, w.target, local))
+  if (tasks.complete(w.snapshot, w.kind, w.completion.target, local))
     turnPhase = TurnPhase::Completed;
-  if (one(w.type, {"task.activate", "task.dismiss", "task.finish", "stop", "finish"}))
+  if (targetsTask(w.kind) || w.kind == CommandKind::Finish)
     title();
 }
 void Protocol::dispatch(TimePoint now) {

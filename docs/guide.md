@@ -83,11 +83,12 @@ default microphone or `--mic-target NAME` for a specific PipeWire source.
 `--repl` enables [terminal commands](../README.md#repl-commands). The first
 prompt or `/mic` opens the overlay and connects. Either microphone flag starts
 the connection immediately. After `/disconnect` or `/new`, the REPL waits for
-another prompt or `/mic`. These commands and `exit` interrupt a running command,
+another prompt or `/mic`. `/disconnect`, `/new` and `exit` interrupt a running command,
 including a sleep, a review or a long sequence of keystrokes.
 
 Text prompts must contain 1–8,192 UTF-8 bytes. The overlay and REPL report
-invalid input and keep the session open.
+invalid input and keep the session open. Passing an explicit empty prompt such
+as `skydive-linux ""` fails validation before connecting.
 
 Passing a prompt without `--repl` runs a single turn. The client exits after
 the reply or after `--timeout` seconds (default 25). This timeout only applies

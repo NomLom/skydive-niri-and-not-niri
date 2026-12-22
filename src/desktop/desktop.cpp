@@ -1,14 +1,14 @@
 #include "backends.hpp"
 static_assert(std::atomic_bool::is_always_lock_free);
 std::atomic_bool interrupted{};
-void Desktop::Backends::revoke_access(const char *reason) {
+void DesktopContext::revoke_access(const char *reason) {
   auto &app = state;
   if (app.quit)
     return;
   app.quit = true;
   desktop.events.push_back({"revoked", now_ms(), false, reason});
 }
-void Desktop::Backends::availability() {
+void DesktopContext::availability() {
   auto &app = state;
   bool paused = app.monitor_lost || app.input_lost;
   if (!app.open || paused == app.paused)
@@ -134,26 +134,53 @@ Options select_backends(const Capabilities &caps, const Options &forced) {
   check(best >= 0, "Incompatible backends");
   return selected;
 }
+Desktop::Backends::Backends(Desktop &desktop)
+    : context{desktop, desktop.state_}, wayland(makeWayland(context)), x11(makeX11(context.state)),
+      pipewire(context), portal(makePortal(context, pipewire, wayland.map)),
+      kms(makeDrm(context.state, wayland.map)), uinput(makeUInput(context.state)), monitor(context),
+      input(context, pipewire) {
+}
+CaptureSource &Desktop::Backends::source() {
+  switch (context.state.capture) {
+  case CaptureBackend::X11:
+    return *x11;
+  case CaptureBackend::Drm:
+    return *kms;
+  case CaptureBackend::ExtImageCopy:
+  case CaptureBackend::WlrScreencopy:
+    return *wayland.display;
+  case CaptureBackend::PipeWire:
+    return *portal;
+  }
+  std::unreachable();
+}
+InputDevice &Desktop::Backends::device() {
+  switch (context.state.input) {
+  case InputBackend::MultiSeat:
+    return *wayland.display;
+  case InputBackend::XTest:
+    return *x11;
+  case InputBackend::UInput:
+    return *uinput;
+  case InputBackend::Notify:
+  case InputBackend::LibEi:
+    if (context.state.capture != CaptureBackend::PipeWire)
+      throw BackendError("Portal input requires PipeWire");
+    return *portal;
+  }
+  std::unreachable();
+}
 Desktop::Desktop(bool probe) : backends(std::make_unique<Backends>(*this)) {
-  auto &b = *backends;
-  b.wayland = b.makeWayland();
-  b.x11 = b.makeXDisplay();
-  b.kms = b.makeDrm();
-  b.portal = b.makePortal();
-  b.pipewire = b.makePipeWire();
-  b.monitor = b.makeMonitor();
-  b.input = b.makeInput();
-  b.capture = b.makeCapture();
   if (!probe)
     return;
   offer(&caps, "activity", "none");
   if (getenv("WAYLAND_DISPLAY")) {
-    backends->wayland->probe_wayland(&caps);
-    backends->portal->probe_portal(&caps);
+    backends->wayland.display->probe(&caps);
+    backends->portal->probe(&caps);
   }
-  backends->x11->probe_x(&caps);
-  backends->monitor->probe_devices(&caps);
-  backends->kms->probe_drm(&caps);
+  backends->x11->probe(&caps);
+  backends->monitor.probe(&caps);
+  backends->kms->probe(&caps);
 }
 void Desktop::open(const Options &selection, const Options &forced) {
   auto &app = state_;
@@ -165,10 +192,14 @@ void Desktop::open(const Options &selection, const Options &forced) {
   app.auto_activity = !forced.contains("activity");
   if ((app.capture == CaptureBackend::Drm || app.input == InputBackend::UInput ||
        app.activity == ActivityBackend::Evdev) &&
-      !backends->monitor->local_active())
+      !backends->monitor.active())
     throw std::runtime_error("Direct access requires the active unlocked local session");
-  if (!backends->capture->capture_open() || !backends->input->input_open() ||
-      !backends->monitor->monitor_open() || app.quit)
+  auto &source = backends->source();
+  if (!source.openCapture())
+    throw BackendError("Capture initialization failed");
+  backends->encoder.emplace(backends->context, source);
+  backends->input.open(backends->device());
+  if (!backends->monitor.open() || app.quit)
     throw BackendError("Desktop initialization failed");
   app.open = true;
   for (int i = KEYBOARD; i <= CLICK; i++)
@@ -179,29 +210,36 @@ void Desktop::tick() {
   auto &app = state_;
   if (!app.open || app.quit)
     return;
-  backends->monitor->monitor_check();
-  backends->portal->portal_check();
-  backends->wayland->wl_check();
-  backends->pipewire->cursor_update();
-  backends->availability();
+  backends->monitor.poll();
+  backends->portal->poll();
+  backends->wayland.display->poll();
+  backends->pipewire.poll();
+  backends->context.availability();
 }
 Desktop::~Desktop() {
   release();
 }
+bool Desktop::inputPending() const {
+  return backends->input.pending();
+}
+bool Desktop::advanceInput() {
+  return backends->input.advance();
+}
 void Desktop::release() {
-  backends->input->release_all();
+  backends->input.release();
 }
 bool Desktop::buttonHeld() const {
-  return backends->input->button_held();
+  return backends->input.buttonHeld();
 }
 bool Desktop::perform(const InputAction &action, double at) {
-  return backends->input->perform(action, at);
+  return backends->input.perform(action, at);
 }
 void Desktop::stopCapture() {
-  backends->captureStop.request_stop();
+  backends->context.captureStop.request_stop();
 }
 Frame Desktop::capture() {
-  return backends->capture->capture();
+  check(backends->encoder.has_value());
+  return backends->encoder->capture();
 }
 bool Desktop::permits(int kind, double at) const {
   const auto &app = state_;

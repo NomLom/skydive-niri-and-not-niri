@@ -7,10 +7,9 @@
 #include <X11/extensions/shape.h>
 #include <sys/shm.h>
 
-struct Desktop::Backends::XDisplayImpl final : XDisplay {
-  Backends &owner;
+struct XDisplayImpl final : DisplayBackend {
   DesktopState &app;
-  explicit XDisplayImpl(Backends &owner) : owner(owner), app(owner.state) {}
+  explicit XDisplayImpl(DesktopState &state) : app(state) {}
   Display *display{}, *video{};
   XImage *shared{};
   XShmSegmentInfo segment{};
@@ -20,7 +19,7 @@ struct Desktop::Backends::XDisplayImpl final : XDisplay {
     return !getenv("WAYLAND_DISPLAY") && g_strcmp0(getenv("XDG_SESSION_TYPE"), "wayland") != 0 &&
            !XQueryExtension(display, "XWAYLAND", &opcode, &event, &error);
   }
-  void probe_x(Capabilities *caps) override {
+  void probe(Capabilities *caps) override {
     if (!getenv("DISPLAY"))
       return;
     display = XOpenDisplay(nullptr);
@@ -98,7 +97,7 @@ struct Desktop::Backends::XDisplayImpl final : XDisplay {
     XDestroyImage(shared);
     shared = NULL;
   }
-  bool x_open_capture(void) override {
+  bool openCapture(void) override {
     x11::ErrorTrap inputTrap(display);
     if (!display || !native())
       throw UnsupportedBackend("capture", "Not a native X11 server");
@@ -129,7 +128,7 @@ struct Desktop::Backends::XDisplayImpl final : XDisplay {
       drop_shm();
     return true;
   }
-  bool x_grab(Image *im) override {
+  bool grab(Image *im) override {
     x11::ErrorTrap trap(video);
     if (!geometry(video, false))
       return false;
@@ -153,7 +152,7 @@ struct Desktop::Backends::XDisplayImpl final : XDisplay {
       XDestroyImage(x);
     return im->pixels != NULL;
   }
-  bool x_open_input(void) override {
+  bool openInput(void) override {
     x11::ErrorTrap trap(display);
     if (!display || !native() ||
         (app.capture != CaptureBackend::X11 &&
@@ -161,7 +160,7 @@ struct Desktop::Backends::XDisplayImpl final : XDisplay {
       throw UnsupportedBackend("input", "XTEST cannot map the captured display");
     return true;
   }
-  bool x_input(int type, int code, int a, int b) override {
+  bool send(int type, int code, int a, int b) override {
     x11::ErrorTrap trap(display);
     if (app.capture == CaptureBackend::X11 && (type == MOVE || type == SCROLL || a) &&
         !geometry(display, false))
@@ -196,6 +195,6 @@ struct Desktop::Backends::XDisplayImpl final : XDisplay {
       XCloseDisplay(display);
   }
 };
-std::unique_ptr<Desktop::Backends::XDisplay> Desktop::Backends::makeXDisplay() {
-  return std::make_unique<XDisplayImpl>(*this);
+std::unique_ptr<DisplayBackend> makeX11(DesktopState &state) {
+  return std::make_unique<XDisplayImpl>(state);
 }

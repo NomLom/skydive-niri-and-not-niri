@@ -113,6 +113,8 @@ struct Desktop {
   void activity(int kind, double at, bool held);
   bool permits(int kind, double acquired) const;
   virtual bool perform(const InputAction &action, double acquired);
+  bool inputPending() const;
+  bool advanceInput();
   void release();
   bool buttonHeld() const;
   Frame capture();

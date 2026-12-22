@@ -7,13 +7,13 @@
 #include <sys/mman.h>
 #include <linux/dma-buf.h>
 
-struct Desktop::Backends::DrmImpl final : Drm {
-  Backends &owner;
+struct DrmSource final : CaptureSource {
   DesktopState &app;
-  explicit DrmImpl(Backends &owner) : owner(owner), app(owner.state) {}
+  const OutputMapper &mapOutput;
+  DrmSource(DesktopState &state, const OutputMapper &map) : app(state), mapOutput(map) {}
   FileDescriptor card;
   uint32_t crtc{};
-  void probe_drm(Capabilities *caps) override {
+  void probe(Capabilities *caps) override {
     for (int i = 0; i < 64; i++) {
       char path[64];
       snprintf(path, sizeof path, "/dev/dri/card%d", i);
@@ -104,7 +104,7 @@ struct Desktop::Backends::DrmImpl final : Drm {
     drmModeFreePlaneResources(planes);
     return ok ? fb : 0;
   }
-  bool kms_grab(Image *im) override {
+  bool grab(Image *im) override {
     im->at = now_ms();
     if (!scan(false))
       return false;
@@ -148,7 +148,7 @@ struct Desktop::Backends::DrmImpl final : Drm {
     drmModeFreeFB2(f);
     return im->pixels != NULL;
   }
-  bool kms_open(void) override {
+  bool openCapture(void) override {
     if (getenv("SDN_OUTPUT"))
       throw BackendError("DRM only supports one display without output selection");
     for (int i = 0; i < 64; i++) {
@@ -175,15 +175,15 @@ struct Desktop::Backends::DrmImpl final : Drm {
       throw BackendError("DRM requires one accessible active output");
     app.single = true;
     app.name = "crtc-" + std::to_string(crtc);
-    if (getenv("WAYLAND_DISPLAY") && (!owner.wayland->map_output(NULL) || !app.single))
+    if (getenv("WAYLAND_DISPLAY") && (!mapOutput(NULL) || !app.single))
       throw BackendError("Cannot map DRM output");
     Image im{};
-    if (!kms_grab(&im))
+    if (!grab(&im))
       throw BackendError("DRM requires a readable linear primary plane");
 
     return true;
   }
 };
-std::unique_ptr<Desktop::Backends::Drm> Desktop::Backends::makeDrm() {
-  return std::make_unique<DrmImpl>(*this);
+std::unique_ptr<CaptureSource> makeDrm(DesktopState &state, const OutputMapper &map) {
+  return std::make_unique<DrmSource>(state, map);
 }

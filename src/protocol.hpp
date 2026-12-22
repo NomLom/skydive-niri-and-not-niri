@@ -11,45 +11,46 @@ string offerBody(Object session, string sdp);
 class CommandScheduler {
   struct Batch {
     TaskStore::Snapshot snapshot;
-    string skip;
+    std::optional<Reason> failure;
   };
-  enum class Op { Preview, Execute, Cancel, Clear };
+  struct PreviewUpdate {
+    Object fields;
+    FrameRef stamp;
+    bool suppressed;
+  };
   struct Work {
-    CommandId id;
-    Object update;
     std::shared_ptr<Command> command;
     std::shared_ptr<Batch> batch;
-    TimePoint received;
-    bool stale;
-    Json stamp;
-    Op op;
+    std::optional<PreviewUpdate> preview;
   };
   CommandExecutor &control;
   SafetyGate safety;
-  BatchId batch;
-  int64_t serial{};
+  int64_t batch{}, serial{};
   std::map<CommandId, std::shared_ptr<Command>> pending;
   std::set<CommandId> terminal;
   std::deque<Work> queue;
   std::optional<Render> previewRender;
   bool cleanupPending{};
-  void interrupt(string why, int64_t from = 0, const Activity *activity = nullptr);
-  std::optional<CommandResult> advance(Work &, bool waiting, TimePoint now);
+  void interrupt(Reason reason, int64_t from = 0, const Activity *activity = nullptr);
+  bool processPreview(Work &, const DispatchContext &);
 
 public:
   explicit CommandScheduler(CommandExecutor &control) : control(control) {}
+  CommandScheduler(const CommandScheduler &) = delete;
+  CommandScheduler &operator=(const CommandScheduler &) = delete;
   void enqueue(const Object &, TurnId, bool, TaskStore::Snapshot, TimePoint);
   void clear(TimePoint);
-  void invalidate();
-  void activity(const Activity &e) { interrupt("stale_context", 0, &e); }
+  void invalidate(bool acknowledged = false);
+  void activity(const Activity &e) { interrupt(Reason::Stale, 0, &e); }
   void safetyStarted(string id) { safety.start(id); }
   void safetyFinished(string id, bool allowed) { safety.finish(id, allowed); }
   struct Report {
-    string id, type;
+    CommandId id;
+    CommandKind kind;
     TurnId turn;
-    std::optional<TaskId> target;
     TaskStore::Snapshot snapshot;
-    Object command, result;
+    CommandCompletion completion;
+    TimePoint completed;
   };
   std::optional<Report> step(bool waiting, TimePoint now);
   void stop();

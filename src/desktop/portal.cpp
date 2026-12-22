@@ -9,10 +9,21 @@
 #define SC "org.freedesktop.portal.ScreenCast"
 #define EMPTY g_variant_new_array(G_VARIANT_TYPE("{sv}"), NULL, 0)
 
-struct Desktop::Backends::PortalImpl final : Portal {
-  Backends &owner;
+struct PortalImpl final : DisplayBackend {
+  DesktopContext &owner;
   DesktopState &app;
-  explicit PortalImpl(Backends &owner) : owner(owner), app(owner.state) {}
+  PipeWire &pipewire;
+  const OutputMapper &mapOutput;
+  PortalImpl(DesktopContext &ctx, PipeWire &stream, const OutputMapper &map)
+      : owner(ctx), app(ctx.state), pipewire(stream), mapOutput(map) {}
+  bool openInput() override { return session || sender; }
+  bool grab(Image *image) override { return pipewire.grab(image); }
+  struct Replies {
+    unsigned outstanding{};
+    bool failed{};
+  };
+  std::shared_ptr<Replies> replies = std::make_shared<Replies>();
+  bool pending() const override { return replies->outstanding != 0; }
   XdpSession *xdp{};
   GDBusConnection *bus{};
   char *session{}, *mapping{};
@@ -33,7 +44,7 @@ struct Desktop::Backends::PortalImpl final : Portal {
     g_variant_get(r, "(v)", &value);
     return g_variant_is_of_type(value, G_VARIANT_TYPE_UINT32) ? g_variant_get_uint32(value) : 0;
   }
-  void probe_portal(Capabilities *caps) override {
+  void probe(Capabilities *caps) override {
     bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
     if (!bus)
       return;
@@ -132,7 +143,9 @@ struct Desktop::Backends::PortalImpl final : Portal {
 #endif
     ei_device_start_emulating(d, ++sequence);
   }
-  void portal_check(void) override {
+  void poll(void) override {
+    if (replies->failed)
+      owner.revoke_access("RemoteDesktop input failed");
     if (session && g_dbus_connection_is_closed(bus))
       owner.revoke_access("Portal disconnected");
     if (!sender)
@@ -198,7 +211,7 @@ struct Desktop::Backends::PortalImpl final : Portal {
     while (!complete() && now_ms() < until && !app.quit) {
       while (g_main_context_iteration(g_main_context_get_thread_default(), FALSE)) {
       }
-      portal_check();
+      poll();
       g_usleep(5000);
     }
     if (!complete() || app.quit)
@@ -206,7 +219,7 @@ struct Desktop::Backends::PortalImpl final : Portal {
     app.utf8 = text_device != NULL;
     return true;
   }
-  bool portal_open(void) override {
+  bool openCapture(void) override {
     bool remote = app.input == InputBackend::LibEi || app.input == InputBackend::Notify;
 
     if (!bus)
@@ -264,7 +277,7 @@ struct Desktop::Backends::PortalImpl final : Portal {
       app.x = INT_MIN;
     const char *name = NULL;
     g_variant_lookup(info, "connector", "&s", &name);
-    if (!size || !owner.wayland->map_output(name)) {
+    if (!size || !mapOutput(name)) {
       if (!size || !pos || app.overlay == OverlayBackend::Wayland || app.input == InputBackend::MultiSeat)
         throw BackendError("Cannot identify the selected Portal monitor");
       app.name = "portal-" + std::to_string(node);
@@ -278,9 +291,9 @@ struct Desktop::Backends::PortalImpl final : Portal {
     int fd = xdp_session_open_pipewire_remote(xdp);
     if (fd < 0)
       throw BackendError("Cannot open approved PipeWire stream");
-    return owner.pipewire->pw_open_capture(fd, node);
+    return pipewire.open(fd, node);
   }
-  bool portal_text(const char *s) override {
+  bool text(const char *s) override {
 #ifdef HAVE_EI_TEXT
     if (text_device && g_utf8_validate(s, -1, NULL) && g_utf8_strlen(s, -1) <= 16) {
       ei_device_text_utf8(text_device, s);
@@ -291,7 +304,7 @@ struct Desktop::Backends::PortalImpl final : Portal {
 #endif
     return false;
   }
-  bool portal_input(int type, int code, int a, int b) override {
+  bool send(int type, int code, int a, int b) override {
     if (sender) {
       struct ei_device *d = dev[type];
       if (!d)
@@ -319,11 +332,24 @@ struct Desktop::Backends::PortalImpl final : Portal {
       args = g_variant_new("(o@a{sv}dd)", session, EMPTY, a * 10., b * -10.);
     else
       args = g_variant_new("(o@a{sv}iu)", session, EMPTY, code, (guint32)a);
-    g_autoptr(GVariant) r = g_dbus_connection_call_sync(bus, DESKTOP, PATH, RD, methods[type], args, NULL,
-                                                        G_DBUS_CALL_FLAGS_NONE, 1000, NULL, NULL);
-    if (!r)
-      owner.revoke_access("RemoteDesktop input failed");
-    return r != NULL;
+    // Completion owns only the reply counter, never the session. Key-up
+    // cleanup is sent in order on this same connection, even during shutdown.
+    struct NotifyCall {
+      std::shared_ptr<Replies> replies;
+    };
+    ++replies->outstanding;
+    g_dbus_connection_call(
+        bus, DESKTOP, PATH, RD, methods[type], args, G_VARIANT_TYPE("()"), G_DBUS_CALL_FLAGS_NONE, 1000,
+        nullptr,
+        [](GObject *source, GAsyncResult *result, void *data) {
+          std::unique_ptr<NotifyCall> call(static_cast<NotifyCall *>(data));
+          g_autoptr(GVariant) reply =
+              g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), result, nullptr);
+          call->replies->failed |= !reply;
+          --call->replies->outstanding;
+        },
+        new NotifyCall{replies});
+    return true;
   }
   ~PortalImpl() override {
     if (sender) {
@@ -346,6 +372,6 @@ struct Desktop::Backends::PortalImpl final : Portal {
     g_clear_object(&bus);
   }
 };
-std::unique_ptr<Desktop::Backends::Portal> Desktop::Backends::makePortal() {
-  return std::make_unique<PortalImpl>(*this);
+std::unique_ptr<DisplayBackend> makePortal(DesktopContext &ctx, PipeWire &pw, const OutputMapper &map) {
+  return std::make_unique<PortalImpl>(ctx, pw, map);
 }

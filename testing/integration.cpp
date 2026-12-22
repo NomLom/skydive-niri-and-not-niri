@@ -1,7 +1,7 @@
-#include "controls.hpp"
+#include "command.hpp"
 #include "desktop/backends.hpp"
 struct DesktopTest {
-  static bool badKey(Desktop &d) { return d.backends->x11->x_input(KEY, -8, 1, 0); }
+  static bool badKey(Desktop &d) { return d.backends->device().send(KEY, -8, 1, 0); }
 };
 #include <fstream>
 #include <future>
@@ -32,9 +32,17 @@ template <class T> static T await(std::future<T> response) {
   return response.get();
 }
 static void actOn(CommandExecutor &controls, string type, Object fields) {
-  auto result = controls.start(type, fields, nil, monotonicNow(), monotonicNow());
-  if (auto state = std::get_if<Execution>(&result))
-    waitFor([&] { return controls.advance(*state, nil, monotonicNow()).value().has_value(); });
+  SafetyGate safety;
+  Command action({"integration"}, {}, controls, safety);
+  fields["type"] = "computer." + type;
+  action.ready(std::move(fields), 1, monotonicNow(), false);
+  waitFor([&] {
+    auto done = action.step({false, {}, monotonicNow()});
+    if (!done)
+      return false;
+    check(std::holds_alternative<Succeeded>(done->result), "Command failed: " + type);
+    return true;
+  });
 }
 static Frame frame(Desktop &d) {
   auto f = d.capture();
@@ -67,8 +75,25 @@ static void portal() {
     auto move = PointerAction{PointerAction::Move, Position{123, 234}};
     auto click = PointerAction{PointerAction::Click, Position{200, 150}};
     check(!d.perform(click, 0));
-    if (n == 2)
+    if (n == 2) {
+      // The mock defers the first key acknowledgment. Stopping while it is
+      // outstanding must release it and suppress the rest of the chord.
+      check(d.perform(KeyChord{{30, 31}}, at));
+      check(d.inputPending());
+      d.release();
+      waitFor([&] {
+        d.tick();
+        return !d.inputPending();
+      });
+      check(!app.quit);
       check(d.perform(click, at));
+      check(d.inputPending());
+      waitFor([&] {
+        d.tick();
+        check(d.advanceInput());
+        return !d.inputPending();
+      });
+    }
     check(d.perform(move, at));
     if (n == 3)
       check(d.perform(KeyChord{{30}}, at));
@@ -175,7 +200,7 @@ static void x11() {
     actOn(c, "hold", {{"key", "ctrl"}});
     check(c.modifiers() == Array{"ctrl"});
     d.activity(KEYBOARD, now_ms(), true);
-    check(c.modifiers().empty() && !c.allows("press", nil));
+    check(c.modifiers().empty() && !c.allows("press", {}));
     d.activity(KEYBOARD, now_ms() - 100, false);
     check(app.held[KEYBOARD], "Ignore out-of-order release");
     d.activity(KEYBOARD, now_ms(), false);

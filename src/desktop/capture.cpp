@@ -7,11 +7,12 @@ extern "C" {
 #include <fcntl.h>
 #include <math.h>
 
-struct Desktop::Backends::CaptureImpl final : Capture {
-  Backends &owner;
+struct VideoEncoder::Codec : NativeResource {
+  DesktopContext &owner;
   DesktopState &app;
-  explicit CaptureImpl(Backends &owner) : owner(owner), app(owner.state) {}
-  std::function<bool(Image *)> grab;
+  CaptureSource &source;
+  Codec(DesktopContext &ctx, CaptureSource &source) : owner(ctx), app(ctx.state), source(source) {}
+
   x264_t *encoder{};
   x264_picture_t pic{};
   struct SwsContext *scale{};
@@ -40,34 +41,16 @@ struct Desktop::Backends::CaptureImpl final : Capture {
     frame.ntp = ntp_ms() - llround(now_ms() - im->at);
     return true;
   }
-  Frame capture() override {
+  Frame capture() {
     Image im{};
     Frame frame{};
-    bool ok = !owner.captureStop.stop_requested() && grab(&im) && !owner.captureStop.stop_requested();
+    bool ok =
+        !owner.captureStop.stop_requested() && source.grab(&im) && !owner.captureStop.stop_requested();
     if (!ok || !encode(frame, &im))
       throw BackendError("No valid frame from selected output");
     return frame;
   }
-  bool capture_open(void) override {
-    if (app.capture == CaptureBackend::PipeWire) {
-      if (!owner.portal->portal_open())
-        return false;
-      grab = [this](Image *im) { return owner.pipewire->pw_grab(im); };
-    } else if (app.capture == CaptureBackend::X11) {
-      if (!owner.x11->x_open_capture())
-        return false;
-      grab = [this](Image *im) { return owner.x11->x_grab(im); };
-    } else if (app.capture == CaptureBackend::Drm) {
-      if (!owner.kms->kms_open())
-        return false;
-      grab = [this](Image *im) { return owner.kms->kms_grab(im); };
-    } else if (app.capture == CaptureBackend::ExtImageCopy ||
-               app.capture == CaptureBackend::WlrScreencopy) {
-      if (!owner.wayland->wl_open_capture())
-        return false;
-      grab = [this](Image *im) { return owner.wayland->wl_grab(im); };
-    } else
-      throw BackendError("Unknown capture backend");
+  void open() {
     if (app.w < 2 || app.h < 2 || app.w > 16384 || app.h > 16384)
       throw BackendError("Invalid display dimensions");
     double factor = MIN(1280. / app.w, 1280. / app.h);
@@ -89,9 +72,8 @@ struct Desktop::Backends::CaptureImpl final : Capture {
     encoder = x264_encoder_open(&p);
     if (!encoder || x264_picture_alloc(&pic, X264_CSP_I420, app.video_w, app.video_h) < 0)
       throw BackendError("Cannot initialize H.264");
-    return true;
   }
-  ~CaptureImpl() override {
+  ~Codec() {
     if (encoder) {
       x264_encoder_close(encoder);
       x264_picture_clean(&pic);
@@ -99,6 +81,11 @@ struct Desktop::Backends::CaptureImpl final : Capture {
     sws_freeContext(scale);
   }
 };
-std::unique_ptr<Desktop::Backends::Capture> Desktop::Backends::makeCapture() {
-  return std::make_unique<CaptureImpl>(*this);
+VideoEncoder::VideoEncoder(DesktopContext &ctx, CaptureSource &source)
+    : codec(std::make_unique<Codec>(ctx, source)) {
+  codec->open();
+}
+VideoEncoder::~VideoEncoder() = default;
+Frame VideoEncoder::capture() {
+  return codec->capture();
 }

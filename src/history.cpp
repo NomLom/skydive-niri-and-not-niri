@@ -204,13 +204,10 @@ History::Manifest History::attachments(const Object &data) {
     }
   return refs;
 }
-static size_t bytes(const Json &j) {
-  return js::serialize(j).size();
-}
 static void paginate(std::vector<Array> &pages, const Array &rows) {
   size_t size = 2;
   for (auto &r : rows) {
-    auto n = bytes(r);
+    auto n = wireBytes(r);
     if (size == 2 || size + 1 + n > pageLimit) {
       pages.emplace_back();
       size = 2;
@@ -247,7 +244,7 @@ static Object plan(const Object &snapshot, Object hist, int mode, std::vector<Ar
   Object base = snapshot;
   base["items"] = Array{};
   std::vector<Array> folders;
-  if (bytes(base) > budget) {
+  if (wireBytes(base) > budget) {
     std::map<int64_t, Array, std::greater<>> groups;
     remove_if(base.at("files").as_array(), [&](auto &f) {
       if (get(f, "owner_task_id").is_null())
@@ -258,7 +255,7 @@ static Object plan(const Object &snapshot, Object hist, int mode, std::vector<Ar
     size_t used = 2;
     Array meta;
     for (auto &[id, files] : groups) {
-      size_t n = bytes(files) - 2;
+      size_t n = wireBytes(files) - 2;
       if (n + 2 > limit)
         return checkpoint();
       meta.push_back(
@@ -272,7 +269,7 @@ static Object plan(const Object &snapshot, Object hist, int mode, std::vector<Ar
     }
     if (!meta.empty())
       base["deferred_files"] = meta;
-    if (mode == 0 && bytes(base) > budget) {
+    if (mode == 0 && wireBytes(base) > budget) {
       Array deferred, ids, subs;
       size_t visible = 0, wire = 0;
       remove_if(base.at("tasks").as_array(), [&](auto &t) {
@@ -288,7 +285,7 @@ static Object plan(const Object &snapshot, Object hist, int mode, std::vector<Ar
         if (!field(d, "submission_id").empty())
           subs.push_back(d.at("submission_id"));
         visible += get(d, "hidden") != true;
-        wire += bytes(d);
+        wire += wireBytes(d);
       }
       if (!ids.empty())
         base["deferred_tasks"] = Object{
@@ -296,12 +293,12 @@ static Object plan(const Object &snapshot, Object hist, int mode, std::vector<Ar
       paginate(pages, deferred);
     }
   }
-  size_t size = bytes(base);
+  size_t size = wireBytes(base);
   if (size > budget)
     return checkpoint();
   auto &inlineRows = base.at("items").as_array();
   for (auto &row : rows) {
-    size += bytes(row) + !inlineRows.empty();
+    size += wireBytes(row) + !inlineRows.empty();
     if (size > budget)
       break;
     inlineRows.push_back(row);
@@ -445,7 +442,7 @@ static void mergeRows(Array &rows, const Object &u, string collection, string si
     positions[key(rows[i].at("id"))] = i;
   for (auto &r : list(get(u, up))) {
     auto id = distinct(r.at("id"));
-    check(bytes(r) <= limit - 3);
+    check(wireBytes(r) <= limit - 3);
     if (positions.contains(id) && collection != "tasks") {
       auto &old = rows[positions[id]];
       requireRevision(!get(r, "revision").is_null() &&
@@ -572,7 +569,7 @@ Packet History::apply() {
       check(itemIds.contains(k) && ir.insert(k).second);
     }
   }
-  check(bytes(next) - bytes(items) + 2 <= budget);
+  check(wireBytes(next) - wireBytes(items) + 2 <= budget);
   auto cited = citations(next);
   std::map<string, int> position;
   int seq = 0;

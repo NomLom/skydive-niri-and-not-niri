@@ -4,6 +4,9 @@
 
 /* The desktop session supplies logical monitor geometry and the human wl_seat. */
 struct Layer {
+    Layer() = default;
+    Layer(const Layer &) = delete;
+    Layer &operator=(const Layer &) = delete;
     struct ext_background_effect_manager_v1 *effects{};
     struct ext_background_effect_surface_v1 *blur{};
     bool filtering{};

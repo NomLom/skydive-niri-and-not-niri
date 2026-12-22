@@ -21,7 +21,7 @@ typedef struct {
   struct wl_seat *obj;
   char name[100];
 } Seat;
-struct WaylandConnection {
+struct WaylandConnection : NativeResource {
   // Registry objects and long-lived proxies belong to this display connection.
   std::vector<wl_proxy *> proxies;
   template <class T> T *retain(T *object) {
@@ -48,10 +48,10 @@ struct WaylandConnection {
   int outputs, count;
   bool layer, compositor, invalid, ready;
 };
-struct Desktop::Backends::WaylandImpl final : Wayland {
-  Backends &owner;
+struct WaylandImpl final : DisplayBackend {
+  DesktopContext &owner;
   DesktopState &app;
-  explicit WaylandImpl(Backends &owner) : owner(owner), app(owner.state) {}
+  explicit WaylandImpl(DesktopContext &context) : owner(context), app(context.state) {}
   WaylandConnection control{}, video{};
   Output *target{};
   Seat *human{}, *agent{};
@@ -170,7 +170,7 @@ struct Desktop::Backends::WaylandImpl final : Wayland {
     c->ready = true;
     return true;
   }
-  void probe_wayland(Capabilities *caps) override {
+  void probe(Capabilities *caps) override {
     WaylandConnection *c = &control;
     if (!connect_display(c))
       return;
@@ -197,7 +197,7 @@ struct Desktop::Backends::WaylandImpl final : Wayland {
       offer(caps, "capture", "wlr-screencopy");
   }
   Output original{};
-  bool map_output(const char *name) override {
+  bool map_output(const char *name) {
     WaylandConnection *c = &control;
     if (!c->ready || c->invalid)
       return false;
@@ -244,7 +244,7 @@ struct Desktop::Backends::WaylandImpl final : Wayland {
   }
   // Temporary keymap on the dedicated keyboard only. Restore the normal mapping
   // in the same Wayland batch so subsequent shortcuts use the original modifiers.
-  bool wl_text(const char *s) override {
+  bool text(const char *s) override {
     if (!g_utf8_validate(s, -1, NULL) || g_utf8_strlen(s, -1) > 16)
       return false;
     static const int codes[] = {16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 30, 31, 32, 33, 34, 35};
@@ -284,7 +284,7 @@ struct Desktop::Backends::WaylandImpl final : Wayland {
     }
     return wl_display_flush(control.d) >= 0;
   }
-  bool wl_open_input(void) override {
+  bool openInput(void) override {
     if (!target || !agent || !human || agent->caps)
       throw UnsupportedBackend("input", "An empty independent Wayland seat is required");
     mouse = control.retain(zwlr_virtual_pointer_manager_v1_create_virtual_pointer_with_output(
@@ -316,7 +316,7 @@ struct Desktop::Backends::WaylandImpl final : Wayland {
     throw UnsupportedBackend("input",
                              "Compositor did not attach both virtual devices to the independent seat");
   }
-  bool wl_input(int type, int code, int a, int b) override {
+  bool send(int type, int code, int a, int b) override {
     uint32_t t = (uint32_t)(g_get_monotonic_time() / 1000);
     if (type == KEY) {
       zwp_virtual_keyboard_v1_key(kbd, t, code, a);
@@ -356,7 +356,7 @@ struct Desktop::Backends::WaylandImpl final : Wayland {
       }
       p.events |= POLLOUT;
     }
-    int result = poll(&p, 1, timeout);
+    int result = ::poll(&p, 1, timeout);
     bool failed = result < 0 ? errno != EINTR : (p.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0;
     if (failed || !(p.revents & POLLIN)) {
       wl_display_cancel_read(display);
@@ -364,7 +364,7 @@ struct Desktop::Backends::WaylandImpl final : Wayland {
     }
     return wl_display_read_events(display) >= 0 && wl_display_dispatch_pending(display) >= 0;
   }
-  void wl_check(void) override {
+  void poll(void) override {
     if (!control.ready)
       return;
     if (!dispatch_events(control.d, 0)) {
@@ -382,12 +382,15 @@ struct Desktop::Backends::WaylandImpl final : Wayland {
       xkb_state_unref(state);
   }
   struct Copy {
+    explicit Copy(WaylandImpl &backend) : backend(backend) {}
+    Copy(const Copy &) = delete;
+    Copy &operator=(const Copy &) = delete;
     WaylandImpl &backend;
-    struct wl_buffer *buffer;
-    uint32_t w, h, stride, format;
-    size_t size;
-    uint8_t *data;
-    bool done, ready, failed, invert, has_format;
+    struct wl_buffer *buffer{};
+    uint32_t w{}, h{}, stride{}, format{};
+    size_t size{};
+    uint8_t *data{};
+    bool done{}, ready{}, failed{}, invert{}, has_format{};
     ~Copy() {
       if (buffer)
         wl_buffer_destroy(buffer);
@@ -464,7 +467,7 @@ struct Desktop::Backends::WaylandImpl final : Wayland {
   }
   struct wl_output *output{};
   struct ext_image_capture_source_v1 *source{};
-  bool wl_grab(Image *im) override {
+  bool grab(Image *im) override {
     Copy c{*this};
     im->at = now_ms();
     if (source) {
@@ -500,7 +503,7 @@ struct Desktop::Backends::WaylandImpl final : Wayland {
     }
     return im->pixels != NULL;
   }
-  bool wl_open_capture(void) override {
+  bool openCapture(void) override {
     output = nullptr;
     source = nullptr;
     if (!map_output(getenv("SDN_OUTPUT")) || target->transform || !connect_display(&video) || !video.shm)
@@ -519,6 +522,8 @@ struct Desktop::Backends::WaylandImpl final : Wayland {
     return true;
   }
 };
-std::unique_ptr<Desktop::Backends::Wayland> Desktop::Backends::makeWayland() {
-  return std::make_unique<WaylandImpl>(*this);
+WaylandDisplay makeWayland(DesktopContext &context) {
+  auto display = std::make_unique<WaylandImpl>(context);
+  auto map = [ptr = display.get()](const char *name) { return ptr->map_output(name); };
+  return {std::move(display), std::move(map)};
 }

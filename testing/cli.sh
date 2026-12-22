@@ -18,6 +18,9 @@ expect_connection --mic
 expect_connection --mic-target test
 expect_connection hello
 
+if "$client" --timeout 1 "" </dev/null 2>"$dir/error"; then exit 1; fi
+grep -Fq '8192 UTF-8 bytes' "$dir/error"
+
 printf '/mic-status\nexit\n' | "$client" --repl >"$dir/output" 2>"$dir/error"
 grep -q 'Microphone inactive' "$dir/output"
 if grep -Fq 'Cannot open ~/.codex/auth.json' "$dir/error"; then exit 1; fi

@@ -5,10 +5,10 @@
 #include <math.h>
 #include <stdlib.h>
 
-struct Desktop::Backends::PipeWireImpl final : PipeWire {
-  Backends &owner;
+struct PipeWire::Stream : NativeResource {
+  DesktopContext &owner;
   DesktopState &app;
-  explicit PipeWireImpl(Backends &owner) : owner(owner), app(owner.state) {}
+  explicit Stream(DesktopContext &ctx) : owner(ctx), app(ctx.state) {}
   struct pw_thread_loop *loop{};
   struct pw_context *context{};
   struct pw_core *core{};
@@ -129,12 +129,12 @@ struct Desktop::Backends::PipeWireImpl final : PipeWire {
       .version = PW_VERSION_STREAM_EVENTS,
       .state_changed =
           [](void *p, pw_stream_state old, pw_stream_state state, const char *error) {
-            static_cast<PipeWireImpl *>(p)->state_changed(old, state, error);
+            static_cast<Stream *>(p)->state_changed(old, state, error);
           },
       .param_changed = [](void *p, uint32_t id,
-                          const spa_pod *pod) { static_cast<PipeWireImpl *>(p)->param(id, pod); },
-      .process = [](void *p) { static_cast<PipeWireImpl *>(p)->process(); }};
-  void cursor_expect(int x, int y) override {
+                          const spa_pod *pod) { static_cast<Stream *>(p)->param(id, pod); },
+      .process = [](void *p) { static_cast<Stream *>(p)->process(); }};
+  void cursor_expect(int x, int y) {
     if (!metadata)
       return;
     g_mutex_lock(&lock);
@@ -143,14 +143,14 @@ struct Desktop::Backends::PipeWireImpl final : PipeWire {
     expectation = now_ms() + 300;
     g_mutex_unlock(&lock);
   }
-  void cursor_cancel_expectation(void) override {
+  void cursor_cancel_expectation(void) {
     if (!metadata)
       return;
     g_mutex_lock(&lock);
     expectation = 0;
     g_mutex_unlock(&lock);
   }
-  void cursor_update(void) override {
+  void cursor_update(void) {
     if (!stream)
       return;
     if (dead) {
@@ -167,7 +167,7 @@ struct Desktop::Backends::PipeWireImpl final : PipeWire {
     if (t)
       owner.desktop.activity(MOTION, t, false);
   }
-  bool pw_open_capture(int fd, uint32_t node) override {
+  bool pw_open_capture(int fd, uint32_t node) {
     static const auto initialized = [] {
       pw_init(nullptr, nullptr);
       return true;
@@ -218,7 +218,7 @@ struct Desktop::Backends::PipeWireImpl final : PipeWire {
       throw BackendError("PipeWire cursor metadata unavailable");
     return true;
   }
-  bool pw_grab(Image *im) override {
+  bool pw_grab(Image *im) {
     auto stop = owner.captureStop.get_token();
     std::stop_callback wake(stop, [this] {
       g_mutex_lock(&lock);
@@ -243,7 +243,7 @@ struct Desktop::Backends::PipeWireImpl final : PipeWire {
     g_mutex_unlock(&lock);
     return ok;
   }
-  ~PipeWireImpl() override {
+  ~Stream() {
     if (started)
       pw_thread_loop_stop(loop);
     if (stream)
@@ -259,6 +259,21 @@ struct Desktop::Backends::PipeWireImpl final : PipeWire {
     g_mutex_clear(&lock);
   }
 };
-std::unique_ptr<Desktop::Backends::PipeWire> Desktop::Backends::makePipeWire() {
-  return std::make_unique<PipeWireImpl>(*this);
+PipeWire::PipeWire(DesktopContext &ctx) : stream(std::make_unique<Stream>(ctx)) {
+}
+PipeWire::~PipeWire() = default;
+bool PipeWire::open(int fd, uint32_t node) {
+  return stream->pw_open_capture(fd, node);
+}
+bool PipeWire::grab(Image *image) {
+  return stream->pw_grab(image);
+}
+void PipeWire::poll() {
+  stream->cursor_update();
+}
+void PipeWire::expect(int x, int y) {
+  stream->cursor_expect(x, y);
+}
+void PipeWire::cancelExpectation() {
+  stream->cursor_cancel_expectation();
 }

@@ -5,10 +5,10 @@
 #include <errno.h>
 #include <fcntl.h>
 
-struct Desktop::Backends::MonitorImpl final : Monitor {
-  Backends &owner;
+struct ActivityMonitor::Devices : NativeResource {
+  DesktopContext &owner;
   DesktopState &app;
-  explicit MonitorImpl(Backends &owner) : owner(owner), app(owner.state) {}
+  explicit Devices(DesktopContext &ctx) : owner(ctx), app(ctx.state) {}
   char *seat{}, *session{};
   GDBusProxy *login{};
   struct udev *udev{};
@@ -22,7 +22,7 @@ struct Desktop::Backends::MonitorImpl final : Monitor {
   Device devices[64]{};
   size_t count{};
 
-  bool local_active(void) override {
+  bool local_active(void) {
     if (!session) {
       const char *env = getenv("XDG_SESSION_ID");
       if (env)
@@ -104,7 +104,7 @@ struct Desktop::Backends::MonitorImpl final : Monitor {
     udev_enumerate_unref(e);
     return ok && keyboard && pointer;
   }
-  void probe_devices(Capabilities *caps) override {
+  void probe_devices(Capabilities *caps) {
     if (!local_active())
       return;
     if (eq(seat, "seat0") && !access("/dev/uinput", W_OK))
@@ -141,7 +141,7 @@ struct Desktop::Backends::MonitorImpl final : Monitor {
         return false;
     return true;
   }
-  bool monitor_open(void) override {
+  bool monitor_open(void) {
     physical = app.activity == ActivityBackend::Evdev;
     direct = physical || app.input == InputBackend::UInput || app.capture == CaptureBackend::Drm;
     if (!direct)
@@ -196,7 +196,7 @@ struct Desktop::Backends::MonitorImpl final : Monitor {
         owner.desktop.activity(i, at[i], i != MOTION && held(i));
     return true;
   }
-  void monitor_check(void) override {
+  void monitor_check(void) {
     if (!direct)
       return;
     if (!local_active()) {
@@ -224,7 +224,7 @@ struct Desktop::Backends::MonitorImpl final : Monitor {
         app.monitor_lost = false;
     }
   }
-  ~MonitorImpl() override {
+  ~Devices() {
     drop();
     if (watch)
       udev_monitor_unref(watch);
@@ -235,6 +235,18 @@ struct Desktop::Backends::MonitorImpl final : Monitor {
     g_free(session);
   }
 };
-std::unique_ptr<Desktop::Backends::Monitor> Desktop::Backends::makeMonitor() {
-  return std::make_unique<MonitorImpl>(*this);
+ActivityMonitor::ActivityMonitor(DesktopContext &ctx) : devices(std::make_unique<Devices>(ctx)) {
+}
+ActivityMonitor::~ActivityMonitor() = default;
+void ActivityMonitor::probe(Capabilities *caps) {
+  devices->probe_devices(caps);
+}
+bool ActivityMonitor::active() {
+  return devices->local_active();
+}
+bool ActivityMonitor::open() {
+  return devices->monitor_open();
+}
+void ActivityMonitor::poll() {
+  devices->monitor_check();
 }

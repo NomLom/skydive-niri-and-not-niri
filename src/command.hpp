@@ -1,5 +1,6 @@
 #pragma once
 #include "controls.hpp"
+#include "command_kind.hpp"
 
 struct CommandId {
   string value;
@@ -8,12 +9,6 @@ struct CommandId {
 struct TurnId {
   int64_t value{};
   auto operator<=>(const TurnId &) const = default;
-};
-struct BatchId {
-  int64_t value{};
-};
-struct FrameTimestamp {
-  int64_t value;
 };
 
 class SafetyGate {
@@ -31,86 +26,92 @@ public:
   int64_t generation() const { return denials; }
 };
 
-struct Receiving {};
-struct Ready {};
-struct StartingExecution {};
-struct DiscardingPreview {
-  Render render;
-};
-struct WaitingForSafety {};
-struct Running {
-  Execution execution;
-};
-struct RollingBack {
-  Render render;
-};
-struct Succeeded {
-  Json output;
-};
-struct Failed {
-  string reason;
-};
 struct Skipped {
-  string reason;
+  Reason reason;
 };
-struct Interrupted {
-  string reason;
+struct Cancelled {
+  Reason reason = Reason::Cancelled;
 };
-struct Cancelled {};
 using CommandResult = std::variant<Succeeded, Failed, Skipped, Interrupted, Cancelled>;
-Object encodeResult(const CommandResult &, TimePoint);
 
-struct CommandReady {
-  int64_t order;
-  std::optional<TaskId> target;
+struct DispatchContext {
+  bool waiting;
+  std::optional<Reason> batchFailure;
+  TimePoint now;
 };
-struct CancelRequested {
-  string reason;
-};
-struct PreviewDiscarded {};
-struct ExecutionPermitted {};
-struct ExecutionStarted {
-  Execution execution;
-};
-struct CommandCompleted {
+
+struct CommandCompletion {
   CommandResult result;
-};
-using CommandEvent = std::variant<CommandReady, CancelRequested, DiscardingPreview, PreviewDiscarded,
-                                  ExecutionPermitted, ExecutionStarted, RollingBack, CommandCompleted>;
-enum class CommandEffect { None, Start, Report };
-
-class Command {
-  using State = std::variant<Receiving, Ready, DiscardingPreview, WaitingForSafety, StartingExecution,
-                             Running, RollingBack, CommandResult>;
-  State state;
-  string cancellation;
-  int64_t sequence{};
-  std::optional<FrameTimestamp> capture;
+  Object original;
   std::optional<TaskId> target;
+  std::optional<Reason> failure() const;
+  bool reportable() const { return !std::holds_alternative<Cancelled>(result); }
+};
+
+// Only step() can start effects or produce a terminal completion. Incoming
+// updates request cancellation without reentering an in-flight effect.
+class Command {
+  struct Receiving {
+    bool suppressed{};
+  };
+  struct Ready {};
+  struct Discarding {
+    Render render;
+  };
+  struct WaitingForSafety {
+    std::optional<Typing> prepared;
+  };
+  struct Running {
+    Execution execution;
+  };
+  struct RollingBack {
+    Render render;
+    CommandResult outcome;
+  };
+  struct Finished {};
+  using State =
+      std::variant<Receiving, Ready, Discarding, WaitingForSafety, Running, RollingBack, Finished>;
+  State state = Receiving{};
+  string name;
+  FrameRef capture;
+  CommandExecutor &executor;
+  const SafetyGate &safety;
+  const int64_t generation;
+  std::optional<Reason> interruption;
+  bool withdrawn{};
+  int64_t sequence{};
+  Object fields;
+  std::optional<TaskId> target;
+  TimePoint received{};
+  bool stale{};
+
+  bool cleanup() const;
+  bool independent() const;
+  CommandCompletion finish(CommandResult result);
+  std::optional<CommandCompletion> run(TimePoint);
 
 public:
-  string type;
+  const CommandId id;
   const TurnId turn;
-  const int64_t generation;
-  Command(string type, TurnId turn, int64_t generation)
-      : type(std::move(type)), turn(turn), generation(generation) {}
-  void reference(const Json &value) {
-    if (!capture && !value.is_null())
-      capture = FrameTimestamp{integer(value)};
+  Command(CommandId id, TurnId turn, CommandExecutor &executor, const SafetyGate &gate)
+      : executor(executor), safety(gate), generation(gate.generation()), id(std::move(id)), turn(turn) {
+    check(!this->id.value.empty());
   }
-  Json stamp() const { return capture ? Json(capture->value) : nil; }
-  std::optional<TaskId> task() const { return target; }
+  struct ClearOverlay {};
+  Command(ClearOverlay, CommandExecutor &executor, const SafetyGate &gate, TimePoint now);
+  Command(const Command &) = delete;
+  Command &operator=(const Command &) = delete;
+  CommandKind kind() const { return commandKind(name); }
+  string_view type() const { return name; }
   int64_t order() const { return sequence; }
-  const string &cancelReason() const { return cancellation; }
-  bool cancelled() const { return !cancellation.empty(); }
-  template <class T> T *as() { return std::get_if<T>(&state); }
-  bool receiving() const { return std::holds_alternative<Receiving>(state); }
-  CommandEffect handle(CommandEvent event);
+  bool receiving() const { return std::holds_alternative<Receiving>(state) && !withdrawn; }
+  bool finished() const { return std::holds_alternative<Finished>(state); }
+  FrameRef update(string type, FrameRef frame, bool suppressed);
+  void ready(Object original, int64_t order, TimePoint now, bool waiting);
+  void interrupt(Reason);
+  void acknowledgeInput();
+  bool withdraw();
+  enum class Preview { Wait, Ignore, Discard, Show };
+  Preview preview(const DispatchContext &, bool stale) const;
+  std::optional<CommandCompletion> step(const DispatchContext &);
 };
-
-inline bool cleanup(string_view t) {
-  return one(t, {"release", "confirm.cancel"});
-}
-inline bool independent(string_view t) {
-  return cleanup(t) || one(t, {"canvas.list", "annotations.clear"});
-}

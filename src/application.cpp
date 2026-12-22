@@ -8,7 +8,8 @@
 #include <utility>
 struct Settings {
   Options options;
-  string effort = "xlow", target, prompt;
+  string effort = "xlow", target;
+  std::optional<string> prompt;
   bool mic{}, fresh{}, diagnostic{}, repl{}, demo{};
   double timeout = 25;
 };
@@ -67,9 +68,11 @@ static Settings parse(int argc, char **argv) {
         s.options[role] = v;
       }
     } else {
-      if (!s.prompt.empty())
-        s.prompt += " ";
-      s.prompt += arg;
+      if (s.prompt)
+        *s.prompt += " ";
+      else
+        s.prompt.emplace();
+      *s.prompt += arg;
     }
   }
   return s;
@@ -464,11 +467,11 @@ static int run(Settings s) {
     }
   };
   if (!s.repl) {
-    if (!s.prompt.empty())
-      check(validatePrompt(s.prompt).has_value(), "Input must be 1–8192 UTF-8 bytes");
+    if (s.prompt)
+      check(validatePrompt(*s.prompt).has_value(), "Input must be 1–8192 UTF-8 bytes");
     connect(s.mic);
-    if (!s.prompt.empty())
-      client->singleTurn(s.prompt);
+    if (s.prompt)
+      client->singleTurn(*s.prompt);
     while (client->tick()) {
     }
     return 0;

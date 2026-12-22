@@ -3,19 +3,16 @@
 #include <fcntl.h>
 #include <math.h>
 
-struct Desktop::Backends::InputImpl final : Input {
-  Backends &owner;
-  DesktopState &app;
-  explicit InputImpl(Backends &owner) : owner(owner), app(owner.state) {}
+namespace {
+struct UInput final : InputDevice {
+  const DesktopState &app;
+  explicit UInput(const DesktopState &state) : app(state) {}
   FileDescriptor keyboard, pointer;
-  bool down[KEY_CNT]{};
-  std::function<bool(int, int, int, int)> send_input;
-
   bool emit(int fd, uint16_t type, uint16_t code, int value) {
     struct input_event e = {.type = type, .code = code, .value = value};
     return write(fd, &e, sizeof e) == sizeof e;
   }
-  bool uinput(int type, int code, int a, int b) {
+  bool send(int type, int code, int a, int b) override {
     int fd = type == KEY ? keyboard.get() : pointer.get();
     bool ok = false;
     switch (type) {
@@ -61,43 +58,39 @@ struct Desktop::Backends::InputImpl final : Input {
     snprintf(s.name, sizeof s.name, "sdn-controls %s", keys ? "keyboard" : "pointer");
     return !ioctl(fd, UI_DEV_SETUP, &s) && !ioctl(fd, UI_DEV_CREATE);
   }
-  bool input_open(void) override {
-    if (app.input == InputBackend::XTest) {
-      send_input = [this](int kind, int code, int a, int b) {
-        return owner.x11->x_input(kind, code, a, b);
-      };
-      return owner.x11->x_open_input();
-    }
-    if (app.input == InputBackend::MultiSeat) {
-      send_input = [this](int kind, int code, int a, int b) {
-        return owner.wayland->wl_input(kind, code, a, b);
-      };
-      return owner.wayland->wl_open_input();
-    }
-    if (app.input == InputBackend::UInput) {
-      if (app.x || app.y || !app.single || !create_device(keyboard, true) || !create_device(pointer, false))
-        throw UnsupportedBackend("input",
-                                 "uinput requires a single mapped display and writable virtual devices");
-      send_input = [this](int kind, int code, int a, int b) { return uinput(kind, code, a, b); };
-      g_usleep(250000);
-      return true;
-    }
-    if ((app.input == InputBackend::Notify || app.input == InputBackend::LibEi) &&
-        app.capture == CaptureBackend::PipeWire) {
-      send_input = [this](int kind, int code, int a, int b) {
-        return owner.portal->portal_input(kind, code, a, b);
-      };
-      return true;
-    }
-    throw BackendError("Unsupported input");
+  bool openInput() override {
+    if (app.x || app.y || !app.single || !create_device(keyboard, true) || !create_device(pointer, false))
+      throw UnsupportedBackend("input",
+                               "uinput requires a single mapped display and writable virtual devices");
+    g_usleep(250000);
+    return true;
   }
-  bool button_held(void) override { return down[BTN_LEFT] || down[BTN_MIDDLE] || down[BTN_RIGHT]; }
+};
+} // namespace
+std::unique_ptr<InputDevice> makeUInput(const DesktopState &app) {
+  return std::make_unique<UInput>(app);
+}
+
+struct InputController::State {
+  DesktopContext &owner;
+  DesktopState &app;
+  PipeWire &cursor;
+  InputDevice *device{};
+  bool down[KEY_CNT]{};
+  State(DesktopContext &ctx, PipeWire &cursor) : owner(ctx), app(ctx.state), cursor(cursor) {}
+  struct Step {
+    int kind, type, code, a, b;
+  };
+  std::deque<Step> steps;
+  double acquired{};
+  unsigned generation{};
+  bool button_held(void) { return down[BTN_LEFT] || down[BTN_MIDDLE] || down[BTN_RIGHT]; }
   bool set_key(int code, bool press) {
     if (down[code] == press)
       return true;
     if (press)
       down[code] = true;
-    if (!send_input(code >= BTN_MISC ? BUTTON : KEY, code, press, 0)) {
+    if (!device->send(code >= BTN_MISC ? BUTTON : KEY, code, press, 0)) {
       // EIS releases its state on device removal. Do not send a key-up to a
       // replacement device after resume.
       if (!press && app.input_lost && app.input == InputBackend::LibEi) {
@@ -109,92 +102,124 @@ struct Desktop::Backends::InputImpl final : Input {
     down[code] = press;
     return true;
   }
-  void release_all(void) override {
+  void release_all(void) {
+    ++generation;
+    steps.clear();
     app.held_keys.clear();
     for (int i = KEY_CNT - 1; i > 0; i--)
       if (down[i] && !set_key(i, false))
         owner.revoke_access("Input disconnected during release");
   }
-  bool move(const std::optional<Position> &p) {
-    if (!p)
-      return true;
-    auto [x, y] = *p;
-    if (x < 0 || y < 0 || x >= app.w || y >= app.h)
-      return false;
-    // PipeWire can report the new position before the input call returns.
-    owner.pipewire->cursor_expect(x, y);
-    if (!send_input(MOVE, 0, x, y)) {
-      owner.pipewire->cursor_cancel_expectation();
-      return false;
-    }
-    return true;
-  }
-  // Poll the desktop again immediately before injection. A user event can
-  // arrive between the queue check and an individual step of a drag.
-  bool valid(int kind, double at) {
+
+  bool valid(int kind) {
+    auto current = generation;
     while (g_main_context_iteration(g_main_context_get_thread_default(), false)) {
     }
-    owner.monitor->monitor_check();
-    owner.portal->portal_check();
-    owner.wayland->wl_check();
-    owner.pipewire->cursor_update();
-    owner.availability();
-    return owner.desktop.permits(kind, at) && now_ms() - at <= 5000;
+    owner.desktop.tick();
+    return current == generation && owner.desktop.permits(kind, acquired) && now_ms() - acquired <= 5000;
   }
-  bool inject(const KeyChord &chord, double at) {
-    const auto &keys = chord.codes;
-    if (!valid(KEYBOARD, at) || keys.empty() || keys.size() > 16 ||
-        (!chord.hold.empty() && keys.size() != 1))
+  bool pending() const { return !steps.empty() || (device && device->pending()); }
+  bool advance() {
+    // Native input completes synchronously. Notify yields after each event
+    // and only the executing command can resume the sequence after its reply.
+    while (!steps.empty() && !device->pending()) {
+      auto [kind, type, code, a, b] = steps.front();
+      steps.pop_front();
+      if (kind >= 0 && !valid(kind))
+        return false;
+      if (type == KEY || type == BUTTON) {
+        if (!set_key(code, a))
+          return false;
+      } else {
+        if (type == MOVE)
+          cursor.expect(a, b);
+        if (!device->send(type, code, a, b)) {
+          if (type == MOVE)
+            cursor.cancelExpectation();
+          return false;
+        }
+      }
+    }
+    return !app.quit;
+  }
+  bool plan(const KeyChord &chord) {
+    if (chord.codes.empty() || chord.codes.size() > 16 || (!chord.hold.empty() && chord.codes.size() != 1))
       return false;
-    int added[16], used = 0;
-    for (int key : keys) {
+    std::vector<int> added;
+    for (int key : chord.codes) {
       if (key < 1 || key > KEY_LEFTMETA)
         return false;
-      if (down[key])
+      if (down[key] || std::ranges::contains(added, key))
         continue;
-      if (!set_key(key, true))
-        return false;
-      added[used++] = key;
+      steps.push_back({KEYBOARD, KEY, key, 1, 0});
+      added.push_back(key);
     }
-    if (!chord.hold.empty())
-      app.held_keys[keys.front()] = chord.hold;
+    if (chord.hold.empty())
+      for (int key : added | std::views::reverse)
+        steps.push_back({-1, KEY, key, 0, 0});
     else
-      while (used)
-        if (!set_key(added[--used], false))
-          return false;
+      app.held_keys[chord.codes.front()] = chord.hold;
     return true;
   }
-  bool inject(const string &text, double at) {
-    return valid(KEYBOARD, at) && app.utf8 &&
-           (app.input == InputBackend::MultiSeat ? owner.wayland->wl_text(text.c_str())
-                                                 : owner.portal->portal_text(text.c_str()));
+  bool plan(const string &text) { return valid(KEYBOARD) && app.utf8 && device->text(text.c_str()); }
+  bool plan(const ScrollAction &scroll) {
+    steps.push_back({MOTION, SCROLL, 0, scroll.dx, scroll.dy});
+    return true;
   }
-  bool inject(const ScrollAction &scroll, double at) {
-    return valid(MOTION, at) && send_input(SCROLL, 0, scroll.dx, scroll.dy);
+  bool move(int kind, const std::optional<Position> &position) {
+    if (!position)
+      return true;
+    auto [x, y] = *position;
+    if (x < 0 || y < 0 || x >= app.w || y >= app.h)
+      return false;
+    steps.push_back({kind, MOVE, 0, x, y});
+    return true;
   }
-  bool inject(const PointerAction &a, double at) {
+  bool plan(const PointerAction &a) {
     if (a.kind == PointerAction::Move)
-      return valid(button_held() ? CLICK : MOTION, at) && a.to && move(a.to);
+      return a.to && move(button_held() ? CLICK : MOTION, a.to);
     bool drag = a.kind == PointerAction::Drag;
-    if (!valid(CLICK, at) || button_held() || !move(drag ? a.from : a.to))
+    if (button_held() || !move(CLICK, drag ? a.from : a.to))
       return false;
     int code = a.button == "right" ? BTN_RIGHT : a.button == "middle" ? BTN_MIDDLE : BTN_LEFT;
     for (int i = 0; i < (a.twice ? 2 : 1); ++i) {
-      if (!valid(CLICK, at) || !set_key(code, true))
-        return false;
+      steps.push_back({CLICK, BUTTON, code, 1, 0});
       if (a.kind == PointerAction::Down)
         return true;
-      if (drag && (!valid(CLICK, at) || !move(a.to)))
+      if (drag && !move(CLICK, a.to))
         return false;
-      if (!set_key(code, false))
-        return false;
+      steps.push_back({-1, BUTTON, code, 0, 0});
     }
     return true;
   }
-  bool perform(const InputAction &action, double at) override {
-    return send_input && std::visit([this, at](const auto &input) { return inject(input, at); }, action);
-  }
 };
-std::unique_ptr<Desktop::Backends::Input> Desktop::Backends::makeInput() {
-  return std::make_unique<InputImpl>(*this);
+InputController::InputController(DesktopContext &ctx, PipeWire &cursor)
+    : state(std::make_unique<State>(ctx, cursor)) {
+}
+InputController::~InputController() = default;
+void InputController::open(InputDevice &device) {
+  check(device.openInput(), "Input unavailable");
+  state->device = &device;
+}
+bool InputController::perform(const InputAction &action, double at) {
+  if (!state->device || pending())
+    return false;
+  state->acquired = at;
+  if (!std::visit([&](const auto &value) { return state->plan(value); }, action) || !state->advance()) {
+    state->steps.clear();
+    return false;
+  }
+  return true;
+}
+bool InputController::pending() const {
+  return state->pending();
+}
+bool InputController::advance() {
+  return state->advance();
+}
+void InputController::release() {
+  state->release_all();
+}
+bool InputController::buttonHeld() const {
+  return state->button_held();
 }

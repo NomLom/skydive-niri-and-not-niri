@@ -27,95 +27,114 @@ public:
 inline void offer(Capabilities *caps, const char *role, const char *name) {
   (*caps)[role].emplace_back(name);
 }
-struct Desktop::Backends {
+// Session state and notifications only. Native adapters cannot look up peers.
+struct DesktopContext {
   Desktop &desktop;
   DesktopState &state;
   std::stop_source captureStop;
-  explicit Backends(Desktop &d) : desktop(d), state(d.state_) {}
   void availability();
   void revoke_access(const char *reason);
-  struct Wayland {
-    virtual ~Wayland() = default;
-    virtual void probe_wayland(Capabilities *caps) = 0;
-    virtual bool map_output(const char *name) = 0;
-    virtual bool wl_open_capture(void) = 0;
-    virtual bool wl_grab(Image *im) = 0;
-    virtual bool wl_open_input(void) = 0;
-    virtual bool wl_text(const char *s) = 0;
-    virtual bool wl_input(int type, int code, int a, int b) = 0;
-    virtual void wl_check(void) = 0;
-  };
-  struct WaylandImpl;
-  std::unique_ptr<Wayland> makeWayland();
-  std::unique_ptr<Wayland> wayland;
-  struct XDisplay {
-    virtual ~XDisplay() = default;
-    virtual void probe_x(Capabilities *caps) = 0;
-    virtual bool x_open_capture(void) = 0;
-    virtual bool x_grab(Image *im) = 0;
-    virtual bool x_open_input(void) = 0;
-    virtual bool x_input(int type, int code, int a, int b) = 0;
-  };
-  struct XDisplayImpl;
-  std::unique_ptr<XDisplay> makeXDisplay();
-  std::unique_ptr<XDisplay> x11;
-  struct Drm {
-    virtual ~Drm() = default;
-    virtual void probe_drm(Capabilities *caps) = 0;
-    virtual bool kms_open(void) = 0;
-    virtual bool kms_grab(Image *im) = 0;
-  };
-  struct DrmImpl;
-  std::unique_ptr<Drm> makeDrm();
-  std::unique_ptr<Drm> kms;
-  struct Portal {
-    virtual ~Portal() = default;
-    virtual void probe_portal(Capabilities *caps) = 0;
-    virtual bool portal_open(void) = 0;
-    virtual bool portal_text(const char *s) = 0;
-    virtual bool portal_input(int type, int code, int a, int b) = 0;
-    virtual void portal_check(void) = 0;
-  };
-  struct PortalImpl;
-  std::unique_ptr<Portal> makePortal();
-  std::unique_ptr<Portal> portal;
-  struct PipeWire {
-    virtual ~PipeWire() = default;
-    virtual bool pw_open_capture(int fd, uint32_t node) = 0;
-    virtual bool pw_grab(Image *im) = 0;
-    virtual void cursor_update(void) = 0;
-    virtual void cursor_expect(int x, int y) = 0;
-    virtual void cursor_cancel_expectation(void) = 0;
-  };
-  struct PipeWireImpl;
-  std::unique_ptr<PipeWire> makePipeWire();
-  std::unique_ptr<PipeWire> pipewire;
-  struct Monitor {
-    virtual ~Monitor() = default;
-    virtual void probe_devices(Capabilities *caps) = 0;
-    virtual bool local_active(void) = 0;
-    virtual bool monitor_open(void) = 0;
-    virtual void monitor_check(void) = 0;
-  };
-  struct MonitorImpl;
-  std::unique_ptr<Monitor> makeMonitor();
-  std::unique_ptr<Monitor> monitor;
-  struct Input {
-    virtual ~Input() = default;
-    virtual bool input_open(void) = 0;
-    virtual bool perform(const InputAction &action, double acquired) = 0;
-    virtual void release_all(void) = 0;
-    virtual bool button_held(void) = 0;
-  };
-  struct InputImpl;
-  std::unique_ptr<Input> makeInput();
-  std::unique_ptr<Input> input;
-  struct Capture {
-    virtual ~Capture() = default;
-    virtual bool capture_open(void) = 0;
-    virtual Frame capture() = 0;
-  };
-  struct CaptureImpl;
-  std::unique_ptr<Capture> makeCapture();
-  std::unique_ptr<Capture> capture;
+};
+
+struct NativeResource {
+  NativeResource() = default;
+  NativeResource(const NativeResource &) = delete;
+  NativeResource &operator=(const NativeResource &) = delete;
+};
+struct CaptureSource : NativeResource {
+  virtual ~CaptureSource() = default;
+  virtual void probe(Capabilities *) = 0;
+  virtual bool openCapture() = 0;
+  virtual bool grab(Image *) = 0;
+};
+struct InputDevice : NativeResource {
+  virtual ~InputDevice() = default;
+  virtual bool openInput() = 0;
+  virtual bool send(int type, int code, int a, int b) = 0;
+  virtual bool text(const char *) { return false; }
+  virtual bool pending() const { return false; }
+};
+// X11, Wayland and Portal can share one native connection between both roles.
+struct DisplayBackend : CaptureSource, InputDevice {
+  virtual void poll() {}
+};
+
+using OutputMapper = std::function<bool(const char *)>;
+struct WaylandDisplay {
+  std::unique_ptr<DisplayBackend> display;
+  OutputMapper map;
+};
+
+class PipeWire {
+  struct Stream;
+  std::unique_ptr<Stream> stream;
+
+public:
+  explicit PipeWire(DesktopContext &);
+  ~PipeWire();
+  bool open(int fd, uint32_t node);
+  bool grab(Image *);
+  void poll();
+  void expect(int x, int y);
+  void cancelExpectation();
+};
+
+class ActivityMonitor {
+  struct Devices;
+  std::unique_ptr<Devices> devices;
+
+public:
+  explicit ActivityMonitor(DesktopContext &);
+  ~ActivityMonitor();
+  void probe(Capabilities *);
+  bool active();
+  bool open();
+  void poll();
+};
+
+class VideoEncoder {
+  struct Codec;
+  std::unique_ptr<Codec> codec;
+
+public:
+  VideoEncoder(DesktopContext &, CaptureSource &);
+  ~VideoEncoder();
+  Frame capture();
+};
+
+class InputController {
+  struct State;
+  std::unique_ptr<State> state;
+
+public:
+  InputController(DesktopContext &, PipeWire &);
+  ~InputController();
+  void open(InputDevice &);
+  bool perform(const InputAction &, double);
+  bool advance();
+  bool pending() const;
+  void release();
+  bool buttonHeld() const;
+};
+
+WaylandDisplay makeWayland(DesktopContext &);
+std::unique_ptr<DisplayBackend> makeX11(DesktopState &);
+std::unique_ptr<DisplayBackend> makePortal(DesktopContext &, PipeWire &, const OutputMapper &);
+std::unique_ptr<CaptureSource> makeDrm(DesktopState &, const OutputMapper &);
+std::unique_ptr<InputDevice> makeUInput(const DesktopState &);
+
+struct Desktop::Backends {
+  DesktopContext context;
+  WaylandDisplay wayland;
+  std::unique_ptr<DisplayBackend> x11;
+  PipeWire pipewire;
+  std::unique_ptr<DisplayBackend> portal;
+  std::unique_ptr<CaptureSource> kms;
+  std::unique_ptr<InputDevice> uinput;
+  ActivityMonitor monitor;
+  InputController input;
+  std::optional<VideoEncoder> encoder;
+  explicit Backends(Desktop &desktop);
+  CaptureSource &source();
+  InputDevice &device();
 };
