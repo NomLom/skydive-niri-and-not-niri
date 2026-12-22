@@ -115,6 +115,8 @@ void Protocol::receive(const Object &m, TimePoint now) {
     verify(s, id, sync.restore.at("history"), sync.revision());
     sync.confirm();
     phase = SessionPhase::Starting;
+    if (onHistoryConfirmed)
+      onHistoryConfirmed();
     db.log(id, t, s);
     tasks.refresh(sync, true);
     title();

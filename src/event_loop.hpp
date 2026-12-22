@@ -12,6 +12,14 @@ inline std::optional<StopRequest> stopRequest(string_view line) {
   return {};
 }
 
+inline void pumpEvents(bool idle) {
+  while (g_main_context_iteration(g_main_context_get_thread_default(), false)) {
+  }
+  check(!interrupted, "Interrupted");
+  if (idle)
+    g_usleep(2000);
+}
+
 // One owner dispatches all events. Command effects never call back into the loop.
 class EventLoop {
   Protocol &protocol;
@@ -19,6 +27,7 @@ class EventLoop {
 
 public:
   explicit EventLoop(Protocol &protocol) : protocol(protocol) {}
+  void poll() const { pumpEvents(!protocol.canContinueTyping()); }
   void singleTurn(TimePoint until) { deadline = until; }
   bool active(TimePoint now = monotonicNow()) {
     if (interrupted || (deadline && (now >= *deadline || protocol.finished())))

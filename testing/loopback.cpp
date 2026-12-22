@@ -1,6 +1,7 @@
 #include "media.hpp"
 #include "protocol.hpp"
 #include <gtest/gtest.h>
+#include <gst/base/gstbasesink.h>
 #include <future>
 
 static void waitUntil(std::function<bool()> done) {
@@ -63,6 +64,14 @@ TEST(Media, LocalPeer) {
   EXPECT_EQ(result.back(), std::byte{42});
   client.sound.inputFactory = "audiotestsrc";
   client.sound.start("");
+  // Polling incoming events must leave samples queued until local mutes are applied.
+  waitUntil([&] {
+    g_autoptr(GstStructure) stats = gst_base_sink_get_stats(GST_BASE_SINK(client.sound.sink));
+    guint64 rendered{};
+    return gst_structure_get_uint64(stats, "rendered", &rendered) && rendered > 0;
+  });
+  client.poll(true);
+  EXPECT_EQ(client.sound.packets, 0u);
   auto packet = audio.get_future();
   waitUntil([&] {
     client.sound.tick(*client.audio);

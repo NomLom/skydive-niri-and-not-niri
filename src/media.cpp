@@ -314,10 +314,8 @@ std::deque<string> Peer::poll(bool play) {
     events.swap(inbox->messages);
     packets.swap(inbox->audio);
   }
-  if (play && opus >= 0) {
+  if (play && opus >= 0)
     player.poll(packets, opus);
-    sound.tick(*audio);
-  }
   return events;
 }
 void Peer::shutdown() {

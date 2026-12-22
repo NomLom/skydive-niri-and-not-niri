@@ -78,10 +78,7 @@ static Settings parse(int argc, char **argv) {
   return s;
 }
 static void step() {
-  while (g_main_context_iteration(g_main_context_get_thread_default(), false)) {
-  }
-  check(!interrupted, "Interrupted");
-  g_usleep(2000);
+  pumpEvents(true);
 }
 static string connectRtc(const Auth &auth, Peer &peer, Object session, const Pump &pump, int mode) {
   for (string name : {"wham/usage", "tbo/primary"}) {
@@ -206,7 +203,7 @@ private:
     }
   }
   void local() {
-    step();
+    loop->poll();
     desktop->tick();
     controls->ui.poll();
     if (overlay->lost) {
@@ -236,6 +233,7 @@ public:
           archive.push_back(std::move(replies));
         },
         string{}, mode);
+    protocol->onHistoryConfirmed = [this] { settings.fresh = false; };
     loop.emplace(*protocol);
     controls->ui.microphone(mic);
     Object session = history.restore;
@@ -264,7 +262,6 @@ public:
       check(!protocol->closing() && now_ms() < end, "Timed out waiting for session.created or video");
       pollEvents();
     }
-    settings.fresh = false;
     while (controls->frames.recent.empty() && !desktop->state().paused) {
       check(!protocol->closing(), "Session closed");
       if (now_ms() >= end)
@@ -276,8 +273,7 @@ public:
       if (auto on = std::get_if<bool>(&event))
         mic = *on;
     std::erase_if(controls->ui.events, [](auto &event) { return std::holds_alternative<bool>(event); });
-    if (mic)
-      microphone(true);
+    microphone(mic);
   }
   void microphone(bool enable) {
     if (enable && peer.opus < 0) {
@@ -338,6 +334,8 @@ private:
           submit(text);
       }
       controls->ui.events.clear();
+      // A queued mute must discard buffered samples before any are sent.
+      peer.sound.tick(*peer.audio);
     }
     if (history.incomplete() && now_ms() >= history.deadline)
       archive.push_back(singleReply(history.expire()));

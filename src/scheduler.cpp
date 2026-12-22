@@ -115,6 +115,10 @@ bool CommandScheduler::LocalClear::step(CommandExecutor &control, TimePoint now)
     state = control.clearOverlay(now);
   return false;
 }
+bool CommandScheduler::canContinueTyping() const {
+  auto work = queue.empty() ? nullptr : std::get_if<Work>(&queue.front());
+  return work && work->command->canContinueTyping();
+}
 std::optional<CommandScheduler::Report> CommandScheduler::step(bool waiting, TimePoint now) {
   dispatchCancellations();
   if (!control.advanceOverlay(now))

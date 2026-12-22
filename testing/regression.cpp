@@ -714,6 +714,22 @@ TEST(Protocol, Handshake) {
   EXPECT_ANY_THROW(offerBody({}, string(10 << 20, 'x')));
   EXPECT_ANY_THROW(encode(Json(string(65536, 'z'))));
 }
+TEST_F(Session, ConfirmedHistorySurvivesCloseBeforeVideoStarts) {
+  bool fresh = true;
+  History replacement(db, "local", fresh);
+  Protocol next(db, replacement, ctl, send, [](Replies) {}, "next");
+  next.onHistoryConfirmed = [&] { fresh = false; };
+  Object session{{"id", "next"}, {"history", replacement.restore.at("history")}, {"state_revision", 1}};
+  EXPECT_ANY_THROW(next.receive({{"type", "session.created"}, {"session", session}}));
+  ASSERT_TRUE(fresh);
+  session["state_revision"] = 0;
+  next.receive({{"type", "session.created"}, {"session", session}});
+  ASSERT_EQ(apply(replacement, edit()).at("outcome"), "committed");
+  next.receive({{"type", "session.closed"}});
+  History reconnect(db, "local", fresh);
+  EXPECT_EQ(reconnect.id, replacement.id);
+  EXPECT_EQ(reconnect.revision(), 1);
+}
 TEST(Desktop, Frames) {
   Frames f;
   EXPECT_FALSE(f.match(ImplicitFrame{}, 0));
@@ -1216,6 +1232,42 @@ TEST_F(Session, IndependentListWaitsAfterReviewDenial) {
   EXPECT_EQ(responses.size(), 1u) << js::serialize(last());
   p.receive({{"type", "computer.safety.finished"}, {"check_id", "b"}, {"outcome", "allowed"}});
   dispatch();
+  EXPECT_EQ(last().at("status"), "succeeded");
+}
+TEST_F(Session, SubmissionInvalidatesSplitCanvasAfterReviewDenial) {
+  p.receive({{"type", "computer.safety.started"}, {"check_id", "check"}});
+  batch({ready("review", "confirm")});
+  p.receive({{"type", "computer.safety.finished"}, {"check_id", "check"}, {"outcome", "blocked"}});
+  batch(
+      {Object{{"op", "begin"}, {"command_id", "list"}}, Object{{"op", "begin"}, {"command_id", "clear"}}});
+  dispatch();
+  ASSERT_EQ(last().at("code"), "safety_blocked");
+  ASSERT_TRUE(p.submit("next turn"));
+  batch({ready("list", "canvas.list")});
+  batch({ready("clear", "annotations.clear")});
+  dispatch();
+  dispatch();
+  dispatch();
+  ASSERT_EQ(last().at("command_id"), "list");
+  ASSERT_EQ(last().at("status"), "skipped");
+  EXPECT_EQ(last().at("code"), "stale_context");
+  dispatch();
+  ASSERT_TRUE(ui.scenes.empty());
+  ASSERT_EQ(last().at("command_id"), "clear");
+  EXPECT_EQ(last().at("code"), "stale_context");
+}
+TEST_F(Session, LongSynchronousTypingKeepsExplicitFrame) {
+  EventLoop loop(p);
+  ctl.frames.sent(0, 9000, now_ms(), 9000);
+  auto type = ready("type", "type", {{"text", string(3000, 'a')}});
+  type["input_video_capture_ntp_ms"] = 9000;
+  batch({type});
+  for (int i = 0; i < 3002 && responses.empty(); ++i) {
+    loop.poll();
+    ASSERT_TRUE(loop.advance());
+  }
+  ASSERT_FALSE(responses.empty());
+  EXPECT_EQ(desktop.sent, 3000);
   EXPECT_EQ(last().at("status"), "succeeded");
 }
 TEST_F(Session, CheckBeforeFirstKey) {
@@ -1744,6 +1796,30 @@ TEST_F(Session, SuppressionRevokesInheritedStampBeforeFirstInvalidation) {
   EXPECT_EQ(desktop.sent, 0);
 }
 
+TEST_F(Session, HotkeyRejectsEmptyComponentsBeforeInput) {
+  stamp();
+  for (auto keys : {"ctrl+a+", "+ctrl+a", "ctrl++a"}) {
+    SCOPED_TRACE(keys);
+    batch({ready(keys, "hotkey", {{"hotkey", keys}})});
+    dispatch();
+    EXPECT_EQ(last().at("status"), "failed");
+    EXPECT_EQ(desktop.sent, 0);
+  }
+  batch({ready("valid", "hotkey", {{"hotkey", "ctrl+a"}})});
+  dispatch();
+  EXPECT_EQ(last().at("status"), "succeeded");
+  EXPECT_EQ(desktop.sent, 1);
+}
+
+TEST(Drawing, CanvasIdRejectsUnicodeWhitespace) {
+  Drawings drawings{800, 600};
+  for (auto id : {"a\vb", "a\u0085b", "a\u3000b"}) {
+    SCOPED_TRACE(id);
+    EXPECT_ANY_THROW(
+        drawings.edit("canvas", {{"canvas_id", id}, {"origin", Array{0, 0}}, {"size", Array{10, 10}}}));
+  }
+}
+
 TEST_F(Session, InvalidMouseButtonFailsBeforeClick) {
   stamp();
   batch({ready("bad", "click", {{"button", "lef"}})});
@@ -1958,6 +2034,27 @@ TEST_F(Session, DeniedCancellationLeavesReviewIntact) {
   EXPECT_EQ(last().at("status"), "succeeded") << js::serialize(last());
   dispatch();
   EXPECT_EQ(last().at("code"), "safety_blocked") << js::serialize(last());
+}
+TEST_F(Session, StampedDeltaCannotAuthorizeEarlierBegin) {
+  ctl.frames.sent(0, 1000, now_ms(), 1000);
+  p.invalidate();
+  ctl.frames.sent(ctl.frames.generation, 9000, now_ms(), 9000);
+  batch({Object{{"op", "begin"},
+                {"command_id", "x"},
+                {"command_type", "computer.label"},
+                {"preview", Object{{"at", Array{10, 20}}, {"text", "draft"}}}},
+         Object{
+             {"op", "delta"}, {"command_id", "x"}, {"input_video_capture_ntp_ms", 9000}, {"append", "!"}}});
+  dispatch();
+  ASSERT_TRUE(ui.scenes.empty());
+  dispatch();
+  EXPECT_TRUE(ui.scenes.empty());
+  batch({ready("x", "label", {{"at", Array{10, 20}}, {"text", "final"}})});
+  dispatch();
+  ASSERT_EQ(ui.scenes.size(), 1u);
+  ui.finish();
+  dispatch();
+  EXPECT_EQ(last().at("status"), "succeeded");
 }
 TEST_F(Session, QueuedUpdatesShareRevocation) {
   ctl.frames.sent(0, 9000, now_ms(), 9000);

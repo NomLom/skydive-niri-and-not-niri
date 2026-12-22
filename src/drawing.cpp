@@ -331,8 +331,11 @@ void Drawings::edit(string t, const Object &c) {
   auto panel = [&](auto &p) { return get(p, "id") == target; };
   if (t == "canvas") {
     auto n = ident(c.at("canvas_id"));
-    for (auto p = n.data(); *p; p = g_utf8_next_char(p))
-      check(!g_unichar_isspace(g_utf8_get_char(p)));
+    for (auto p = n.data(); *p; p = g_utf8_next_char(p)) {
+      auto ch = g_utf8_get_char(p);
+      // Unicode White_Space also includes vertical tab and NEXT LINE.
+      check(!g_unichar_isspace(ch) && ch != '\v' && ch != 0x85);
+    }
     auto pair = [](const Json &p) {
       for (auto &v : p.as_array())
         integer(v, -65536);

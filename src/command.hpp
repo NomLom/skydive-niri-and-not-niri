@@ -128,7 +128,7 @@ private:
   struct Receiving {
     CommandKind kind = CommandKind::Unknown;
     std::variant<Preview, FreshFrameRequired, Skip> preview;
-    void update(CommandKind, WireStamp, bool waiting);
+    PreviewFrame update(CommandKind, WireStamp, bool waiting);
     void interrupt(Reason);
     Ready ready(CommandExecutor &, Object, CommandInfo, ReadyOrder, TimePoint, bool, WireStamp);
   };
@@ -257,8 +257,13 @@ public:
 
 private:
   friend class CommandScheduler;
+  bool canContinueTyping() const {
+    auto running = std::get_if<Running>(&state);
+    return running && std::holds_alternative<Typing>(running->execution) && !executor.inputPending();
+  }
   struct PreviewUpdate {
     Object fields;
+    PreviewFrame frame;
   };
   PreviewUpdate update(const Object &, WireStamp, bool waiting);
   void skip(Reason);

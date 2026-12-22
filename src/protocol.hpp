@@ -39,6 +39,7 @@ public:
   CommandScheduler(const CommandScheduler &) = delete;
   CommandScheduler &operator=(const CommandScheduler &) = delete;
   void enqueue(const Object &, TurnId, bool, TaskStore::Snapshot, TimePoint);
+  bool canContinueTyping() const;
   void clear();
   void invalidate(bool acknowledged = false);
   void activity(const Activity &e);
@@ -82,6 +83,7 @@ class Protocol {
   void transmit(Object m) { send({encode(m)}); }
 
 public:
+  std::function<void()> onHistoryConfirmed;
   Protocol(Database &db, History &sync, CommandExecutor &control, std::function<void(Packet)> send,
            std::function<void(Replies)> archive, string id = {}, int mode = 0)
       : db(db), sync(sync), control(control), tasks(db), scheduler(control), send(std::move(send)),
@@ -97,6 +99,7 @@ public:
   bool closing() const { return phase == SessionPhase::Closing || phase == SessionPhase::Closed; }
   bool remoteClosed() const { return phase == SessionPhase::Closed; }
   bool finished() const { return turnPhase == TurnPhase::Completed; }
+  bool canContinueTyping() const { return scheduler.canContinueTyping(); }
   void started() {
     check(phase == SessionPhase::Starting);
     phase = SessionPhase::Active;

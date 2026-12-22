@@ -102,19 +102,24 @@ Command::Finished Command::Request::stop(ActiveOperation operation, StopOutcome 
   return finish(Failed{operation.info()});
 }
 
-void Command::Receiving::update(CommandKind type, WireStamp stamp, bool waiting) {
+PreviewFrame Command::Receiving::update(CommandKind type, WireStamp stamp, bool waiting) {
   if (type != CommandKind::Unknown)
     kind = type;
   auto reference = std::get_if<Preview>(&preview);
   if (!reference)
-    return;
-  if (waiting)
+    return {};
+  if (waiting) {
     preview = FreshFrameRequired{};
-  else if (stamp && std::holds_alternative<ImplicitFrame>(reference->frame))
+    return {};
+  }
+  if (stamp && std::holds_alternative<ImplicitFrame>(reference->frame))
     reference->frame = InheritedFrame{*stamp};
+  return reference->frame;
 }
 void Command::Receiving::interrupt(Reason reason) {
-  if (!std::holds_alternative<Skip>(preview))
+  // Only the safety denial can be ignored by a later canvas list or clear.
+  auto skip = std::get_if<Skip>(&preview);
+  if (!skip || (skip->reason == Reason::SafetyBlocked && reason == Reason::Stale))
     preview = Skip{reason};
 }
 static bool ignores(CommandKind kind, Reason reason) {
@@ -172,8 +177,7 @@ void Command::revokePreviewFrame() {
 Command::PreviewUpdate Command::update(const Object &fields, WireStamp frame, bool waiting) {
   check(receiving());
   auto type = commandKind(commandType(str(get(fields, "command_type"))));
-  std::get<Receiving>(state).update(type, frame, waiting);
-  return {fields};
+  return {fields, std::get<Receiving>(state).update(type, frame, waiting)};
 }
 void Command::ready(Object original, int64_t order, TimePoint now, bool waiting, WireStamp frame) {
   check(receiving());
@@ -285,19 +289,18 @@ bool Command::processPreview(const PreviewUpdate &update, const DispatchContext 
     revokePreviewFrame();
     return true;
   }
-  // Queued updates carry only the patch. Revocation applies to every
-  // outstanding patch, including those received before the first dispatch.
-  const Preview *preview = nullptr;
-  if (auto receiving = std::get_if<Receiving>(&state))
-    preview = std::get_if<Preview>(&receiving->preview);
-  else if (auto ready = std::get_if<Ready>(&state); ready && ready->preview) {
+  // Revocation applies to all queued patches, but a stamp only applies
+  // from the patch that supplied it onwards.
+  if (auto receiving = std::get_if<Receiving>(&state)) {
+    if (!std::holds_alternative<Preview>(receiving->preview))
+      return true;
+  } else if (auto ready = std::get_if<Ready>(&state); ready && ready->preview) {
     auto candidate = std::get_if<Candidate>(&ready->work);
-    if (candidate && !std::holds_alternative<Malformed>(candidate->action))
-      preview = &*ready->preview;
-  }
-  if (!preview)
+    if (!candidate || std::holds_alternative<Malformed>(candidate->action))
+      return true;
+  } else
     return true;
-  if (auto inherited = std::get_if<InheritedFrame>(&preview->frame))
+  if (auto inherited = std::get_if<InheritedFrame>(&update.frame))
     return displayPreview(update.fields, *inherited, ctx.now);
   return displayPreview(update.fields, ImplicitFrame{}, ctx.now);
 }

@@ -1,6 +1,5 @@
 #include "controls.hpp"
 #include "command_kind.hpp"
-#include <sstream>
 #include <format>
 #include <utility>
 using namespace std::chrono_literals;
@@ -549,10 +548,9 @@ CommandPayload CommandExecutor::decode(const Object &c, const CommandInfo &info,
     else if (get(c, "keys").is_array())
       names = c.at("keys").as_array();
     else {
-      std::istringstream stream(ident(fallback(get(c, "hotkey"), get(c, "name"))));
-      string k;
-      while (std::getline(stream, k, '+'))
-        names.emplace_back(k);
+      auto shortcut = ident(fallback(get(c, "hotkey"), get(c, "name")));
+      for (auto key : shortcut | std::views::split('+'))
+        names.emplace_back(string_view(key));
     }
     check(!names.empty() && names.size() <= 16);
     string name;
