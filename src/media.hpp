@@ -41,6 +41,7 @@ struct Microphone {
   bool enabled = false;
   uint32_t ts = g_random_int();
   ~Microphone();
+  static string listSources();
   void start(string name);
   void stop();
   void tick(rtc::Track &track);

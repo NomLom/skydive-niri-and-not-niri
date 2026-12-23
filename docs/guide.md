@@ -18,7 +18,7 @@ worker waits for a reply. GNOME Shell can also host the controls.
   libsystemd, Wayland, xkbcommon, X11, Xext, X11-XCB, XCB, xcb-xtest,
   XRandR, x264, libswscale and libavutil.
 - For live audio, install the GStreamer PipeWire, Opus, level, RTP and
-  rtpmanager plugins. The optional `/mic-list` command uses `pactl`.
+  rtpmanager plugins.
 - Tests require GoogleTest, Fontconfig and libeis development files. Pass
   `-DBUILD_TESTING=OFF` to CMake for an application-only build.
 - The native overlay also needs GTK 3.24 with the Wayland and X11 backends

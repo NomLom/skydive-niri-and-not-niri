@@ -40,7 +40,10 @@ done
 if "$client" --timeout 1 "" </dev/null 2>"$dir/error"; then exit 1; fi
 grep -Fq '8192 UTF-8 bytes' "$dir/error"
 
-printf '/mic-status\nexit\n' | "$client" --repl >"$dir/output" 2>"$dir/error"
+# Listing inputs without a PipeWire server leaves the microphone and session idle.
+printf '/mic-list\n/mic-status\nexit\n' |
+  PIPEWIRE_REMOTE="$dir/missing" "$client" --repl >"$dir/output" 2>"$dir/error"
+grep -Eq 'No audio inputs found|Cannot query PipeWire audio sources' "$dir/output"
 grep -q 'Microphone inactive' "$dir/output"
 if grep -Fq 'Cannot open ~/.codex/auth.json' "$dir/error"; then exit 1; fi
 

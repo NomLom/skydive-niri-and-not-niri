@@ -484,9 +484,7 @@ static int run(Settings s) {
   Terminal terminal;
   auto command = [&](const string &line) {
     if (line == "/mic-list") {
-      g_autofree char *out = nullptr;
-      g_spawn_command_line_sync("pactl list short sources", &out, nullptr, nullptr, nullptr);
-      std::cout << (out ? out : "No sources found\n");
+      std::cout << Microphone::listSources();
       return;
     }
     if (line == "/mic-status") {

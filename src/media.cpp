@@ -80,6 +80,34 @@ static void halt(GstElement *&p, GstElement *&child) {
   gst_clear_object(&child);
   gst_clear_object(&p);
 }
+string Microphone::listSources() {
+  g_autoptr(GstDeviceProvider) provider = gst_device_provider_factory_get_by_name("pipewiredeviceprovider");
+  if (!provider || !gst_device_provider_start(provider))
+    return "Cannot query PipeWire audio sources\n";
+
+  g_autolist(GstDevice) devices = gst_device_provider_get_devices(provider);
+  gst_device_provider_stop(provider);
+  string result;
+  for (auto it = devices; it; it = it->next) {
+    auto device = GST_DEVICE(it->data);
+    if (!gst_device_has_classes(device, "Audio/Source"))
+      continue;
+    g_autoptr(GstStructure) props = gst_device_get_properties(device);
+    auto name = props ? gst_structure_get_string(props, "node.name") : nullptr;
+    if (!name || !*name)
+      continue;
+    g_autofree char *label = gst_device_get_display_name(device);
+    gboolean isDefault = false;
+    gst_structure_get_boolean(props, "is-default", &isDefault);
+    result += label && *label ? label : name;
+    if (isDefault)
+      result += " (default)";
+    result += "\n  /mic ";
+    result += name;
+    result += '\n';
+  }
+  return result.empty() ? "No audio inputs found\n" : result;
+}
 Microphone::~Microphone() {
   stop();
 }
