@@ -3,6 +3,7 @@
 set -euo pipefail
 umask 077
 cd "$(dirname "$0")/.."
+command -v pw-record >/dev/null || { echo "Install PipeWire tools first."; exit 1; }
 [[ $EUID != 0 && $(uname -m) == x86_64 ]] || { echo "Run as a desktop user on x86_64 Linux."; exit 1; }
 base="$HOME/.local/share/skydive-niri"
 dest="$base/dictation"
@@ -12,14 +13,13 @@ probe() {
 import json, sys
 info = json.load(sys.stdin)
 for k,v in info.items(): print(k,v)
-sys.exit(0 if info.get("Whisper base") == "ready" and info.get("pw-record") == "ready" else 1)'
+sys.exit(0 if info.get("Whisper base") == "ready" else 1)'
 }
 if [[ -e "$dest" || -L "$dest" ]]; then
     echo "Checking the existing dictation environment without replacing it."
     probe "$dest/bin/python" || { echo "See the repair steps in docs/install.md."; exit 1; }
     exit 0
 fi
-command -v pw-record >/dev/null || { echo "Install PipeWire tools first."; exit 1; }
 work=$(mktemp -d "$base/.setup.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 python3 -m venv "$work/tools"
