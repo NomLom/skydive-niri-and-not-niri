@@ -4,7 +4,7 @@ import math
 import time
 from gi.repository import Gtk
 
-BUTTON_FACE = (0.84, 0.85, 0.86)  # soft silver
+BUTTON_FACE = (0.73, 0.78, 0.84)  # muted steel blue
 PRESETS = ((5, 15, 30, 60), (60, 120, 300, 600))
 DEFAULTS = (15, 300)
 NOTICE = ("Idle disconnects can save allowance.\n"

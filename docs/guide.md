@@ -145,10 +145,10 @@ The right-hand controls stay anchored unless the bar needs room at the
 left edge of the display.
 
 Click the circular arrow or press Enter to send. Hover over Send for details.
-Silver means offline or finishing a disconnect. Amber indicates a pending
+Muted steel blue means offline or finishing a disconnect. Amber indicates a pending
 connection, permission request or another session. Blue means connected.
 During the last 15 seconds of an idle timer (or the entire timer if shorter),
-the blue edge fades to silver. Activity restores blue. The separate Stop
+the bright blue edge fades to muted steel blue. Activity restores blue. The separate Stop
 button still controls disconnection.
 
 Red warns about a failure, lost microphone signal, stalled disconnect or
