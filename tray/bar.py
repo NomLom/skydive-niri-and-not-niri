@@ -207,7 +207,7 @@ class Bar(Gtk.Window):
     def submit(self,entry):
         text=entry.get_text()
         t=self.tray
-        if self.dictation.busy or not text.strip() or self.awaiting or t.deadline:
+        if t.state=="permission" or self.dictation.busy or not text.strip() or self.awaiting or t.deadline:
             return
         if not t.child:
             t.start(False)
@@ -243,7 +243,7 @@ class Bar(Gtk.Window):
                 self.awaiting=None
         local=self.dictation
         self.mic.set_sensitive(not local.busy and (live or t.start_item.get_sensitive()))
-        local.button.set_sensitive(bool(local.proc) or (not local.busy and not mic and not self.awaiting and t.state not in ("opening","closing")))
+        local.button.set_sensitive(bool(local.proc) or (not local.busy and not mic and not self.awaiting and t.state not in ("permission","opening","closing")))
         if local.busy and mic:
             local.cancel()
         if local.busy or (t.working and live):
@@ -251,7 +251,7 @@ class Bar(Gtk.Window):
             self.last=now
         elapsed=max(0,now-self.last)
         target=0.
-        label={"busy":"Other session","disabled":"Disabled","failed":"Check session","opening":"Connecting…","closing":"Stopping…"}.get(t.state,"Offline")
+        label={"permission":"Permission…","busy":"Other session","disabled":"Disabled","failed":"Check session","opening":"Connecting…","closing":"Stopping…"}.get(t.state,"Offline")
         warning=False
         if live:
             if now-t.heartbeat>3:

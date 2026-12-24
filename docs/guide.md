@@ -122,8 +122,14 @@ Choose a longer timer or Off for continuous work.
 
 Typing resets the countdown. Pending work, queued tasks and confirmations pause it. Unsent drafts remain in the bar. While connected, the Stop square warms from black to red over 15–60 seconds of inactivity. Detected speech, typing or work cools it in about 1.4 seconds. This is an idle warning, not a quota meter. The bar requires GTK Layer Shell and uses local WebRTC voice activity detection.
 
-Opening the tray leaves it idle. Choose a resolution and click **Start voice**
-to start sharing with the usual portal permissions. Changing the selection
+On desktops supporting temporary remote desktop approval, opening the tray
+requests keyboard, pointer and one display. The tray releases the desktop
+immediately after approval. It keeps a single-use restore token in memory,
+renews it on each connection and forgets it on quit, disable or revocation.
+The desktop can prompt again if restoration is unavailable or denied.
+Startup does not connect to Skydive or start the mic.
+
+Choose a resolution and click **Start voice** to start sharing. Changing the selection
 affects only the next session. The mic indicator tracks recent outgoing
 packets. **Mute microphone** leaves screen sharing and input enabled.
 **Stop session** disconnects and releases the desktop. Uncheck **Enable sessions**

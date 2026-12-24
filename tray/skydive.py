@@ -37,6 +37,7 @@ PRESETS = {
     0.625: _("Extra high"), 0.75: _("Max"), 1.0: _("Native"),
 }
 STATUS = {
+    "permission": _("Waiting for desktop permission…"),
     "disabled": _("Disabled · Bun off"),
     "idle": _("Idle · microphone off"),
     "busy": _("Another Skydive session is running"),
@@ -103,15 +104,20 @@ def other_session():
     return False
 
 
-def launch(scale, bun="bun"):
+def launch(scale, bun="bun", grant=None):
     if scale not in PRESETS:
         raise ValueError("Invalid video scale")
     state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "skydive-niri"
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     db = state / "voice.sqlite3"
+    fds, extra = (), {}
+    if grant:
+        fds, streams = grant
+        extra = dict(SDN_TRAY_FDS=",".join(map(str, fds)), SDN_TRAY_STREAMS=streams)
     return subprocess.Popen(
         [bun, "tray/voice.ts"], cwd=ROOT, start_new_session=True,
-        env=dict(os.environ, SDN_EXTERNAL_BAR="1", SDN_HISTORY_DB=str(db), SDN_VIDEO_SCALE=str(scale)), bufsize=0,
+        env=dict(os.environ, SDN_EXTERNAL_BAR="1", SDN_HISTORY_DB=str(db), SDN_VIDEO_SCALE=str(scale), **extra),
+        pass_fds=fds, bufsize=0,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
 
@@ -131,6 +137,8 @@ class Tray:
         self.bar = self.idle_request = None
         self.working = False
         self.heartbeat = 0.
+        self.access = None
+        self.authorizing = False
         self.quitting = False
         self.check_at = 0
         self.menu = Gtk.Menu()
@@ -216,6 +224,8 @@ class Tray:
 
     def toggle_enabled(self, button):
         if not button.get_active():
+            if self.access:
+                self.access.forget()
             if self.child:
                 self.stop()
             else:
@@ -256,7 +266,7 @@ class Tray:
                 "waiting": "dialog-warning", "failed": "dialog-error",
                 "opening": "network-connect"}.get(state, ICON)
         self.icon.set_icon_full(icon, label)
-        self.start_item.set_sensitive(not self.child and state not in ("busy", "disabled"))
+        self.start_item.set_sensitive(not self.child and state not in ("busy", "disabled", "opening", "permission"))
         self.connect_item.set_sensitive(self.start_item.get_sensitive())
         self.review.set_sensitive(state in ("muted", "streaming", "waiting"))
         if not self.child:
@@ -265,7 +275,33 @@ class Tray:
         self.mic.set_label(_("Unmute microphone") if state == "muted" else _("Mute microphone"))
         self.stop_item.set_sensitive(bool(self.child) and state != "closing")
 
+    def prepare_access(self):
+        if self.child or self.quitting or not self.enabled.get_active() or self.busy():
+            return False
+        from desktop_access import DesktopAccess
+        access = DesktopAccess(self.stop)
+        if not access.supported():
+            return False
+        self.access = access
+        self.authorizing = True
+        self.show("permission")
+        try:
+            access.prepare()
+            self.show("idle")
+            if access.token:
+                self.info.set_label(_("Idle · desktop approved until quit"))
+            else:
+                self.info.set_label(_("Desktop permission needed on each connection"))
+        except (OSError, GLib.Error):
+            self.show("idle")
+            self.info.set_label(_("Desktop access not granted · retry on connect"))
+        finally:
+            self.authorizing = False
+        return False
+
     def start(self, mic=True):
+        if self.authorizing:
+            return
         if self.bar and self.bar.dictation.busy:
             return
         if self.child or self.quitting or not self.enabled.get_active():
@@ -276,10 +312,20 @@ class Tray:
         try:
             self.refresh_modes()
             self.active_scale = next(scale for scale, button in self.presets.items() if button.get_active())
-            self.child = self.spawn(self.active_scale)
-        except OSError:
+            if self.access:
+                self.authorizing = True
+                self.show("permission")
+                with self.access.worker() as grant:
+                    if self.quitting or not self.enabled.get_active():
+                        raise OSError("Cancelled")
+                    self.child = self.spawn(self.active_scale, grant=grant)
+            else:
+                self.child = self.spawn(self.active_scale)
+        except (OSError, GLib.Error):
             self.show("failed")
             return
+        finally:
+            self.authorizing = False
         os.set_blocking(self.child.stdout.fileno(), False)
         self.buffer = b""
         self.last = time.monotonic()
@@ -317,12 +363,16 @@ class Tray:
         if self.bar:
             self.bar.dictation.cancel()
         self.quitting = True
+        if self.access:
+            self.access.forget()
         if self.child:
             self.stop()
         else:
-            Gtk.main_quit()
+            GLib.idle_add(Gtk.main_quit) if self.authorizing else Gtk.main_quit()
 
     def tick(self):
+        if self.authorizing:
+            return True
         p = self.child
         if not p:
             if time.monotonic() < self.check_at:
@@ -380,6 +430,8 @@ class Tray:
                 return True
             p.stdin.close()
             p.stdout.close()
+            if self.access:
+                self.access.close()
             self.child = self.deadline = None
             self.refresh_modes()
             self.show("failed" if result else "ended")
@@ -401,9 +453,10 @@ if __name__ == "__main__":
     parser.add_argument("--bun", default="bun")
     args = parser.parse_args()
     from bar import Bar
-    tray = Tray(spawn=lambda scale: launch(scale, args.bun))
+    tray = Tray(spawn=lambda scale, **kw: launch(scale, args.bun, **kw))
     tray.bar = Bar(tray)
     tray.bar.connect("hide", lambda *_: tray.visible.set_active(False))
     for sig in (signal.SIGINT, signal.SIGTERM):
         add_signal(GLib.PRIORITY_DEFAULT, sig, tray.quit)
+    GLib.idle_add(tray.prepare_access)
     Gtk.main()
