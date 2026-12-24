@@ -72,7 +72,7 @@ fi
 while read -r hash name; do
     rpm="$headers/$name"
     LC_ALL=C rpmkeys --checksig "$rpm" | grep -q 'signatures OK' || fail "Unverified RPM $name"
-    (cd "$work/sys" && rpm2cpio "$rpm" | cpio --quiet -idmu --no-absolute-filenames)
+    (cd "$work/sys" && rpm2cpio "$rpm" > "$work/header.cpio" && cpio --quiet -idmu --no-absolute-filenames < "$work/header.cpio")
 done < HEADERS.sha256
 # Development packages use relative links to the runtime already shipped by Bazzite.
 prefix="$work/sys/usr"
