@@ -40,7 +40,7 @@ class Clock(Gtk.Button):
             pass
         self.set_focus_on_click(False)
         self.art = Gtk.DrawingArea()
-        self.art.set_size_request(34, 40)
+        self.art.set_size_request(105, 40)
         self.art.connect("draw", self.paint)
         self.add(self.art)
         self.connect("clicked", self.cycle)
@@ -57,7 +57,9 @@ class Clock(Gtk.Button):
         self.limits = [text, voice]
         self.saved = [n or previous for n, previous in zip(self.limits, self.saved)]
         self.refresh()
-        self.notice = self.description
+        self.notice = { (True, True): "Text + voice", (True, False): "Text only",
+                        (False, True): "Voice only", (False, False): "Timers off"
+                      }[bool(text), bool(voice)]
         self.until = time.monotonic() + 2.5
         self.bar.activity()
         try:
@@ -135,7 +137,20 @@ class Clock(Gtk.Button):
         return True
 
     def paint(self, widget, cr):
-        cr.translate(widget.get_allocated_width()/2, widget.get_allocated_height()/2)
+        # Draw both values inside the same fixed button, independent of label length.
+        cr.select_font_face("Sans", 0, 1)
+        cr.set_font_size(10)
+        for name, value, y in zip(("Text", "Mic"), self.limits, (17, 30)):
+            cr.set_source_rgb(.72, .79, .86)
+            cr.move_to(4, y)
+            cr.show_text(name)
+            text = duration(value)
+            if len(text) > 6:
+                text = f"{value}s"
+            cr.set_source_rgb(*((.33, .9, .98) if value else (.63, .66, .7)))
+            cr.move_to(68 - cr.text_extents(text).x_advance, y)
+            cr.show_text(text)
+        cr.translate(widget.get_allocated_width()-17, widget.get_allocated_height()/2)
         cr.set_source_rgb(.98, .99, 1)
         cr.arc(0, 0, 14, 0, math.tau)
         cr.fill()
@@ -152,8 +167,3 @@ class Clock(Gtk.Button):
             cr.move_to(-8, 8)
             cr.line_to(8, -8)
             cr.stroke()
-        else:
-            for x, enabled in zip((-3, 3), self.limits):
-                cr.set_source_rgb(*((.01,.86,.95) if enabled else (.3,.36,.43)))
-                cr.arc(x, 17, 1.6, 0, math.tau)
-                cr.fill()

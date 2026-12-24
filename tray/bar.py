@@ -6,7 +6,7 @@ import gi
 gi.require_version("GtkLayerShell", "0.1")
 from dictation import Dictation
 from timeouts import Clock
-from gi.repository import GtkLayerShell as Layer, Gtk, Gdk, GLib
+from gi.repository import GtkLayerShell as Layer, Gtk, Gdk, GLib, Pango
 
 IDLE = 15
 
@@ -78,7 +78,6 @@ class Bar(Gtk.Window):
         self.mic.add(self.mic_art)
         self.entry=Gtk.Entry()
         self.entry.set_placeholder_text("Ask Skydive…")
-        self.entry.set_width_chars(27)
         self.entry.set_max_length(680)
         self.entry.set_icon_from_icon_name(Gtk.EntryIconPosition.SECONDARY,"go-next-symbolic")
         self.entry.connect("changed",self.dictation.disarm)
@@ -88,7 +87,11 @@ class Bar(Gtk.Window):
         self.entry.connect("changed",lambda *_: self.activity())
         box.pack_start(self.entry,True,True,0)
         self.status=Gtk.Label()
-        self.status.set_size_request(76,-1)
+        # A minimum alone allows the natural label width to move click targets.
+        self.status.set_ellipsize(Pango.EllipsizeMode.END)
+        self.status.set_max_width_chars(1)
+        self.status.set_size_request(94,-1)
+        self.entry.set_width_chars(25)
         box.pack_start(self.status,False,False,0)
         self.clock=Clock(self)
         box.pack_start(self.clock,False,False,0)
@@ -292,6 +295,7 @@ class Bar(Gtk.Window):
             warning=bool(local.proc)
         if self.status.get_text()!=label:
             self.status.set_text(label)
+            self.status.set_tooltip_text(label)
             self.status.set_name("warning" if warning else "live" if live else "offline")
         heat=max(target,self.heat-dt/1.4) if target<self.heat else min(target,self.heat+dt*2)
         if heat!=self.heat:

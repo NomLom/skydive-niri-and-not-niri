@@ -113,8 +113,8 @@ The draggable floating bar stays local until you press Enter, click the send arr
 
 Click the clock to cycle between text only, both timers and neither. Right-click
 to adjust each independently, including voice only. Presets, custom seconds
-(1–86400) and Off are saved locally. The two dots indicate enabled text
-and voice timers respectively. The defaults are 15 seconds for text and
+(1–86400) and Off are saved locally. The clock shows the text
+and mic limits directly, including Off. The defaults are 15 seconds for text and
 5 minutes for voice. Either timeout closes the whole session, including
 screen sharing and the microphone. Disconnecting can save allowance, especially
 during background listening. Saved history may miss context on reconnect.
