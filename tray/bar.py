@@ -38,7 +38,7 @@ class Bar(Gtk.Window):
         Layer.set_namespace(self,"skydive-bar")
         Layer.set_layer(self,Layer.Layer.OVERLAY)
         Layer.set_keyboard_mode(self,Layer.KeyboardMode.ON_DEMAND)
-        for edge in (Layer.Edge.TOP,Layer.Edge.LEFT):
+        for edge in (Layer.Edge.TOP,Layer.Edge.RIGHT):
             Layer.set_anchor(self,edge,True)
         Layer.set_exclusive_zone(self,-1)
         css = Gtk.CssProvider()
@@ -114,20 +114,69 @@ class Bar(Gtk.Window):
         self.monitor=Gdk.Display.get_default().get_monitor(0)
         Layer.set_monitor(self,self.monitor)
         self.show_all()
+        self.set_focus(None)
+        # Keep saved coordinates relative to the original full-width bar.
+        self.full_width=self.get_preferred_width()[1]
+        self.full_entry=self.entry.get_preferred_width()[1]
+        self.compact_entry=min(self.full_entry,self.entry.create_pango_layout("Ask…").get_pixel_size()[0]+22)
+        self.entry.set_width_chars(1)
+        self.entry.set_max_width_chars(1)
+        self.expanded=False
+        self.animation=None
+        self.set_prompt_width(self.compact_entry)
+        self.entry.connect("notify::has-focus",self.sync_prompt)
+        self.entry.connect("changed",self.sync_prompt)
         try:
             x,y=map(int,self.path.read_text().split())
         except (OSError,ValueError):
-            x,y=(self.monitor.get_geometry().width-self.get_preferred_width()[1])//2,20
+            x,y=(self.monitor.get_geometry().width-self.full_width)//2,20
         self.place(x,y)
         self.previous=None
         self.update()
         self.timer=GLib.timeout_add(50,self.update)
 
+    def set_prompt_width(self,width):
+        self.prompt_width=width
+        self.entry.set_size_request(width,-1)
+        if hasattr(self,"x"):
+            self.position_right()
+
+    def sync_prompt(self,*_):
+        if self.drag:
+            return
+        expand=bool(self.entry.has_focus() or self.entry.get_text_length() or self.dictation.busy or self.dictation.notice)
+        if expand==self.expanded:
+            return
+        self.expanded=expand
+        if self.animation is not None:
+            self.remove_tick_callback(self.animation)
+            self.animation=None
+        start=self.prompt_width
+        end=self.full_entry if expand else self.compact_entry
+        if not self.get_mapped() or not self.get_settings().get_property("gtk-enable-animations"):
+            self.set_prompt_width(end)
+            return
+        began=GLib.get_monotonic_time()
+        def animate(widget,clock):
+            t=min(1.,max(0.,(clock.get_frame_time()-began)/200000))
+            self.set_prompt_width(round(start+(end-start)*t*t*(3-2*t)))
+            if t>=1:
+                self.animation=None
+                return False
+            return True
+        self.animation=self.add_tick_callback(animate)
+
+    def position_right(self):
+        # Only shift the controls when expansion would cross the left screen edge.
+        screen=self.monitor.get_geometry().width
+        width=self.full_width-self.full_entry+self.prompt_width
+        Layer.set_margin(self,Layer.Edge.RIGHT,max(0,screen-max(width,self.x+self.full_width)))
+
     def place(self,x,y):
         r=self.monitor.get_geometry()
-        self.x=max(0,min(int(x),r.width-self.get_preferred_width()[1]))
+        self.x=max(self.prompt_width-self.full_entry,min(int(x),r.width-self.full_width))
         self.y=max(0,min(int(y),r.height-56))
-        Layer.set_margin(self,Layer.Edge.LEFT,self.x)
+        self.position_right()
         Layer.set_margin(self,Layer.Edge.TOP,self.y)
 
     def press(self,widget,event):
@@ -230,7 +279,7 @@ class Bar(Gtk.Window):
             self.status=label
             self.send_button.set_tooltip_text("Send (Enter) · "+label)
             self.send_button.get_accessible().set_name("Send · "+label)
-        placeholder=notice or "Ask Skydive…"
+        placeholder=notice or ("Ask Skydive…" if self.expanded else "Ask…")
         if self.entry.get_placeholder_text()!=placeholder:
             self.entry.set_placeholder_text(placeholder)
         indicator=(mode,round(blue,3),count)
@@ -272,6 +321,9 @@ class Bar(Gtk.Window):
         if event.keyval == Gdk.KEY_Escape and self.dictation.armed:
             self.dictation.disarm()
             return True
+        if event.keyval == Gdk.KEY_Escape and self.entry.has_focus():
+            self.set_focus(None)
+            return True
         return False
 
     def toggle(self,*_):
@@ -303,6 +355,7 @@ class Bar(Gtk.Window):
         self.activity()
 
     def update(self):
+        self.sync_prompt()
         t=self.tray
         now=time.monotonic()
         dt=now-self.frame

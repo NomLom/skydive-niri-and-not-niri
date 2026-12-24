@@ -139,6 +139,11 @@ the tray icon. The tray controls only the worker it started.
 
 ### Send and connection status
 
+Click **Ask…** or start local dictation to expand the prompt. The empty
+field folds back when it loses focus. Unsent drafts stay expanded.
+The right-hand controls stay anchored unless the bar needs room at the
+left edge of the display.
+
 Click the circular arrow or press Enter to send. Hover over Send for details.
 White means offline or finishing a disconnect. Amber indicates a pending
 connection, permission request or another session. Blue means connected.
