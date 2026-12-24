@@ -82,6 +82,7 @@ class Bar(Gtk.Window):
         self.mic=Gtk.Button()
         self.mic.set_focus_on_click(False)
         self.mic.connect("clicked",self.toggle)
+        self.mic.connect("button-press-event",self.mic_press)
         self.mic_art=Gtk.DrawingArea()
         self.mic_art.set_size_request(34,40)
         self.mic_art.connect("draw",self.draw_mic)
@@ -355,6 +356,16 @@ class Bar(Gtk.Window):
             return True
         return False
 
+    def mic_press(self,widget,event):
+        if event.button!=3:
+            return False
+        # GTK also emits double/triple press events for rapid clicks.
+        t=self.tray
+        if (event.type==Gdk.EventType.BUTTON_PRESS and t.child and not t.deadline
+                and t.state in ("streaming","waiting","muted") and not self.dictation.busy):
+            self.toggle()
+        return True
+
     def toggle(self,*_):
         self.activity()
         if self.tray.child:
@@ -399,7 +410,8 @@ class Bar(Gtk.Window):
             self.previous=t.state
             self.activity()
             self.mic_art.queue_draw()
-            self.mic.set_tooltip_text("Mute microphone" if mic else "Turn microphone on")
+            action="Mute" if mic else "Unmute"
+            self.mic.set_tooltip_text(f"{action} microphone · Click or right-click" if live else "Start voice")
             self.mic.set_sensitive(live or t.start_item.get_sensitive())
             self.stop.set_sensitive(not t.deadline and bool(t.child or self.allowance))
             if self.allowance:

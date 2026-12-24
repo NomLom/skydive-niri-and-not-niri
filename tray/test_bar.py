@@ -101,6 +101,25 @@ with tempfile.TemporaryDirectory() as temp, patch("skydive.Indicator"):
     assert b.indicator[0]=="error"
     t.show("ended")
     b.update()
+    from gi.repository import Gdk
+    from types import SimpleNamespace
+    click=SimpleNamespace(button=3,type=Gdk.EventType.BUTTON_PRESS)
+    with patch.object(t,"start") as start, patch.object(t,"send") as send:
+        assert b.mic_press(b.mic,click)
+        start.assert_not_called()
+        t.child=True
+        for state in ("opening","streaming","muted","closing"):
+            t.show(state)
+            assert b.mic_press(b.mic,click)
+        click.type=Gdk.EventType.DOUBLE_BUTTON_PRESS
+        t.show("streaming")
+        b.mic_press(b.mic,click)
+        click.button=1
+        assert not b.mic_press(b.mic,click)
+        assert send.call_count==2
+        send.assert_called_with("mic")
+        t.child=None
+        t.show("ended")
     assert warmth(15)==0 and warmth(60)==1
     b.place(80,100)
     b.release()
