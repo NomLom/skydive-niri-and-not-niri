@@ -78,16 +78,34 @@ and limits observed in live trials.
 
 ### KDE voice tray
 
+For a clean install, see [Bazzite setup, updates and recovery](install.md). The screenshots below use sample account limits and simulated connection states.
+
+<img src="images/toolbar-idle.png" width="329" alt="Compact floating toolbar">
+
+| Control | Main action | Other options |
+| --- | --- | --- |
+| Dotted grip | Drag the bar | Right-click for 50% opacity |
+| Blue mic | Dictate a local English draft | Right-click to keep a draft or send after 2 or 5 seconds |
+| Ask… | Click to type | An unsent draft stays open |
+| Chevron | Send, like Enter | Hover to see connection or error details |
+| Clock | Cycle idle modes | Right-click for independent text and voice limits |
+| Right mic | Start voice or toggle the live mic | Right-click to mute or unmute an existing session |
+| Stop square | Disconnect | While offline, click to refresh the allowance ring |
+
+<img src="images/toolbar-draft.png" width="539" alt="Expanded editable prompt">
+
+In the tray menu, **Show floating bar** only controls visibility. **Enable sessions** is the master switch for Skydive connections. Turning it off stops the current worker and forgets temporary desktop approval. Local dictation still works. The resolution applies on the next connection. Previous-task review has separate automatic and manual controls.
+
 The optional tray targets Plasma Wayland with PipeWire, libei and the Wayland
 overlay. In addition to the normal build and microphone requirements, install
-Python 3.9+, PyGObject and the GTK 3 and Ayatana AppIndicator3 or AppIndicator3
+Python 3.10+, PyGObject and the GTK 3 and Ayatana AppIndicator3 or AppIndicator3
 introspection packages. No Python dependencies are needed for the CLI.
 
-After `bun install` and `bun run build`, run `python3 tray/skydive.py` from the
+For a manual build, after `bun install --frozen-lockfile` and `bun run build`, run `python3 tray/skydive.py` from the
 checkout. Alternatively, run `python3 tray/install.py` with Bun on PATH to add
 **Skydive Voice** to the application menu. For a desktop shortcut, run
 `python3 tray/install.py --desktop` separately (requires `xdg-user-dir`).
-Both launchers point to this checkout. KDE may ask you to trust the shortcut.
+These manual launchers point to this checkout. KDE may ask you to trust the shortcut.
 To uninstall, quit the tray and delete each file printed by the installer.
 Reinstall if you move the checkout or Bun.
 
@@ -110,7 +128,7 @@ Speech detection uses libwebrtc-audio-processing-2.so.1 when installed.
 Without it the idle warning cannot detect speech. Rebuild the native overlay
 before starting this branch to avoid two input bars.
 
-The draggable floating bar stays local until you press Enter, click the send arrow or enable the mic. Drag the grip to move it. The tray can hide or restore it. The white Stop button disconnects and keeps the bar open. **Connect to Skydive · text** opens a session with the microphone off.
+Typing a draft leaves Skydive disconnected until you send it or start a session. Drag the grip to move it. The tray can hide or restore it. The Stop button disconnects and keeps the bar open. **Connect to Skydive · text** opens a session with the microphone off.
 
 Click the clock to cycle between text only, both timers and neither. Right-click
 to adjust each independently, including voice only. Presets, custom seconds
@@ -140,6 +158,8 @@ the tray icon. The tray controls only the worker it started.
 
 ### Send and connection status
 
+<img src="images/toolbar-sharing.png" width="329" alt="Blue chevron ring while sharing with the mic muted">
+
 Drag the dotted handle to move the bar. Right-click it to toggle **50% opacity**.
 The bar starts fully opaque and remembers your choice across restarts.
 
@@ -162,6 +182,8 @@ a numbered badge shows the auto-send countdown. Escape cancels auto-send.
 
 ### Codex allowance ring
 
+<img src="images/toolbar-voice.png" width="329" alt="Listening with a red idle warning and two recurring allowance windows">
+
 The ring inside Stop shows the signed-in Codex account's recurring limits.
 It stays blue down to 50% left, then shifts through amber to red. One window
 uses the whole circle. With two, the shorter window is on the right and the
@@ -178,6 +200,8 @@ service without opening Skydive. They exclude one-off reset credits and
 cannot measure usage attributable to Skydive alone.
 
 ### Local dictation
+
+On Bazzite x86-64, start with the [optional dictation installer](install.md#3-optional-local-speech-to-text). The manual steps below cover existing Python setups.
 
 Click the left mic once and speak. After about 1.2 seconds of quiet following
 speech, the local WebRTC detector stops recording and Whisper transcribes
