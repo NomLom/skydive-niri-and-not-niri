@@ -3,6 +3,7 @@
 import argparse
 import fcntl
 import gettext
+import math
 import os
 from pathlib import Path
 import signal
@@ -32,8 +33,8 @@ NAME = "skydive-niri-voice"
 ICON = str(ROOT / "tray/parachute.png")
 _ = gettext.translation("skydive-niri", ROOT / "locale", fallback=True).gettext
 PRESETS = {
-    1280: _("Low"), 1920: _("Medium"), 2560: _("High"),
-    3072: _("Extra high"), 3840: _("Max"),
+    0.25: _("Low"), 0.375: _("Medium"), 0.5: _("High"),
+    0.625: _("Extra high"), 0.75: _("Max"), 1.0: _("Native"),
 }
 STATUS = {
     "disabled": _("Disabled · Bun off"),
@@ -64,21 +65,30 @@ def logical_size(display):
 
 def choices(size):
     if not size:
-        return {cap: f"{label} (≤ {cap} px)" for cap, label in PRESETS.items()}
+        return {scale: f"{label} · {scale:g}×" for scale, label in PRESETS.items() if scale < 1}
 
-    modes = {}
     edge = max(size)
-    for cap, label in PRESETS.items():
-        if edge <= max(PRESETS) and (edge & ~1) <= cap:
-            w, h = size
-            modes[cap] = _("Native") + f" · 1× ({w & ~1}×{h & ~1})"
-            break
-        # Match the helper's nearest-even rounding, including half ties.
-        scale = cap / edge
-        w, h = (max(2, 2 * int(side * scale / 2 + 0.5)) for side in size)
-        # Reserve 1× for Native, even one pixel above the largest ceiling.
-        ratio = f"{scale:.4f}" if scale >= 0.995 else f"{scale:.2f}"
-        modes[cap] = f"{label} · ≈{ratio}× ({w}×{h})"
+    modes = {}
+    pixels = 3840 * 1080
+    upper = min(1, 3840 / edge, math.sqrt(pixels / math.prod(size)))
+    lower = 1 if edge <= 1920 else max(1280 / edge, 360 / min(size))
+    seen = set()
+    for scale, label in PRESETS.items():
+        if (lower >= 1 and upper == 1 and scale != 1) or (upper < 1 and scale == 1):
+            continue
+        factor = min(upper, max(scale, lower))
+        # Match the encoder's nearest-even rounding, including half ties.
+        w, h = (min(side & ~1, max(2, 2 * int(side * factor / 2 + 0.5))) for side in size)
+        if w * h > pixels:
+            if w >= h:
+                h = (pixels // w) & ~1
+            else:
+                w = (pixels // h) & ~1
+        if (w, h) in seen:
+            continue
+        seen.add((w, h))
+        ratio = f"{scale:g}" if factor == scale else f"≈{factor:.4f}".rstrip("0")
+        modes[scale] = f"{label} · {ratio}× ({w}×{h})"
     return modes
 
 
@@ -93,12 +103,12 @@ def other_session():
     return False
 
 
-def launch(cap, bun="bun"):
-    if cap not in PRESETS:
-        raise ValueError("Invalid video cap")
+def launch(scale, bun="bun"):
+    if scale not in PRESETS:
+        raise ValueError("Invalid video scale")
     return subprocess.Popen(
         [bun, "tray/voice.ts"], cwd=ROOT, start_new_session=True,
-        env=dict(os.environ, SDN_VIDEO_CAP=str(cap)), bufsize=0,
+        env=dict(os.environ, SDN_VIDEO_SCALE=str(scale)), bufsize=0,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
 
@@ -126,17 +136,17 @@ class Tray:
         self.menu.append(self.enabled)
         self.menu.append(Gtk.SeparatorMenuItem())
         self.detail = item(_("Resolution for next start"))
-        self.preferred = 1280
+        self.preferred = 0.25
         self.modes = {}
         self.presets = {}
         group = None
-        for cap in PRESETS:
+        for scale in PRESETS:
             button = Gtk.RadioMenuItem.new_with_label(group, "")
-            button.connect("toggled", self.select, cap)
+            button.connect("toggled", self.select, scale)
             group = button.get_group()
-            self.presets[cap] = button
+            self.presets[scale] = button
             self.menu.append(button)
-        self.presets[1280].set_active(True)
+        self.presets[0.25].set_active(True)
         self.menu.append(Gtk.SeparatorMenuItem())
         self.start_item = item(_("Start voice"), self.start)
         self.mic = item(_("Mute microphone"), lambda: self.send("mic"))
@@ -151,14 +161,14 @@ class Tray:
         self.icon.set_status(Indicator.IndicatorStatus.ACTIVE)
         self.timer = GLib.timeout_add(250, self.tick)
 
-    def select(self, button, cap):
+    def select(self, button, scale):
         if button.get_active():
-            self.preferred = cap
+            self.preferred = scale
             self.update_detail()
 
     def update_detail(self):
-        for cap, label in self.modes.items():
-            if self.presets[cap].get_active():
+        for scale, label in self.modes.items():
+            if self.presets[scale].get_active():
                 self.detail.set_label(_("Next start") + " · " + label)
                 break
 
@@ -179,12 +189,13 @@ class Tray:
         self.modes = modes
         # A temporarily smaller display must not erase the user's preference.
         preferred = self.preferred
-        for cap, button in self.presets.items():
-            button.set_visible(cap in modes)
-            if cap in modes:
-                button.set_label(_("Native") if modes[cap].startswith(_("Native") + " · ") else PRESETS[cap])
+        for scale, button in self.presets.items():
+            button.set_visible(scale in modes)
+            if scale in modes:
+                button.set_label(PRESETS[scale])
                 button.set_sensitive(len(modes) > 1)
-        self.presets[min(preferred, max(modes))].set_active(True)
+        selected = max((key for key in modes if key <= preferred), default=min(modes))
+        self.presets[selected].set_active(True)
         self.preferred = preferred
         self.update_detail()
 
@@ -196,7 +207,7 @@ class Tray:
         self.state = state
         label = STATUS[state]
         if self.child:
-            label += f" · ≤ {self.active_cap} px"
+            label += " · " + self.modes[self.active_scale]
         self.info.set_label(label)
         self.icon.set_title("Skydive Voice — " + label)
         icon = {"disabled": "system-shutdown", "streaming": "media-record", "muted": "microphone-sensitivity-muted",
@@ -216,8 +227,8 @@ class Tray:
             return
         try:
             self.refresh_modes()
-            self.active_cap = next(cap for cap, button in self.presets.items() if button.get_active())
-            self.child = self.spawn(self.active_cap)
+            self.active_scale = next(scale for scale, button in self.presets.items() if button.get_active())
+            self.child = self.spawn(self.active_scale)
         except OSError:
             self.show("failed")
             return
@@ -309,7 +320,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--bun", default="bun")
     args = parser.parse_args()
-    tray = Tray(spawn=lambda cap: launch(cap, args.bun))
+    tray = Tray(spawn=lambda scale: launch(scale, args.bun))
     for sig in (signal.SIGINT, signal.SIGTERM):
         add_signal(GLib.PRIORITY_DEFAULT, sig, tray.quit)
     Gtk.main()

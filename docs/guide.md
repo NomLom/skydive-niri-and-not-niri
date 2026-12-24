@@ -61,20 +61,19 @@ See [REPL commands](../README.md#repl-commands) for the interactive controls.
 
 ### Video size
 
-The native encoder limits the longer side of the selected logical display to 1280 pixels
-by default. It preserves the aspect ratio and rounds each dimension to an even
-number. Set `SDN_VIDEO_CAP` to 1280, 1920, 2560, 3072 or 3840 before starting
-the client. For example:
+The CLI defaults to a 1280 px long edge. To scale relative to the selected
+logical display, set `SDN_VIDEO_SCALE` to `0.25`, `0.375`, `0.5`, `0.625`, `0.75`
+or `1.0`. This takes precedence over the optional CLI long-edge limit
+`SDN_VIDEO_CAP` (an integer from 1280 to 3840).
 
 ```sh
-SDN_VIDEO_CAP=2560 bun run start
+SDN_VIDEO_SCALE=0.5 bun run start
 ```
 
-Higher ceilings can improve text legibility on wide displays at the cost of
-CPU and bandwidth. Smaller displays are never enlarged. The client advertises the
-H.264 level selected by x264. If the connection fails, try a smaller size.
-Run `bash testing/video-size.sh` with ffprobe installed to check the encoder
-offline using generated frames.
+The helper uses one scale for both axes, rounds to even dimensions and
+advertises the H.264 level selected by x264. See the
+[resolution tests](resolution-tests.md) for text readability, encoded sizes
+and limits observed in live trials.
 
 ### KDE voice tray
 
@@ -91,19 +90,19 @@ Both launchers point to this checkout. KDE may ask you to trust the shortcut.
 To uninstall, quit the tray and delete each file printed by the installer.
 Reinstall if you move the checkout or Bun.
 
-For a single Wayland monitor the tray uses its logical size to hide redundant
-ceilings. **Native** means the logical display size rounded down to even
-dimensions. A 1920×1080 display offers Low and Native. A display up to 1280 px
-has only Native. With multiple or unknown outputs, all ceilings remain available.
-The helper always applies the ceiling to the display selected for sharing.
-No choice exceeds 3840 px.
+Low, Medium, High, Extra high and Max request 0.25×, 0.375×, 0.5×, 0.625×
+and 0.75× of each logical dimension. The encoder calculates the size after
+display selection. The following rules apply to the tray and CLI scale mode.
 
-Choose Low, Medium, High, Extra high or Max where available. The **Next start**
-line previews the selected dimensions and approximate linear scale on
-a known output. Divide the encoded long side by the logical display’s long
-side. For example, on a 5297×1490 desktop, Low is 1280×360 (≈0.24×) and
-Max is 3840×1080 (≈0.72×). Only Native is 1×, allowing for even rounding.
-Unknown or multiple outputs show ceilings without a scale estimate.
+- Displays with a long edge up to 1920 px stay native. On larger displays
+  the minimum target is 1280 px on the long edge and 360 px on the short edge.
+- Upper limits take priority. Never upscale or exceed a 3840 px long edge
+  or 4,147,200 pixels per frame. These last two limits also apply to CLI caps.
+- On one known Wayland output, **Next start** previews the effective scale
+  and dimensions. The tray hides duplicates and offers **Native** (1×)
+  when the source fits. For multiple or unknown outputs, it shows the five
+  requested fractions. The portal determines the source. The preview
+  remains an estimate if the portal uses a different geometry.
 
 Opening the tray leaves it idle. Choose a resolution and click **Start voice**
 to start sharing with the usual portal permissions. Changing the selection
