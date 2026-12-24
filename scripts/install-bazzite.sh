@@ -76,6 +76,9 @@ while read -r hash name; do
 done < HEADERS.sha256
 # Development packages use relative links to the runtime already shipped by Bazzite.
 prefix="$work/sys/usr"
+# Only shared libraries are linked. Leave private/static dependencies out
+# of these temporary .pc copies so the host needs no static development stack.
+sed -i '/^Requires[.]private:/d' "$prefix"/lib64/pkgconfig/*.pc
 for link in "$prefix"/lib64/*.so; do
     [[ -L $link && ! -e $link ]] || continue
     target=$(basename "$(readlink "$link")")
