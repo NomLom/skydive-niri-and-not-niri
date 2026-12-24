@@ -96,6 +96,12 @@ has only Native. With multiple or unknown outputs, all ceilings remain available
 The helper always applies the ceiling to the display selected for sharing.
 No choice exceeds 3840 px.
 
+The tray previews the encoded dimensions and approximate linear scale on
+a known output. Divide the encoded long side by the logical display’s long
+side. For example, on a 5297×1490 desktop, Low is 1280×360 (≈0.24×) and
+Max is 3840×1080 (≈0.72×). Only Native is 1×, allowing for even rounding.
+Unknown or multiple outputs show ceilings without a scale estimate.
+
 Opening the tray leaves it idle. Choose a resolution and click **Start voice**
 to start sharing with the usual portal permissions. Changing the selection
 affects only the next session. The mic indicator tracks recent outgoing

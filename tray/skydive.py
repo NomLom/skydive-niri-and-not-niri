@@ -62,13 +62,22 @@ def logical_size(display):
 
 
 def choices(size):
+    if not size:
+        return {cap: f"{label} (≤ {cap} px)" for cap, label in PRESETS.items()}
+
     modes = {}
+    edge = max(size)
     for cap, label in PRESETS.items():
-        if size and max(size) <= max(PRESETS) and (max(size) & ~1) <= cap:
+        if edge <= max(PRESETS) and (edge & ~1) <= cap:
             w, h = size
-            modes[cap] = _("Native") + f" ({w & ~1}×{h & ~1})"
+            modes[cap] = _("Native") + f" · 1× ({w & ~1}×{h & ~1})"
             break
-        modes[cap] = f"{label} (≤ {cap} px)"
+        # Match the helper's nearest-even rounding, including half ties.
+        scale = cap / edge
+        w, h = (max(2, 2 * int(side * scale / 2 + 0.5)) for side in size)
+        # Reserve 1× for Native, even one pixel above the largest ceiling.
+        ratio = f"{scale:.4f}" if scale >= 0.995 else f"{scale:.2f}"
+        modes[cap] = f"{label} · ≈{ratio}× ({w}×{h})"
     return modes
 
 

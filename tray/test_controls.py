@@ -44,7 +44,17 @@ assert logical_size(None) is None
 assert logical_size(display()) is None
 assert logical_size(display((1920, 1080), (2560, 1440))) is None
 assert logical_size(display((5297, 1490))) == (5297, 1490)
-assert choices(None) == choices((5297, 1490)) == choices((3841, 2160))
+assert all("≤" in label and "×" not in label for label in choices(None).values())
+wide = choices((5297, 1490))
+for cap, ratio, height in [(1280, "0.24", 360), (1920, "0.36", 540), (2560, "0.48", 720),
+                           (3072, "0.58", 864), (3840, "0.72", 1080)]:
+    assert f"≈{ratio}× ({cap}×{height})" in wide[cap]
+assert "≈0.67× (720×1280)" in choices((1080, 1920))[1280]
+assert "1× (1920×1080)" in choices((1920, 1080))[1920]
+assert "1× (1278×718)" in choices((1279, 719))[1280]
+assert "≈0.9997× (3840×2160)" in choices((3841, 2160))[3840]
+assert "≈0.9984×" in choices((1282, 720))[1280]
+assert "1× (3840×2160)" in choices((3840, 2160))[3840]
 assert list(choices((1281, 721))) == [1280]
 assert list(choices((1080, 1920))) == [1280, 1920]
 assert list(choices((1440, 2560))) == [1280, 1920, 2560]
