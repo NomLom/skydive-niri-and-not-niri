@@ -48,3 +48,7 @@ native/overlay/drawing.test
 # Nix build output
 result
 result-*
+
+# Local development tools, test data and build dependencies
+/.lab/
+__pycache__/
