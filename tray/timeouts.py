@@ -140,15 +140,14 @@ class Clock(Gtk.Button):
         # Draw both values inside the same fixed button, independent of label length.
         cr.select_font_face("Sans", 0, 1)
         cr.set_font_size(10)
-        for name, value, y in zip(("Text", "Mic"), self.limits, (17, 30)):
+        values = [duration(n) if len(duration(n)) <= 6 else f"{n}s" for n in self.limits]
+        shift = min(9, 40 - max(cr.text_extents(text).x_advance for text in values))
+        for name, value, text, y in zip(("Text", "Mic"), self.limits, values, (17, 30)):
             cr.set_source_rgb(.72, .79, .86)
-            cr.move_to(4, y)
+            cr.move_to(4 + shift, y)
             cr.show_text(name)
-            text = duration(value)
-            if len(text) > 6:
-                text = f"{value}s"
             cr.set_source_rgb(*((.33, .9, .98) if value else (.63, .66, .7)))
-            cr.move_to(32, y)
+            cr.move_to(32 + shift, y)
             cr.show_text(text)
         cr.translate(widget.get_allocated_width()-17, widget.get_allocated_height()/2)
         cr.set_source_rgb(.98, .99, 1)
