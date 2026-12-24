@@ -124,8 +124,11 @@ the tray icon. The tray controls only the worker it started.
 
 ### Local dictation
 
-The left mic records a local English draft. Click it again to transcribe
-(up to 60 seconds of audio). Edit the draft before pressing Enter.
+Click the left mic once and speak. After about 1.2 seconds of quiet following
+speech, the local WebRTC detector stops recording and Whisper transcribes
+the clip into an editable English draft. Click again to finish sooner or
+when WebRTC detection is unavailable. Recording is limited to 60 seconds.
+Transcription does not send the draft. Press Enter to submit it.
 The right mic controls live Skydive listening. Dictation does not open a
 Skydive connection or send text. An already shared screen can show your draft.
 

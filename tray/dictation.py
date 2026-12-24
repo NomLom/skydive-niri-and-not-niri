@@ -1,4 +1,5 @@
-"""Click once to record locally, again to insert a draft."""
+"""Pause after speaking or click again to finish a local draft."""
+from endpoint import capture_clip
 import json
 import platform
 import shutil
@@ -82,7 +83,7 @@ class Dictation:
         name = "media-playback-stop-symbolic" if recording else "audio-input-microphone-symbolic"
         self.button.set_image(Gtk.Image.new_from_icon_name(name, Gtk.IconSize.BUTTON))
         self.button.set_name("recording" if recording else "dictate")
-        self.button.set_tooltip_text("Finish local dictation" if recording else "Dictate into draft · local Whisper")
+        self.button.set_tooltip_text("Pause or click to finish dictation" if recording else "Dictate locally · pause to finish")
 
     def cancel(self):
         if self.busy:
@@ -178,11 +179,7 @@ class Dictation:
 
     def capture(self, proc):
         try:
-            try:
-                audio, _ = proc.communicate(timeout=60)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                audio, _ = proc.communicate()
+            audio = capture_clip(proc)
             GLib.idle_add(self.processing)
             if self.cancelled or not audio:
                 GLib.idle_add(self.done, "", "No audio")
