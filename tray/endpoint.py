@@ -10,7 +10,8 @@ MAX_SECONDS = 60
 
 
 class Pause:
-    def __init__(self):
+    def __init__(self, seconds=1.2):
+        self.frames = round(seconds * 50)
         self.voiced = 0
         self.quiet = 0
         self.started = False
@@ -24,7 +25,7 @@ class Pause:
         else:
             self.voiced = 0
             self.quiet += 1
-        return self.started and self.quiet >= 60  # 1.2 s after speech
+        return self.started and self.quiet >= self.frames
 
 
 class WebRTC:
@@ -50,8 +51,9 @@ class WebRTC:
         self.lib.WebRtcVad_Free(self.handle)
 
 
-def capture_clip(proc, detector=WebRTC):
-    pause = Pause()
+def capture_clip(proc, detector=WebRTC, seconds=1.2, progress=None):
+    pause = Pause(seconds)
+    last = None
     audio = bytearray()
     deadline = time.monotonic() + MAX_SECONDS
     offset = 0
@@ -72,7 +74,13 @@ def capture_clip(proc, detector=WebRTC):
             while vad and offset + FRAME <= len(audio):
                 frame = bytes(audio[offset:offset + FRAME])
                 offset += FRAME
-                if pause.feed(vad(frame)):
+                finished = pause.feed(vad(frame))
+                if progress and pause.started:
+                    left = (pause.frames - pause.quiet + 49) // 50 if pause.quiet >= 10 else None
+                    if left != last:
+                        progress(left)
+                        last = left
+                if finished:
                     return bytes(audio[:offset])
         return bytes(audio[:32000 * MAX_SECONDS])
     finally:

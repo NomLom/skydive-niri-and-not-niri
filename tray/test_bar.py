@@ -26,6 +26,14 @@ with tempfile.TemporaryDirectory() as temp, patch("skydive.Indicator"):
         b.update()
     assert sent==[] and b.status.get_text()=="Working"
     t.working=False
+    b.last-=14.9
+    b.dictation.busy=True
+    b.update()
+    assert time.monotonic()-b.last < .1 and not sent
+    b.dictation.busy=False
+    b.dictation.done("", "No speech")
+    b.dictation.notice=""
+    assert time.monotonic()-b.last < .1
     b.last-=14.8
     b.update()
     assert not sent
@@ -64,5 +72,27 @@ with tempfile.TemporaryDirectory() as temp, patch("skydive.Indicator"):
     with patch.object(b.entry,"grab_focus"):
         b.dictation.done("example", "")
     assert b.entry.get_text()=="test draft example" and sent==before and not t.child
+    d=b.dictation
+    assert d.delay==0
+    d.options.get_children()[1].activate()
+    assert d.delay==2
+    with patch.object(b,"submit") as submit, patch.object(b,"get_visible",return_value=True):
+        b.entry.set_text("")
+        d.armed=d.endpoint=True
+        d.done("test","")
+        submit.assert_called_once_with(b.entry)
+        submit.reset_mock()
+        d.armed=d.endpoint=True
+        b.entry.set_text("edited")
+        assert not d.armed
+        d.done("test","")
+        submit.assert_not_called()
+        d.options.get_children()[2].activate()
+        assert d.delay==5
+        b.entry.set_text("")
+        d.armed=True
+        d.endpoint=False
+        d.done("manual","")
+        submit.assert_not_called()
     b.destroy()
     print("Long task, timeout, stalled close, warning, cooldown, draft and position passed")

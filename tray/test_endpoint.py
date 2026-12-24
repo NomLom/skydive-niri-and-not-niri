@@ -31,3 +31,15 @@ proc = recorder()
 proc.terminate()
 assert capture_clip(proc) == b""
 print("Leading silence, short gaps, continued speech, pause, manual stop and cleanup passed")
+
+for delay in (2,5):
+    gate = Pause(delay)
+    for i in range(10):
+        gate.feed(True)
+    for i in range(50*delay-1):
+        assert not gate.feed(False)
+    assert not gate.feed(True)
+    for i in range(50*delay-1):
+        assert not gate.feed(False)
+    assert gate.feed(False)
+print("Two and five second silence and speech reset passed")

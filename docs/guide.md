@@ -128,8 +128,16 @@ Click the left mic once and speak. After about 1.2 seconds of quiet following
 speech, the local WebRTC detector stops recording and Whisper transcribes
 the clip into an editable English draft. Click again to finish sooner or
 when WebRTC detection is unavailable. Recording is limited to 60 seconds.
-Transcription does not send the draft. Press Enter to submit it.
-The right mic controls live Skydive listening. Dictation does not open a
+By default, press Enter to send. Right-click the left mic to choose draft
+mode or automatic sending after two or five seconds of silence. New speech
+resets the silence countdown. Typing, Escape in the bar, or finishing manually
+keeps this recording as a draft. Existing drafts are never auto-sent.
+The selection returns to draft mode on app restart. Automatic submission
+can start a Skydive session, share the screen and use quota.
+
+Recording, silence detection and transcription reset the session idle
+timer to the full 15 seconds. The timer starts again once the session is idle.
+The right mic controls live Skydive listening. Draft mode does not open a
 Skydive connection or send text. An already shared screen can show your draft.
 
 On the first click the tray checks the recorder, interpreter, packages and

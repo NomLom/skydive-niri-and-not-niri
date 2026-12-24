@@ -307,6 +307,8 @@ class Tray:
             self.show("closing")
 
     def stop(self):
+        if self.bar:
+            self.bar.dictation.disarm()
         if self.child and not self.deadline:
             self.send("stop")
             self.closing()

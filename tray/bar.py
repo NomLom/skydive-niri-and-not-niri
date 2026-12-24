@@ -80,6 +80,8 @@ class Bar(Gtk.Window):
         self.entry.set_width_chars(27)
         self.entry.set_max_length(680)
         self.entry.set_icon_from_icon_name(Gtk.EntryIconPosition.SECONDARY,"go-next-symbolic")
+        self.entry.connect("changed",self.dictation.disarm)
+        self.connect("key-press-event", self.escape)
         self.entry.connect("activate",self.submit)
         self.entry.connect("icon-release",lambda *_: self.submit(self.entry))
         self.entry.connect("changed",lambda *_: self.activity())
@@ -183,6 +185,12 @@ class Bar(Gtk.Window):
         self.last=time.monotonic()
         self.tray.idle_request=None
 
+    def escape(self, widget, event):
+        if event.keyval == Gdk.KEY_Escape and self.dictation.armed:
+            self.dictation.disarm()
+            return True
+        return False
+
     def toggle(self,*_):
         self.activity()
         if self.tray.child:
@@ -217,6 +225,8 @@ class Bar(Gtk.Window):
         live=t.state in ("muted","streaming","waiting")
         mic=t.state in ("streaming","waiting")
         if self.previous!=t.state:
+            if t.state in ("closing","ended","failed","disabled","busy"):
+                self.dictation.disarm()
             self.previous=t.state
             self.activity()
             self.mic_art.queue_draw()
@@ -230,7 +240,8 @@ class Bar(Gtk.Window):
         local.button.set_sensitive(bool(local.proc) or (not local.busy and not mic and not self.awaiting and t.state not in ("opening","closing")))
         if local.busy and mic:
             local.cancel()
-        if (t.working or local.busy) and live:
+        if local.busy or (t.working and live):
+            self.activity()
             self.last=now
         elapsed=max(0,now-self.last)
         target=0.
@@ -241,6 +252,8 @@ class Bar(Gtk.Window):
                 label="No response"
                 warning=True
                 target=1.
+            elif local.busy:
+                label=local.notice or "Dictating"
             elif t.working or self.awaiting:
                 label="Mic · working" if mic else "Working"
             elif mic:

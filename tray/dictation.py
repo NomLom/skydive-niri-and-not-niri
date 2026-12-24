@@ -70,6 +70,20 @@ class Dictation:
         self.button = Gtk.Button()
         self.button.set_focus_on_click(False)
         self.button.connect("clicked", self.toggle)
+        self.delay = 0
+        self.armed = False
+        self.endpoint = False
+        self.options = Gtk.Menu()
+        group = None
+        for seconds, label in [(0,"Keep as draft"), (2,"Send after 2 seconds of silence"),
+                               (5,"Send after 5 seconds of silence")]:
+            option = Gtk.RadioMenuItem.new_with_label(group, label)
+            group = option.get_group()
+            option.set_active(seconds == 0)
+            option.connect("toggled", self.select, seconds)
+            self.options.append(option)
+        self.options.show_all()
+        self.button.connect("button-press-event",self.menu)
         self.checked = False
         self.dialog = None
         self.proc = None
@@ -79,13 +93,38 @@ class Dictation:
         self.icon(False)
         bar.connect("hide", lambda *_: self.cancel())
 
+    def select(self, option, seconds):
+        if option.get_active():
+            self.disarm()
+            self.delay = seconds
+            self.icon(bool(self.proc))
+
+    def menu(self, button, event):
+        if event.button != 3:
+            return False
+        self.disarm()
+        self.options.popup_at_pointer(event)
+        return True
+
+    def disarm(self, *_):
+        if self.armed:
+            self.armed = False
+            self.notice = "Draft only"
+            self.bar.activity()
+
+    def countdown(self, left):
+        if self.armed and self.proc:
+            self.notice = f"Send in {left}s" if left else "Dictating"
+
     def icon(self, recording):
         name = "media-playback-stop-symbolic" if recording else "audio-input-microphone-symbolic"
         self.button.set_image(Gtk.Image.new_from_icon_name(name, Gtk.IconSize.BUTTON))
         self.button.set_name("recording" if recording else "dictate")
-        self.button.set_tooltip_text("Pause or click to finish dictation" if recording else "Dictate locally · pause to finish")
+        mode = f"Send after {self.delay}s silence" if self.delay else "Keep as draft"
+        self.button.set_tooltip_text("Click to finish as draft" if recording else f"Local dictation · {mode} · Right-click for options")
 
     def cancel(self):
+        self.disarm()
         if self.busy:
             self.cancelled = True
             if self.proc:
@@ -93,6 +132,7 @@ class Dictation:
 
     def toggle(self, *_):
         if self.proc:
+            self.disarm()
             self.proc.terminate()
             self.button.set_sensitive(False)
             return
@@ -102,6 +142,9 @@ class Dictation:
             self.dialog.present()
             return
         self.cancelled = False
+        self.bar.activity()
+        self.endpoint = False
+        self.armed = bool(self.delay and not self.bar.entry.get_text())
         if not self.checked:
             self.check(True)
             return
@@ -121,6 +164,7 @@ class Dictation:
         if self.cancelled:
             return
         if not ok:
+            self.armed = False
             self.setup(source, info)
         elif record and self.bar.tray.state not in ("streaming","waiting","opening","closing"):
             self.record()
@@ -168,6 +212,7 @@ class Dictation:
                                           "--format","s16","-"], stdout=subprocess.PIPE,
                                          stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
         except OSError:
+            self.armed = False
             self.checked = False
             self.message("Mic failed")
             return
@@ -179,7 +224,11 @@ class Dictation:
 
     def capture(self, proc):
         try:
-            audio = capture_clip(proc)
+            def progress(left):
+                if left == 0:
+                    self.endpoint = True
+                GLib.idle_add(self.countdown, left)
+            audio = capture_clip(proc, seconds=self.delay if self.armed else 1.2, progress=progress)
             GLib.idle_add(self.processing)
             if self.cancelled or not audio:
                 GLib.idle_add(self.done, "", "No audio")
@@ -204,6 +253,8 @@ class Dictation:
         GLib.timeout_add(2500, clear)
 
     def done(self, text, error):
+        auto = self.armed and self.endpoint
+        self.armed = False
         self.proc = None
         self.busy = False
         self.icon(False)
@@ -224,3 +275,7 @@ class Dictation:
         if len(combined) > entry.get_max_length():
             self.message("Draft full")
         entry.grab_focus()
+        if (auto and not draft and entry.get_text() == text and self.bar.get_visible()
+                and self.bar.tray.state in ("idle","ended","muted","failed")
+                and not self.bar.tray.deadline):
+            self.bar.submit(entry)
