@@ -1,16 +1,66 @@
 """Click once to record locally, again to insert a draft."""
+import json
+import platform
+import shutil
 import os
 from pathlib import Path
 import subprocess
 import sys
 import threading
-from gi.repository import Gtk, GLib
+from gi.repository import Gtk, GLib, Gdk
 
 ROOT = Path(__file__).resolve().parents[1]
 
-def interpreter():
+def selection():
+    override = os.environ.get("SKYDIVE_DICTATION_PYTHON")
+    if override:
+        return override, "SKYDIVE_DICTATION_PYTHON override"
+    standard = Path.home() / ".local/share/skydive-niri/dictation/bin/python"
+    if standard.is_file():
+        return str(standard), "user dictation environment"
     local = ROOT / ".lab/dictation-env/bin/python"
-    return os.environ.get("SKYDIVE_DICTATION_PYTHON") or (str(local) if local.exists() else sys.executable)
+    if local.is_file():
+        return str(local), "checkout dictation environment"
+    return sys.executable, "tray interpreter"
+
+
+def interpreter():
+    return selection()[0]
+
+
+def probe():
+    python, source = selection()
+    info = {"pw-record": "ready" if shutil.which("pw-record") else "missing"}
+    try:
+        run = subprocess.run([python, "-I", str(ROOT / "tray/check_dictation.py")],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, check=True, timeout=15)
+        info.update(json.loads(run.stdout))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        info["Python"] = "interpreter or check failed"
+    ok = all(info.get(k) == "ready" for k in ("pw-record","NumPy","faster-whisper","Whisper base"))
+    return ok, source, info
+
+
+def diagnostics(source, info):
+    try:
+        release = platform.freedesktop_os_release()
+    except OSError:
+        release = {}
+    distro = release.get("ID", "Linux") + " " + release.get("VERSION_ID","")
+    details = "\n".join(f"{name}: {value}" for name,value in info.items())
+    return (f"Skydive floating bar · local dictation · {distro} · {platform.machine()}\n"
+            f"Desktop session: {os.environ.get('XDG_SESSION_TYPE','unknown')}\n"
+            f"Tray Python: {platform.python_version()} · Engine selection: {source}\n"
+            f"{details}\n\n"
+            "Local English dictation needs PipeWire pw-record, NumPy and faster-whisper "
+            "with the Systran/faster-whisper-base model cached for this user (CPU int8). "
+            "Use a compatible user virtual environment. The tray looks for "
+            "~/.local/share/skydive-niri/dictation/bin/python before its checkout "
+            "environment and tray Python. SKYDIVE_DICTATION_PYTHON overrides all three. "
+            "Update or unset a stale override in the desktop launcher environment, "
+            "then quit and reopen the tray. No Skydive account or history changes required. "
+            "Verify offline with the selected Python and -I tray/check_dictation.py.")
 
 
 class Dictation:
@@ -19,6 +69,8 @@ class Dictation:
         self.button = Gtk.Button()
         self.button.set_focus_on_click(False)
         self.button.connect("clicked", self.toggle)
+        self.checked = False
+        self.dialog = None
         self.proc = None
         self.busy = False
         self.notice = ""
@@ -45,12 +97,77 @@ class Dictation:
             return
         if self.busy or self.bar.tray.state in ("streaming","waiting","opening","closing"):
             return
+        if self.dialog:
+            self.dialog.present()
+            return
         self.cancelled = False
+        if not self.checked:
+            self.check(True)
+            return
+        self.record()
+
+    def check(self, record=False):
+        self.busy = True
+        self.notice = "Checking…"
+        def run():
+            GLib.idle_add(self.checked_result, record, *probe())
+        threading.Thread(target=run, daemon=True).start()
+
+    def checked_result(self, record, ok, source, info):
+        self.busy = False
+        self.notice = ""
+        self.checked = ok
+        if self.cancelled:
+            return
+        if not ok:
+            self.setup(source, info)
+        elif record and self.bar.tray.state not in ("streaming","waiting","opening","closing"):
+            self.record()
+        else:
+            self.message("Ready")
+
+    def setup(self, source, info):
+        report = diagnostics(source, info)
+        dialog = self.dialog = Gtk.MessageDialog(
+            title="Skydive", message_type=Gtk.MessageType.INFO,
+            buttons=Gtk.ButtonsType.NONE, text="Set up local dictation")
+        dialog.set_keep_above(True)
+        issues = [f"{k} · {v}" for k,v in info.items() if v not in ("ready","unchecked") and
+                  (k != "Python" or not v[0].isdigit())]
+        dialog.format_secondary_text("\n".join(issues) + "\n\n"
+            "1. Install PipeWire’s recording tools and a Python environment with faster-whisper and NumPy.\n"
+            "2. Cache the Whisper base model once while online.\n"
+            "3. Check the interpreter settings below, then retry.\n\n"
+            "Retry only checks setup. It won’t open the microphone.")
+        details = Gtk.Expander(label="Settings and diagnostic report")
+        label = Gtk.Label(label=report, selectable=True, wrap=True, xalign=0)
+        label.set_max_width_chars(54)
+        details.add(label)
+        dialog.get_content_area().pack_start(details,False,False,8)
+        dialog.add_button("Close",Gtk.ResponseType.CLOSE)
+        copy = dialog.add_button("Copy diagnostics for AI",1)
+        dialog.add_button("Retry",2)
+        def respond(widget, response):
+            if response == 1:
+                clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+                clipboard.set_text(report,-1)
+                clipboard.store()
+                copy.set_label("Copied")
+                return
+            self.dialog = None
+            widget.destroy()
+            if response == 2:
+                self.check()
+        dialog.connect("response",respond)
+        dialog.show_all()
+
+    def record(self):
         try:
             self.proc = subprocess.Popen(["pw-record","--raw","--rate","16000","--channels","1",
                                           "--format","s16","-"], stdout=subprocess.PIPE,
                                          stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
         except OSError:
+            self.checked = False
             self.message("Mic failed")
             return
         self.busy = True
@@ -98,6 +215,8 @@ class Dictation:
         if self.cancelled:
             return
         if not text:
+            if error == "STT failed":
+                self.checked = False
             self.message(error)
             return
         entry = self.bar.entry

@@ -129,10 +129,32 @@ The left mic records a local English draft. Click it again to transcribe
 The right mic controls live Skydive listening. Dictation does not open a
 Skydive connection or send text. An already shared screen can show your draft.
 
-Install PipeWire's `pw-record` and set `SKYDIVE_DICTATION_PYTHON` to a Python
-interpreter with faster-whisper and NumPy. The default interpreter is the
-one running the tray. Cache the Systran faster-whisper base model first.
-Transcription uses offline mode on the CPU. No audio file is written.
+On the first click the tray checks the recorder, interpreter, packages and
+cached model offline before opening the microphone. If a check fails,
+expand **Settings and diagnostic report** or use **Copy diagnostics for AI**.
+**Retry** checks the setup without recording. Click the blue mic again to
+dictate once ready.
+
+Install PipeWire's `pw-record` using your distribution's packages. For a
+user-only Python environment, use a Python version supported by faster-whisper.
+These setup commands download dependencies and the model once.
+
+```sh
+envdir="$HOME/.local/share/skydive-niri/dictation"
+python3 -m venv "$envdir"
+"$envdir/bin/python" -m pip install faster-whisper numpy
+"$envdir/bin/python" -c 'from faster_whisper import WhisperModel; WhisperModel("base", device="cpu", compute_type="int8")'
+"$envdir/bin/python" -I tray/check_dictation.py
+```
+
+The tray checks `SKYDIVE_DICTATION_PYTHON` first, then the environment above,
+then an optional checkout environment at `.lab/dictation-env/bin/python`,
+then the tray interpreter. An override must point to the Python executable.
+If you change the override, update the desktop launcher environment as well
+and restart the tray. For a custom launcher, put `/usr/bin/env` and the
+assignment before the existing executable in its Exec field. Preserve all
+existing arguments. No edits to the history, account, or review settings
+are needed. Transcription runs locally on the CPU and writes no audio files.
 
 ### Reviewing previous tasks
 
