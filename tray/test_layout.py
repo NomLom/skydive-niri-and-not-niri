@@ -57,6 +57,18 @@ with tempfile.TemporaryDirectory() as d, patch("skydive.Indicator"):
         return tuple((width-w.get_allocation().x, w.get_allocation().width)
                             for w in (bar.send_button, bar.clock, bar.mic, bar.stop))
     expected = positions()
+    assert row.get_opacity()==1 and not bar.half_opacity.get_active()
+    bar.half_opacity.activate()
+    assert abs(row.get_opacity()-.5)<.005 and bar.opacity_path.is_file()
+    assert positions()==expected
+    reopened=Bar(tray)
+    GLib.source_remove(reopened.timer)
+    assert reopened.half_opacity.get_active() and abs(reopened.get_child().get_opacity()-.5)<.005
+    reopened.destroy()
+    bar.half_opacity.activate()
+    assert row.get_opacity()==1 and not bar.opacity_path.exists()
+    assert positions()==expected
+    print("Opacity toggle and restart passed")
     for _ in range(30):
         bar.clock.clicked()
         bar.update()

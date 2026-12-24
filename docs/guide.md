@@ -139,6 +139,9 @@ the tray icon. The tray controls only the worker it started.
 
 ### Send and connection status
 
+Drag the dotted handle to move the bar. Right-click it to toggle **50% opacity**.
+The bar starts fully opaque and remembers your choice across restarts.
+
 Click **Ask…** or start local dictation to expand the prompt. The empty
 field folds back when it loses focus. Unsent drafts stay expanded.
 The right-hand controls stay anchored unless the bar needs room at the

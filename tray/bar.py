@@ -62,7 +62,16 @@ class Bar(Gtk.Window):
         self.add(box)
         grip=Gtk.EventBox()
         grip.add(Gtk.Label(label=" ⠿ "))
-        grip.set_tooltip_text("Drag to move")
+        grip.set_tooltip_text("Drag to move · Right-click for opacity")
+        self.opacity_path=self.path.with_name("bar-half-opacity")
+        self.grip_menu=Gtk.Menu()
+        self.half_opacity=Gtk.CheckMenuItem.new_with_label("50% opacity")
+        self.half_opacity.set_active(self.opacity_path.is_file())
+        box.set_opacity(.5 if self.half_opacity.get_active() else 1.)
+        self.half_opacity.connect("toggled",self.change_opacity)
+        self.grip_menu.append(self.half_opacity)
+        self.grip_menu.attach_to_widget(grip,None)
+        self.grip_menu.show_all()
         grip.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK | Gdk.EventMask.POINTER_MOTION_MASK)
         grip.connect("button-press-event",self.press)
         grip.connect("motion-notify-event",self.motion)
@@ -179,7 +188,24 @@ class Bar(Gtk.Window):
         self.position_right()
         Layer.set_margin(self,Layer.Edge.TOP,self.y)
 
+    def change_opacity(self,item):
+        half=item.get_active()
+        self.get_child().set_opacity(.5 if half else 1.)
+        try:
+            if half:
+                self.opacity_path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+                self.opacity_path.touch(mode=0o600)
+            else:
+                self.opacity_path.unlink(missing_ok=True)
+        except OSError:
+            item.set_label("50% opacity (could not save)")
+        else:
+            item.set_label("50% opacity")
+
     def press(self,widget,event):
+        if event.button==3:
+            self.grip_menu.popup_at_pointer(event)
+            return True
         if event.button==1:
             self.drag=(event.x,event.y)
         return True
@@ -189,7 +215,9 @@ class Bar(Gtk.Window):
             self.place(self.x+event.x-self.drag[0],self.y+event.y-self.drag[1])
         return True
 
-    def release(self,*_):
+    def release(self,widget=None,event=None):
+        if event and event.button!=1:
+            return False
         self.drag=None
         try:
             self.path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
