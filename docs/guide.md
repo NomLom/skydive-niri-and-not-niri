@@ -122,6 +122,18 @@ to stop the Bun worker and block starts while keeping the icon available.
 Re-enabling returns to idle. This switch resets on quit. **Quit** also removes
 the tray icon. The tray controls only the worker it started.
 
+### Local dictation
+
+The left mic records a local English draft. Click it again to transcribe
+(up to 60 seconds of audio). Edit the draft before pressing Enter.
+The right mic controls live Skydive listening. Dictation does not open a
+Skydive connection or send text. An already shared screen can show your draft.
+
+Install PipeWire's `pw-record` and set `SKYDIVE_DICTATION_PYTHON` to a Python
+interpreter with faster-whisper and NumPy. The default interpreter is the
+one running the tray. Cache the Systran faster-whisper base model first.
+Transcription uses offline mode on the CPU. No audio file is written.
+
 ### Reviewing previous tasks
 
 The tray uses the client's account-scoped history sync. It stores history

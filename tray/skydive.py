@@ -266,6 +266,8 @@ class Tray:
         self.stop_item.set_sensitive(bool(self.child) and state != "closing")
 
     def start(self, mic=True):
+        if self.bar and self.bar.dictation.busy:
+            return
         if self.child or self.quitting or not self.enabled.get_active():
             return
         if self.busy():
@@ -291,6 +293,8 @@ class Tray:
             self.send("auto")
 
     def send(self, command):
+        if command == "mic" and self.bar and self.bar.dictation.busy:
+            return
         if self.child and not self.deadline:
             try:
                 self.child.stdin.write((command + "\n").encode())
@@ -308,6 +312,8 @@ class Tray:
             self.closing()
 
     def quit(self):
+        if self.bar:
+            self.bar.dictation.cancel()
         self.quitting = True
         if self.child:
             self.stop()

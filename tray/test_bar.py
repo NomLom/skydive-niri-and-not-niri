@@ -60,5 +60,9 @@ with tempfile.TemporaryDirectory() as temp, patch("skydive.Indicator"):
     b.place(80,100)
     b.release()
     assert b.path.read_text()=="80 100"
+    before=list(sent)
+    with patch.object(b.entry,"grab_focus"):
+        b.dictation.done("example", "")
+    assert b.entry.get_text()=="test draft example" and sent==before and not t.child
     b.destroy()
     print("Long task, timeout, stalled close, warning, cooldown, draft and position passed")

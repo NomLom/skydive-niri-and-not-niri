@@ -4,6 +4,7 @@ import math
 import time
 import gi
 gi.require_version("GtkLayerShell", "0.1")
+from dictation import Dictation
 from gi.repository import GtkLayerShell as Layer, Gtk, Gdk, GLib
 
 IDLE = 15
@@ -46,6 +47,8 @@ class Bar(Gtk.Window):
         #shell entry {font: 14px sans-serif; caret-color:#68e4ff;}
         #shell button {padding:0;}
         #shell button:hover {background:#2a3b51; border-radius:18px;}
+        #shell #dictate {color:#81d8fb; min-width:30px;}
+        #shell #recording {background:#b02439; color:white; min-width:30px; border-radius:16px;}
         #shell #hot {background:#175363; color:#69edff; border-radius:18px;}
         #shell label {font: 12px sans-serif; color:#a1bed7;}
         #shell #warning {color:#ff985e;}
@@ -63,6 +66,8 @@ class Bar(Gtk.Window):
         grip.connect("motion-notify-event",self.motion)
         grip.connect("button-release-event",self.release)
         box.pack_start(grip,False,False,0)
+        self.dictation=Dictation(self)
+        box.pack_start(self.dictation.button,False,False,0)
         self.mic=Gtk.Button()
         self.mic.set_focus_on_click(False)
         self.mic.connect("clicked",self.toggle)
@@ -188,7 +193,7 @@ class Bar(Gtk.Window):
     def submit(self,entry):
         text=entry.get_text()
         t=self.tray
-        if not text.strip() or self.awaiting or t.deadline:
+        if self.dictation.busy or not text.strip() or self.awaiting or t.deadline:
             return
         if not t.child:
             t.start(False)
@@ -220,7 +225,12 @@ class Bar(Gtk.Window):
             self.stop.set_sensitive(bool(t.child) and not t.deadline)
             if not t.child:
                 self.awaiting=None
-        if t.working and live:
+        local=self.dictation
+        self.mic.set_sensitive(not local.busy and (live or t.start_item.get_sensitive()))
+        local.button.set_sensitive(bool(local.proc) or (not local.busy and not mic and not self.awaiting and t.state not in ("opening","closing")))
+        if local.busy and mic:
+            local.cancel()
+        if (t.working or local.busy) and live:
             self.last=now
         elapsed=max(0,now-self.last)
         target=0.
@@ -252,6 +262,9 @@ class Bar(Gtk.Window):
             label="Still closing"
             warning=True
             target=1.
+        if local.notice and not warning:
+            label=local.notice
+            warning=bool(local.proc)
         if self.status.get_text()!=label:
             self.status.set_text(label)
             self.status.set_name("warning" if warning else "live" if live else "offline")
