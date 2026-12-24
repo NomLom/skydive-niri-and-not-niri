@@ -30,12 +30,12 @@ bun run build
 
 ### Overlay translations
 
-The native overlay and GNOME extension share the `skydive-niri` gettext domain.
+The native overlay, optional tray and GNOME extension share the `skydive-niri` gettext domain.
 [po/en.po](../po/en.po) is the first catalog. Both overlays use English source
 text when a translation is unavailable. Task titles, confirmation actions and
 drawing text from the session are displayed as received.
 
-Wrap new fixed UI strings in `_()` in either implementation, then run
+Wrap new fixed UI strings in `_()` in each implementation, then run
 `bun run i18n:update` to extract `po/skydive-niri.pot` and merge it into each
 `po/*.po` file. Fill in new English entries and review any fuzzy matches.
 To start another language, run e.g.
@@ -58,6 +58,51 @@ bun run cli --activity evdev --repl
 ```
 
 See [REPL commands](../README.md#repl-commands) for the interactive controls.
+
+### Video size
+
+The native encoder scales the selected display to a longer side of 1280 pixels
+by default. It preserves the aspect ratio and rounds each dimension to an even
+number. Set `SDN_VIDEO_CAP` to 1280, 1920, 2560, 3072 or 3840 before starting
+the client. For example:
+
+```sh
+SDN_VIDEO_CAP=2560 bun run start
+```
+
+Higher settings can improve text legibility on wide displays. They cost more
+CPU and bandwidth and can upscale smaller displays. The client advertises the
+H.264 level selected by x264. If the connection fails, try a smaller size.
+Run `bash testing/video-size.sh` with ffprobe installed to check the encoder
+offline using generated frames.
+
+### KDE voice tray
+
+The optional tray targets Plasma Wayland with PipeWire, libei and the Wayland
+overlay. In addition to the normal build and microphone requirements, install
+Python 3.9+, PyGObject and the GTK 3 and Ayatana AppIndicator3 or AppIndicator3
+introspection packages. No Python dependencies are needed for the CLI.
+
+After `bun install` and `bun run build`, run `python3 tray/skydive.py` from the
+checkout. Alternatively, run `python3 tray/install.py` with Bun on PATH to add
+**Skydive Voice** to the application menu. The entry points to this checkout.
+To uninstall, quit the tray and delete the desktop file printed by the installer.
+Reinstall if you move the checkout or Bun.
+
+Opening the tray leaves it idle. Choose a resolution and click **Start voice**
+to start sharing with the usual portal permissions. Changing the selection
+affects only the next session. The mic indicator tracks recent outgoing
+packets. **Mute microphone** leaves screen sharing and input enabled.
+**Stop session** disconnects and releases the desktop. **Quit** also removes
+the tray icon. The tray controls only the worker it started.
+
+Each start uses fresh in-memory history. This leaves the CLI database alone.
+Server-side synchronization still applies. The offline control test uses
+fake workers and requires a graphical session and `dbus-run-session`:
+
+```sh
+dbus-run-session -- python3 -B tray/test_controls.py
+```
 
 ## Session and history behavior
 
