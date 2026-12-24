@@ -37,7 +37,7 @@ def main():
     parser.add_argument("name", nargs="?", help="Build name from list. Defaults to the menu build.")
     args = parser.parse_args()
     if args.action == "list":
-        print("* = application menu target")
+        print("Build name and commit (* marks the menu target)")
         current = installed()
         for stamp in sorted(builds.glob("*/REVISION"), key=lambda f: f.stat().st_mtime, reverse=True):
             print("*" if stamp.parent == current else " ", stamp.parent.name, stamp.read_text().strip())
