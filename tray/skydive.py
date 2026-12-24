@@ -352,7 +352,7 @@ class Tray:
                         self.bar.activity()
                 self.working = busy
                 self.heartbeat = now
-            elif line == b"speech" and self.bar:
+            elif line in (b"speech", b"idle-cancelled") and self.bar:
                 self.bar.activity()
             elif line in (b"submitted", b"send-failed") and self.bar:
                 self.bar.result(line == b"submitted")
@@ -364,7 +364,7 @@ class Tray:
                 self.review_info.show()
             elif line in (b"muted", b"streaming", b"waiting"):
                 self.last = now
-                if line != b"muted":
+                if self.state != line.decode():
                     self.idle_request = None
                 self.show(line.decode())
         if self.state == "streaming" and now - self.last > 3:

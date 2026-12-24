@@ -94,5 +94,37 @@ with tempfile.TemporaryDirectory() as temp, patch("skydive.Indicator"):
         d.endpoint=False
         d.done("manual","")
         submit.assert_not_called()
+    from timeouts import Clock
+    c=b.clock
+    assert c.limits==[15,300]
+    c.clicked()
+    assert c.limits==[0,0]
+    t.child=True
+    t.heartbeat=time.monotonic()
+    t.show("muted")
+    b.update()
+    b.last-=65
+    b.frame-=1
+    b.update()
+    assert b.heat==1 and sent==before
+    c.clicked()
+    assert c.limits==[15,0]
+    c.clicked()
+    assert c.limits==[15,300]
+    c.set_limit(0,0)
+    c.set_limit(1,47)
+    assert Clock(b).limits==[0,47]
+    t.show("streaming")
+    b.update()
+    b.last-=46
+    b.update()
+    assert sent==before
+    b.last-=2
+    b.update()
+    assert sent[-1]=="voice-idle-stop"
+    b.activity()
+    assert t.idle_request is None
+    c.apply(5,60)
+    assert Clock(b).limits==[5,60]
     b.destroy()
     print("Long task, timeout, stalled close, warning, cooldown, draft and position passed")

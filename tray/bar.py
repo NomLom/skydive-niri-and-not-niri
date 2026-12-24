@@ -5,6 +5,7 @@ import time
 import gi
 gi.require_version("GtkLayerShell", "0.1")
 from dictation import Dictation
+from timeouts import Clock
 from gi.repository import GtkLayerShell as Layer, Gtk, Gdk, GLib
 
 IDLE = 15
@@ -89,6 +90,8 @@ class Bar(Gtk.Window):
         self.status=Gtk.Label()
         self.status.set_size_request(76,-1)
         box.pack_start(self.status,False,False,0)
+        self.clock=Clock(self)
+        box.pack_start(self.clock,False,False,0)
         box.pack_start(self.mic,False,False,0)
         self.stop=Gtk.Button()
         self.stop.set_tooltip_text("Disconnect and stop sharing")
@@ -256,25 +259,34 @@ class Bar(Gtk.Window):
                 label=local.notice or "Dictating"
             elif t.working or self.awaiting:
                 label="Mic · working" if mic else "Working"
-            elif mic:
+            else:
+                limit=self.clock.limits[int(mic)]
                 target=warmth(elapsed)
                 warning=elapsed>=IDLE
-                label="Mic unavailable" if t.state=="waiting" else (f"Mic idle · {int(elapsed)}s" if warning else "Listening")
-            elif elapsed>=IDLE:
-                label="Still sharing"
-                warning=True
-                target=1.
-                if not t.idle_request:
-                    t.idle_request=now
-                    t.send("idle-stop")
-                elif now-t.idle_request>2:
-                    t.stop()
-            else:
-                label=f"Sharing · {math.ceil(IDLE-elapsed)}s"
+                remaining=max(0,math.ceil(limit-elapsed))
+                if limit and elapsed>=limit:
+                    label="Still sharing"
+                    warning=True
+                    if not t.idle_request:
+                        t.idle_request=now
+                        t.send("voice-idle-stop" if mic else "idle-stop")
+                    elif now-t.idle_request>2:
+                        target=1.
+                        t.stop()
+                elif limit and remaining<=15:
+                    label=("Mic" if mic else "Sharing")+f" · {remaining}s"
+                elif mic and t.state=="waiting":
+                    label="Mic unavailable"
+                elif warning:
+                    label=("Mic" if mic else "Text")+f" idle · {int(elapsed)}s"
+                else:
+                    label="Listening" if mic else "Sharing"
         elif t.deadline and t.deadline-now<5:
             label="Still closing"
             warning=True
             target=1.
+        if now<self.clock.until and not warning and not local.busy:
+            label=self.clock.notice
         if local.notice and not warning:
             label=local.notice
             warning=bool(local.proc)

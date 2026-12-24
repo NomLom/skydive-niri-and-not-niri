@@ -111,7 +111,16 @@ before starting this branch to avoid two input bars.
 
 The draggable floating bar stays local until you press Enter, click the send arrow or enable the mic. Drag the grip to move it. The tray can hide or restore it. The white Stop button disconnects and keeps the bar open. **Connect to Skydive · text** opens a session with the microphone off.
 
-With the mic off, the bar disconnects after 15 idle seconds. Typing resets the countdown. Pending work, queued tasks and confirmations pause it. Unsent drafts remain in the bar. With the mic on, the Stop square warms from black to red over 15–60 seconds of inactivity. Detected speech, typing or work cools it in about 1.4 seconds. This is an idle warning, not a quota meter. The bar requires GTK Layer Shell and uses local WebRTC voice activity detection.
+Click the clock to cycle between text only, both timers and neither. Right-click
+to adjust each independently, including voice only. Presets, custom seconds
+(1–86400) and Off are saved locally. The two dots indicate enabled text
+and voice timers respectively. The defaults are 15 seconds for text and
+5 minutes for voice. Either timeout closes the whole session, including
+screen sharing and the microphone. Disconnecting can save allowance, especially
+during background listening. Saved history may miss context on reconnect.
+Choose a longer timer or Off for continuous work.
+
+Typing resets the countdown. Pending work, queued tasks and confirmations pause it. Unsent drafts remain in the bar. While connected, the Stop square warms from black to red over 15–60 seconds of inactivity. Detected speech, typing or work cools it in about 1.4 seconds. This is an idle warning, not a quota meter. The bar requires GTK Layer Shell and uses local WebRTC voice activity detection.
 
 Opening the tray leaves it idle. Choose a resolution and click **Start voice**
 to start sharing with the usual portal permissions. Changing the selection
@@ -136,7 +145,7 @@ The selection returns to draft mode on app restart. Automatic submission
 can start a Skydive session, share the screen and use quota.
 
 Recording, silence detection and transcription reset the session idle
-timer to the full 15 seconds. The timer starts again once the session is idle.
+timer to its full configured duration. The timer starts again once the session is idle.
 The right mic controls live Skydive listening. Draft mode does not open a
 Skydive connection or send text. An already shared screen can show your draft.
 

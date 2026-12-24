@@ -62,8 +62,10 @@ export function control(session: Voice, report: (status: string) => void, finish
       prompt = text;
       submit();
     },
-    idleStop() {
-      if (ready && !prompt && !pending && !session.getMicStatus().active && session.reviewState !== "busy") void stop();
+    idleStop(voice = false, recentSpeech = false) {
+      if (ready && !prompt && !pending && !recentSpeech && session.getMicStatus().active === voice &&
+          session.reviewState !== "busy") void stop();
+      else report("idle-cancelled");
     },
     requestReview(kind: "auto" | "manual" | "cancel") {
       if (stopping) return;
@@ -96,9 +98,9 @@ if (import.meta.main) {
   const db = process.env.SDN_HISTORY_DB;
   if (!db) process.exit(1);
   const session = new SkydiveSession(desktop, db);
+  let last = -Infinity;
   try {
     const vad = detector();
-    let last = -Infinity;
     session.speechMonitor = chunk => {
       if (vad.feed(chunk) && performance.now()-last > 200) {
         last = performance.now();
@@ -115,6 +117,7 @@ if (import.meta.main) {
       void voice.start(line === "start");
     } else if (line === "mic") voice.mic();
     else if (line === "idle-stop") voice.idleStop();
+    else if (line === "voice-idle-stop") voice.idleStop(true, performance.now()-last < 750);
     else if (line.startsWith("text ")) voice.text(Buffer.from(line.slice(5), "base64").toString("utf8"));
     else if (line === "review") voice.requestReview("manual");
     else if (line === "auto") voice.requestReview("auto");

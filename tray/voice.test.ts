@@ -118,3 +118,19 @@ test("text-only start and idle recheck protect long work", async () => {
   worker.idleStop();
   expect(session.connected).toBe(false);
 });
+
+test("voice timeout rechecks speech, active work and microphone state", async () => {
+  const {session, worker, events, mic} = fixture();
+  await worker.start();
+  worker.idleStop(true, true);
+  session.reviewState="busy";
+  worker.idleStop(true);
+  session.reviewState="idle";
+  mic.active=false;
+  worker.idleStop(true);
+  expect(events.filter(s => s === "idle-cancelled")).toHaveLength(3);
+  expect(session.connected).toBe(true);
+  mic.active=true;
+  worker.idleStop(true);
+  expect(session.connected).toBe(false);
+});
