@@ -104,6 +104,11 @@ bool capture_request(unsigned id) {
   return true;
 }
 bool capture_open(void) {
+  const char *limit = g_getenv("SDN_VIDEO_CAP");
+  if (limit && !eq(limit, "1280") && !eq(limit, "1920") && !eq(limit, "2560") &&
+      !eq(limit, "3072") && !eq(limit, "3840"))
+    FAIL("SDN_VIDEO_CAP must be 1280, 1920, 2560, 3072 or 3840");
+  double cap = limit ? atoi(limit) : 1280;
   if (eq(app.capture, "pipewire")) {
     if (!portal_open())
       return false;
@@ -124,7 +129,7 @@ bool capture_open(void) {
     FAIL("Unknown capture backend");
   if (app.w < 2 || app.h < 2 || app.w > 16384 || app.h > 16384)
     FAIL("Invalid display dimensions");
-  double factor = MIN(1280. / app.w, 1280. / app.h);
+  double factor = cap / MAX(app.w, app.h);
   app.video_w = MAX(2, 2 * (int)round(app.w * factor / 2));
   app.video_h = MAX(2, 2 * (int)round(app.h * factor / 2));
   x264_param_t p;
@@ -143,6 +148,9 @@ bool capture_open(void) {
   encoder = x264_encoder_open(&p);
   if (!encoder || x264_picture_alloc(&pic, X264_CSP_I420, app.video_w, app.video_h) < 0)
     FAIL("Cannot initialize H.264");
+  // Use the actual encoder level for SDP, including frame rate constraints.
+  x264_encoder_parameters(encoder, &p);
+  app.h264_level = p.i_level_idc;
   if (fcntl(3, F_SETFL, O_NONBLOCK) < 0)
     FAIL("Missing video pipe");
   queue = g_async_queue_new();
