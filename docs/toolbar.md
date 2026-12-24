@@ -13,7 +13,7 @@ Use **Ask…** to send a typed request with the microphone off, or start a voice
 | Ask… | Expand and type | Unsent text keeps the field open |
 | Chevron | Send, just like Enter | Hover for session state and warnings |
 | Clock | Cycle the idle timers | Configure text and voice independently |
-| Right microphone | Start voice or toggle the live mic | Hover to check the action |
+| Right microphone | Start voice or toggle the live mic | Toggle mute during a session |
 | Stop square | Disconnect, or refresh allowance while offline | Hover for recurring limits and renewal times |
 
 <img src="images/toolbar-draft.png" width="539" alt="Expanded editable draft before sending">
@@ -109,7 +109,7 @@ can start a Skydive session, share the screen and use quota.
 
 Recording, silence detection and transcription reset the session idle
 timer to its full configured duration. The timer starts again once the session is idle.
-The right mic controls live Skydive listening. Draft mode does not open a
+Click the right mic to start voice. During a session, click or right-click it to mute or unmute. Right-click never starts a session. Muting leaves screen sharing active. Draft mode does not open a
 Skydive connection or send text. An already shared screen can show your draft.
 
 On the first click the tray checks the recorder, interpreter, packages and
