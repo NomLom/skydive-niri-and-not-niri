@@ -148,7 +148,7 @@ class Clock(Gtk.Button):
             if len(text) > 6:
                 text = f"{value}s"
             cr.set_source_rgb(*((.33, .9, .98) if value else (.63, .66, .7)))
-            cr.move_to(68 - cr.text_extents(text).x_advance, y)
+            cr.move_to(32, y)
             cr.show_text(text)
         cr.translate(widget.get_allocated_width()-17, widget.get_allocated_height()/2)
         cr.set_source_rgb(.98, .99, 1)
