@@ -137,6 +137,20 @@ to stop the Bun worker and block starts while keeping the icon available.
 Re-enabling returns to idle. This switch resets on quit. **Quit** also removes
 the tray icon. The tray controls only the worker it started.
 
+### Send and connection status
+
+Click the circular arrow or press Enter to send. Hover over Send for details.
+White means offline or finishing a disconnect. Amber indicates a pending
+connection, permission request or another session. Blue means connected.
+During the last 15 seconds of an idle timer (or the entire timer if shorter),
+the blue edge fades to white. Activity restores blue. The separate Stop
+button still controls disconnection.
+
+Red warns about a failure, lost microphone signal, stalled disconnect or
+an exhausted recurring Codex window. An unavailable balance alone does
+not trigger red. The arrow stays usable for retries. During local dictation
+a numbered badge shows the auto-send countdown. Escape cancels auto-send.
+
 ### Codex allowance ring
 
 The ring inside Stop shows the signed-in Codex account's recurring limits.

@@ -7,7 +7,7 @@ gi.require_version("GtkLayerShell", "0.1")
 from dictation import Dictation
 from timeouts import Clock
 from allowance import Allowance, draw_ring
-from gi.repository import GtkLayerShell as Layer, Gtk, Gdk, GLib, Pango
+from gi.repository import GtkLayerShell as Layer, Gtk, Gdk, GLib
 
 IDLE = 15
 
@@ -80,20 +80,23 @@ class Bar(Gtk.Window):
         self.entry=Gtk.Entry()
         self.entry.set_placeholder_text("Ask Skydive…")
         self.entry.set_max_length(680)
-        self.entry.set_icon_from_icon_name(Gtk.EntryIconPosition.SECONDARY,"go-next-symbolic")
         self.entry.connect("changed",self.dictation.disarm)
         self.connect("key-press-event", self.escape)
         self.entry.connect("activate",self.submit)
-        self.entry.connect("icon-release",lambda *_: self.submit(self.entry))
         self.entry.connect("changed",lambda *_: self.activity())
         box.pack_start(self.entry,True,True,0)
-        self.status=Gtk.Label()
-        # A minimum alone allows the natural label width to move click targets.
-        self.status.set_ellipsize(Pango.EllipsizeMode.END)
-        self.status.set_max_width_chars(1)
-        self.status.set_size_request(94,-1)
-        self.entry.set_width_chars(25)
-        box.pack_start(self.status,False,False,0)
+        self.entry.set_width_chars(32)
+        self.send_button=Gtk.Button()
+        self.send_button.set_focus_on_click(False)
+        self.send_button.connect("clicked",lambda *_: self.submit(self.entry))
+        self.send_art=Gtk.DrawingArea()
+        self.send_art.set_size_request(34,40)
+        self.send_art.connect("draw",self.draw_send)
+        self.send_button.add(self.send_art)
+        box.pack_start(self.send_button,False,False,0)
+        self.status=""
+        self.send_failed=False
+        self.indicator=("idle",0.,None)
         self.clock=Clock(self)
         box.pack_start(self.clock,False,False,0)
         box.pack_start(self.mic,False,False,0)
@@ -175,6 +178,68 @@ class Bar(Gtk.Window):
             cr.set_line_width(1.8)
             cr.stroke()
 
+    def draw_send(self,widget,cr):
+        cr.translate(widget.get_allocated_width()/2,widget.get_allocated_height()/2)
+        mode, blue, count = self.indicator
+        edge = {"error":(.94,.12,.19), "pending":(.98,.63,.08),
+                "disabled":(.48,.53,.60)}.get(mode, (1-.95*blue,1-.52*blue,1.))
+        if blue and mode=="live":
+            cr.set_source_rgba(.1,.56,1,.24*blue)
+            cr.arc(0,0,16.5,0,math.tau)
+            cr.fill()
+        cr.set_source_rgb(*edge)
+        cr.arc(0,0,14,0,math.tau)
+        cr.fill()
+        cr.set_source_rgb(.98,.99,1)
+        cr.arc(0,0,10.5,0,math.tau)
+        cr.fill()
+        cr.set_source_rgb(.06,.08,.11)
+        cr.set_line_width(2.6)
+        cr.set_line_cap(1)
+        cr.set_line_join(1)
+        cr.move_to(-6,0)
+        cr.line_to(6,0)
+        cr.move_to(1,-5)
+        cr.line_to(6,0)
+        cr.line_to(1,5)
+        cr.stroke()
+        badge=count or ("!" if mode=="error" else None)
+        if badge:
+            cr.set_source_rgb(*((.83,.05,.12) if not count else (.03,.32,.75)))
+            cr.arc(9,-10,7,0,math.tau)
+            cr.fill()
+            cr.set_source_rgb(1,1,1)
+            cr.select_font_face("sans-serif",0,1)
+            cr.set_font_size(11)
+            cr.move_to(9-cr.text_extents(badge).width/2,-6)
+            cr.show_text(badge)
+
+    def update_send(self,label,mode,blue):
+        notice=self.dictation.notice
+        count=notice[8:-1] if notice.startswith("Send in ") else None
+        if self.allowance and any(left==0 and (not reset or reset>time.time())
+                                  for _,left,reset in self.allowance.rows):
+            mode="error"
+            label+=" · Codex allowance exhausted"
+        if self.send_failed:
+            mode="error"
+            label+=" · Send failed"
+        if notice and notice not in label:
+            label+=" · "+notice
+        if notice in ("STT failed","Draft full") or label=="Timers not saved":
+            mode="error"
+        if self.status!=label:
+            self.status=label
+            self.send_button.set_tooltip_text("Send (Enter) · "+label)
+            self.send_button.get_accessible().set_name("Send · "+label)
+        placeholder=notice or "Ask Skydive…"
+        if self.entry.get_placeholder_text()!=placeholder:
+            self.entry.set_placeholder_text(placeholder)
+        indicator=(mode,round(blue,3),count)
+        if self.indicator!=indicator:
+            self.indicator=indicator
+            self.send_art.queue_draw()
+
     def monitor_allowance(self):
         self.allowance=Allowance(self)
         self.stop.set_sensitive(True)
@@ -228,10 +293,12 @@ class Bar(Gtk.Window):
         if not t.child:
             return
         self.activity()
+        self.send_failed=False
         self.awaiting=text
         t.send("text "+base64.b64encode(text.encode()).decode())
 
     def result(self,accepted):
+        self.send_failed=not accepted
         if accepted and self.entry.get_text()==self.awaiting:
             self.entry.set_text("")
         self.awaiting=None
@@ -245,6 +312,8 @@ class Bar(Gtk.Window):
         live=t.state in ("muted","streaming","waiting")
         mic=t.state in ("streaming","waiting")
         if self.previous!=t.state:
+            if t.state in ("ended","opening","disabled"):
+                self.send_failed=False
             if t.state in ("closing","ended","failed","disabled","busy"):
                 self.dictation.disarm()
             self.previous=t.state
@@ -307,15 +376,26 @@ class Bar(Gtk.Window):
             label="Still closing"
             warning=True
             target=1.
-        if now<self.clock.until and not warning and not local.busy:
+        mode="live" if live else "idle"
+        blue=1. if live else 0.
+        if label=="Still sharing" and t.idle_request and now-t.idle_request<1:
+            mode,blue,label="idle",0.,"Stopping…"
+        elif t.state in ("permission","opening","busy"):
+            mode="pending"
+        elif t.state=="disabled":
+            mode="disabled"
+        elif t.state=="failed" or label in ("No response","Still sharing","Still closing"):
+            mode="error"
+        elif live and not (local.busy or t.working or self.awaiting):
+            limit=self.clock.limits[int(mic)]
+            if limit:
+                blue=min(1.,max(0.,(limit-elapsed)/min(15,limit)))
+        if t.state=="waiting" and mode!="error":
+            mode="error"
+            label="Mic unavailable · "+label if label!="Mic unavailable" else label
+        if now<self.clock.until and not warning and not local.busy and mode!="error":
             label=self.clock.notice
-        if local.notice and not warning:
-            label=local.notice
-            warning=bool(local.proc)
-        if self.status.get_text()!=label:
-            self.status.set_text(label)
-            self.status.set_tooltip_text(label)
-            self.status.set_name("warning" if warning else "live" if live else "offline")
+        self.update_send(label,mode,blue)
         heat=max(target,self.heat-dt/1.4) if target<self.heat else min(target,self.heat+dt*2)
         if heat!=self.heat:
             self.heat=heat

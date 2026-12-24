@@ -24,8 +24,14 @@ with tempfile.TemporaryDirectory() as temp, patch("skydive.Indicator"):
     for _ in range(40):
         b.last-=1
         b.update()
-    assert sent==[] and b.status.get_text()=="Working"
+    assert sent==[] and b.status=="Working"
     t.working=False
+    b.last-=7.5
+    b.update()
+    assert b.indicator[0]=="live" and .48<b.indicator[1]<.52
+    b.activity()
+    b.update()
+    assert b.indicator[1]>.98
     b.last-=14.9
     b.dictation.busy=True
     b.update()
@@ -39,7 +45,10 @@ with tempfile.TemporaryDirectory() as temp, patch("skydive.Indicator"):
     assert not sent
     b.last-=.3
     b.update()
-    assert sent==["idle-stop"] and b.status.get_text()=="Still sharing"
+    assert sent==["idle-stop"] and b.status=="Stopping…" and b.indicator[1]==0
+    t.idle_request-=1.2
+    b.update()
+    assert b.status=="Still sharing" and b.indicator[0]=="error"
     t.idle_request-=3
     b.update()
     assert sent[-1]=="stop"
@@ -59,11 +68,39 @@ with tempfile.TemporaryDirectory() as temp, patch("skydive.Indicator"):
     assert b.heat==0 and len(sent)==2
     t.heartbeat-=5
     b.update()
-    assert b.status.get_text()=="No response"
+    assert b.status=="No response"
     t.child=None
     t.show("ended")
     b.update()
-    assert b.entry.get_text()=="test draft" and b.status.get_text()=="Offline"
+    assert b.entry.get_text()=="test draft" and b.status=="Offline"
+    assert b.indicator==("idle",0.,None)
+    with patch.object(b,"submit") as submit:
+        b.send_button.clicked()
+        submit.assert_called_once_with(b.entry)
+    import cairo
+    from unittest.mock import Mock
+    surface=cairo.ImageSurface(cairo.FORMAT_ARGB32,34,40)
+    widget=Mock()
+    widget.get_allocated_width.return_value=34
+    widget.get_allocated_height.return_value=40
+    b.allowance=Mock(rows=[(10080,0,None)])
+    b.update()
+    assert b.indicator[0]=="error" and "allowance exhausted" in b.status
+    b.draw_send(widget,cairo.Context(surface))
+    b.allowance.rows=[]
+    b.update()
+    assert b.indicator[0]=="idle"
+    b.allowance=None
+    b.dictation.notice="Send in 2s"
+    b.update()
+    assert b.indicator[2]=="2"
+    b.draw_send(widget,cairo.Context(surface))
+    b.dictation.notice=""
+    t.show("failed")
+    b.update()
+    assert b.indicator[0]=="error"
+    t.show("ended")
+    b.update()
     assert warmth(15)==0 and warmth(60)==1
     b.place(80,100)
     b.release()

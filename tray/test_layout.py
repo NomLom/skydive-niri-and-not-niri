@@ -18,16 +18,16 @@ with tempfile.TemporaryDirectory() as d, patch("skydive.Indicator"):
         rect.x, rect.y, rect.width, rect.height = 0, 0, width, 56
         row.size_allocate(rect)
         return width, tuple((w.get_allocation().x, w.get_allocation().width)
-                            for w in (bar.clock, bar.mic, bar.stop))
+                            for w in (bar.send_button, bar.clock, bar.mic, bar.stop))
     expected = positions()
     for _ in range(30):
         bar.clock.clicked()
         bar.update()
-        assert positions() == expected, (expected, positions(), bar.status.get_text())
+        assert positions() == expected, (expected, positions(), bar.status)
     for value in ("Offline", "Sharing · 15s", "Listening", "Transcribing…",
                   "Text idle · 86400s", "Mic unavailable", "Timers not saved", "x"*120):
         bar.entry.set_text("a long draft " * 30)
-        bar.status.set_text(value)
+        bar.update_send(value,"error",0.)
         assert positions() == expected, (expected, positions(), value)
     assert all(w > 10 for _, w in expected[1])
     print("Stable toolbar and button positions", expected)
