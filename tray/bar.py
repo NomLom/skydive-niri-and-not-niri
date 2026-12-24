@@ -1,0 +1,262 @@
+"""Persistent local composer. The worker owns all remote activity."""
+import base64
+import math
+import time
+import gi
+gi.require_version("GtkLayerShell", "0.1")
+from gi.repository import GtkLayerShell as Layer, Gtk, Gdk, GLib
+
+IDLE = 15
+
+def warmth(seconds):
+    return min(1., max(0., (seconds - IDLE) / 45))
+
+def colour(heat):
+    keys = [(0., (16,20,27)), (1/3, (244,165,18)), (2/3, (255,94,14)), (1., (235,26,39))]
+    for (a, left), (b, right) in zip(keys, keys[1:]):
+        if heat <= b:
+            return tuple((x+(y-x)*(heat-a)/(b-a))/255 for x,y in zip(left,right))
+
+class Bar(Gtk.Window):
+    def __init__(self, tray):
+        super().__init__(title="Skydive")
+        self.tray = tray
+        self.path = tray.preference.with_name("bar-position")
+        self.drag = None
+        self.heat = 0.
+        self.frame = self.last = time.monotonic()
+        self.awaiting = None
+        self.set_decorated(False)
+        self.set_resizable(False)
+        self.set_keep_above(True)
+        self.set_visual(self.get_screen().get_rgba_visual())
+        self.set_name("skydive")
+        Layer.init_for_window(self)
+        Layer.set_namespace(self,"skydive-bar")
+        Layer.set_layer(self,Layer.Layer.OVERLAY)
+        Layer.set_keyboard_mode(self,Layer.KeyboardMode.ON_DEMAND)
+        for edge in (Layer.Edge.TOP,Layer.Edge.LEFT):
+            Layer.set_anchor(self,edge,True)
+        Layer.set_exclusive_zone(self,-1)
+        css = Gtk.CssProvider()
+        css.load_from_data(b"""
+        #skydive { background: transparent; }
+        #shell {background: #101926; border-radius: 27px; border: 1px solid #405267; padding: 4px 7px;}
+        #shell entry, #shell button { background:transparent; border:0; box-shadow:none; color:#eef5ff; padding:0 5px; min-width:24px; min-height:34px;}
+        #shell entry {font: 14px sans-serif; caret-color:#68e4ff;}
+        #shell button {padding:0;}
+        #shell button:hover {background:#2a3b51; border-radius:18px;}
+        #shell #hot {background:#175363; color:#69edff; border-radius:18px;}
+        #shell label {font: 12px sans-serif; color:#a1bed7;}
+        #shell #warning {color:#ff985e;}
+        #shell #live {color:#57dfeb;}
+        """)
+        Gtk.StyleContext.add_provider_for_screen(self.get_screen(),css,800)
+        box=Gtk.Box(spacing=1)
+        box.set_name("shell")
+        self.add(box)
+        grip=Gtk.EventBox()
+        grip.add(Gtk.Label(label=" ⠿ "))
+        grip.set_tooltip_text("Drag to move")
+        grip.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK | Gdk.EventMask.POINTER_MOTION_MASK)
+        grip.connect("button-press-event",self.press)
+        grip.connect("motion-notify-event",self.motion)
+        grip.connect("button-release-event",self.release)
+        box.pack_start(grip,False,False,0)
+        self.mic=Gtk.Button()
+        self.mic.set_focus_on_click(False)
+        self.mic.connect("clicked",self.toggle)
+        self.mic_art=Gtk.DrawingArea()
+        self.mic_art.set_size_request(34,40)
+        self.mic_art.connect("draw",self.draw_mic)
+        self.mic.add(self.mic_art)
+        self.entry=Gtk.Entry()
+        self.entry.set_placeholder_text("Ask Skydive…")
+        self.entry.set_width_chars(27)
+        self.entry.set_max_length(680)
+        self.entry.set_icon_from_icon_name(Gtk.EntryIconPosition.SECONDARY,"go-next-symbolic")
+        self.entry.connect("activate",self.submit)
+        self.entry.connect("icon-release",lambda *_: self.submit(self.entry))
+        self.entry.connect("changed",lambda *_: self.activity())
+        box.pack_start(self.entry,True,True,0)
+        self.status=Gtk.Label()
+        self.status.set_size_request(76,-1)
+        box.pack_start(self.status,False,False,0)
+        box.pack_start(self.mic,False,False,0)
+        self.stop=Gtk.Button()
+        self.stop.set_tooltip_text("Disconnect and stop sharing")
+        self.stop.set_focus_on_click(False)
+        self.stop.connect("clicked",lambda *_: tray.stop())
+        self.art=Gtk.DrawingArea()
+        self.art.set_size_request(34,40)
+        self.art.connect("draw",self.draw_stop)
+        self.stop.add(self.art)
+        box.pack_start(self.stop,False,False,0)
+        self.connect("delete-event",lambda *_: self.hide_on_delete())
+        self.monitor=Gdk.Display.get_default().get_monitor(0)
+        Layer.set_monitor(self,self.monitor)
+        self.show_all()
+        try:
+            x,y=map(int,self.path.read_text().split())
+        except (OSError,ValueError):
+            x,y=(self.monitor.get_geometry().width-self.get_preferred_width()[1])//2,20
+        self.place(x,y)
+        self.previous=None
+        self.update()
+        self.timer=GLib.timeout_add(50,self.update)
+
+    def place(self,x,y):
+        r=self.monitor.get_geometry()
+        self.x=max(0,min(int(x),r.width-self.get_preferred_width()[1]))
+        self.y=max(0,min(int(y),r.height-56))
+        Layer.set_margin(self,Layer.Edge.LEFT,self.x)
+        Layer.set_margin(self,Layer.Edge.TOP,self.y)
+
+    def press(self,widget,event):
+        if event.button==1:
+            self.drag=(event.x,event.y)
+        return True
+
+    def motion(self,widget,event):
+        if self.drag:
+            self.place(self.x+event.x-self.drag[0],self.y+event.y-self.drag[1])
+        return True
+
+    def release(self,*_):
+        self.drag=None
+        try:
+            self.path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+            self.path.write_text(f"{self.x} {self.y}")
+        except OSError:
+            pass
+        return True
+
+    def draw_mic(self,widget,cr):
+        live=self.tray.state in ("streaming","waiting")
+        cr.translate(widget.get_allocated_width()/2,widget.get_allocated_height()/2)
+        cr.set_source_rgb(.98,.99,1)
+        cr.arc(0,0,14,0,math.tau)
+        cr.fill()
+        cr.set_source_rgb(*((0,.48,.58) if live else (.06,.08,.11)))
+        cr.set_line_cap(1)
+        cr.set_line_width(6)
+        cr.move_to(0,-6)
+        cr.line_to(0,0)
+        cr.stroke()
+        cr.set_line_width(1.7)
+        cr.arc(0,0,5.7,0,math.pi)
+        cr.move_to(0,6)
+        cr.line_to(0,9)
+        cr.move_to(-3,9)
+        cr.line_to(3,9)
+        cr.stroke()
+        if not live:
+            cr.set_source_rgb(1,1,1)
+            cr.set_line_width(4)
+            cr.move_to(-7,-7)
+            cr.line_to(7,7)
+            cr.stroke_preserve()
+            cr.set_source_rgb(.06,.08,.11)
+            cr.set_line_width(1.8)
+            cr.stroke()
+
+    def draw_stop(self,widget,cr):
+        cr.translate(widget.get_allocated_width()/2,widget.get_allocated_height()/2)
+        rgb=colour(self.heat)
+        for radius in range(20,14,-1):
+            cr.set_source_rgba(*rgb,self.heat*.15)
+            cr.arc(0,0,radius,0,math.tau)
+            cr.fill()
+        cr.set_source_rgb(.98,.99,1)
+        cr.arc(0,0,14,0,math.tau)
+        cr.fill()
+        cr.set_source_rgb(*rgb)
+        cr.rectangle(-6,-6,12,12)
+        cr.fill()
+
+    def activity(self):
+        self.last=time.monotonic()
+        self.tray.idle_request=None
+
+    def toggle(self,*_):
+        self.activity()
+        if self.tray.child:
+            self.tray.send("mic")
+        else:
+            self.tray.start()
+
+    def submit(self,entry):
+        text=entry.get_text()
+        t=self.tray
+        if not text.strip() or self.awaiting or t.deadline:
+            return
+        if not t.child:
+            t.start(False)
+        if not t.child:
+            return
+        self.activity()
+        self.awaiting=text
+        t.send("text "+base64.b64encode(text.encode()).decode())
+
+    def result(self,accepted):
+        if accepted and self.entry.get_text()==self.awaiting:
+            self.entry.set_text("")
+        self.awaiting=None
+        self.activity()
+
+    def update(self):
+        t=self.tray
+        now=time.monotonic()
+        dt=now-self.frame
+        self.frame=now
+        live=t.state in ("muted","streaming","waiting")
+        mic=t.state in ("streaming","waiting")
+        if self.previous!=t.state:
+            self.previous=t.state
+            self.activity()
+            self.mic_art.queue_draw()
+            self.mic.set_tooltip_text("Mute microphone" if mic else "Turn microphone on")
+            self.mic.set_sensitive(live or t.start_item.get_sensitive())
+            self.stop.set_sensitive(bool(t.child) and not t.deadline)
+            if not t.child:
+                self.awaiting=None
+        if t.working and live:
+            self.last=now
+        elapsed=max(0,now-self.last)
+        target=0.
+        label={"busy":"Other session","disabled":"Disabled","failed":"Check session","opening":"Connecting…","closing":"Stopping…"}.get(t.state,"Offline")
+        warning=False
+        if live:
+            if now-t.heartbeat>3:
+                label="No response"
+                warning=True
+                target=1.
+            elif t.working or self.awaiting:
+                label="Mic · working" if mic else "Working"
+            elif mic:
+                target=warmth(elapsed)
+                warning=elapsed>=IDLE
+                label="Mic unavailable" if t.state=="waiting" else (f"Mic idle · {int(elapsed)}s" if warning else "Listening")
+            elif elapsed>=IDLE:
+                label="Still sharing"
+                warning=True
+                target=1.
+                if not t.idle_request:
+                    t.idle_request=now
+                    t.send("idle-stop")
+                elif now-t.idle_request>2:
+                    t.stop()
+            else:
+                label=f"Sharing · {math.ceil(IDLE-elapsed)}s"
+        elif t.deadline and t.deadline-now<5:
+            label="Still closing"
+            warning=True
+            target=1.
+        if self.status.get_text()!=label:
+            self.status.set_text(label)
+            self.status.set_name("warning" if warning else "live" if live else "offline")
+        heat=max(target,self.heat-dt/1.4) if target<self.heat else min(target,self.heat+dt*2)
+        if heat!=self.heat:
+            self.heat=heat
+            self.art.queue_draw()
+        return True

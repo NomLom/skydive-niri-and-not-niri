@@ -111,7 +111,7 @@ def launch(scale, bun="bun"):
     db = state / "voice.sqlite3"
     return subprocess.Popen(
         [bun, "tray/voice.ts"], cwd=ROOT, start_new_session=True,
-        env=dict(os.environ, SDN_HISTORY_DB=str(db), SDN_VIDEO_SCALE=str(scale)), bufsize=0,
+        env=dict(os.environ, SDN_EXTERNAL_BAR="1", SDN_HISTORY_DB=str(db), SDN_VIDEO_SCALE=str(scale)), bufsize=0,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
 
@@ -128,6 +128,9 @@ class Tray:
     def __init__(self, spawn=launch, busy=other_session, preference=None):
         self.spawn, self.busy = spawn, busy
         self.child = self.state = self.deadline = None
+        self.bar = self.idle_request = None
+        self.working = False
+        self.heartbeat = 0.
         self.quitting = False
         self.check_at = 0
         self.menu = Gtk.Menu()
@@ -142,7 +145,11 @@ class Tray:
             return entry
 
         self.info = item("Skydive Voice")
-        self.enabled = Gtk.CheckMenuItem.new_with_label(_("Enable voice sessions"))
+        self.visible = Gtk.CheckMenuItem.new_with_label("Show floating bar")
+        self.visible.set_active(True)
+        self.visible.connect("toggled", lambda b: self.bar and self.bar.set_visible(b.get_active()))
+        self.menu.append(self.visible)
+        self.enabled = Gtk.CheckMenuItem.new_with_label("Enable sessions")
         self.enabled.set_active(True)
         self.enabled.connect("toggled", self.toggle_enabled)
         self.menu.append(self.enabled)
@@ -160,7 +167,8 @@ class Tray:
             self.menu.append(button)
         self.presets[0.25].set_active(True)
         self.menu.append(Gtk.SeparatorMenuItem())
-        self.start_item = item(_("Start voice"), self.start)
+        self.connect_item = item("Connect to Skydive · text", lambda: self.start(False))
+        self.start_item = item("Start voice", self.start)
         self.mic = item(_("Mute microphone"), lambda: self.send("mic"))
         self.stop_item = item(_("Stop session"), self.stop)
         self.menu.append(Gtk.SeparatorMenuItem())
@@ -249,6 +257,7 @@ class Tray:
                 "opening": "network-connect"}.get(state, ICON)
         self.icon.set_icon_full(icon, label)
         self.start_item.set_sensitive(not self.child and state not in ("busy", "disabled"))
+        self.connect_item.set_sensitive(self.start_item.get_sensitive())
         self.review.set_sensitive(state in ("muted", "streaming", "waiting"))
         if not self.child:
             self.review_info.hide()
@@ -256,7 +265,7 @@ class Tray:
         self.mic.set_label(_("Unmute microphone") if state == "muted" else _("Mute microphone"))
         self.stop_item.set_sensitive(bool(self.child) and state != "closing")
 
-    def start(self):
+    def start(self, mic=True):
         if self.child or self.quitting or not self.enabled.get_active():
             return
         if self.busy():
@@ -272,8 +281,12 @@ class Tray:
         os.set_blocking(self.child.stdout.fileno(), False)
         self.buffer = b""
         self.last = time.monotonic()
+        self.heartbeat = self.last
+        self.working = False
+        self.idle_request = None
+        self.visible.set_active(True)
         self.show("opening")
-        self.send("start")
+        self.send("start" if mic else "text-start")
         if self.auto.get_active():
             self.send("auto")
 
@@ -323,11 +336,28 @@ class Tray:
                 continue
             if line == b"closing":
                 self.closing()
+            elif line in (b"working", b"available"):
+                busy = line == b"working"
+                if busy or self.working != busy:
+                    self.idle_request = None
+                    if self.bar:
+                        self.bar.activity()
+                self.working = busy
+                self.heartbeat = now
+            elif line == b"speech" and self.bar:
+                self.bar.activity()
+            elif line in (b"submitted", b"send-failed") and self.bar:
+                self.bar.result(line == b"submitted")
+            elif line == b"vad-unavailable":
+                self.review_info.set_label("Speech detection unavailable")
+                self.review_info.show()
             elif line in REVIEW_STATUS:
                 self.review_info.set_label(REVIEW_STATUS[line])
                 self.review_info.show()
             elif line in (b"muted", b"streaming", b"waiting"):
                 self.last = now
+                if line != b"muted":
+                    self.idle_request = None
                 self.show(line.decode())
         if self.state == "streaming" and now - self.last > 3:
             self.show("waiting")
@@ -362,7 +392,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--bun", default="bun")
     args = parser.parse_args()
+    from bar import Bar
     tray = Tray(spawn=lambda scale: launch(scale, args.bun))
+    tray.bar = Bar(tray)
+    tray.bar.connect("hide", lambda *_: tray.visible.set_active(False))
     for sig in (signal.SIGINT, signal.SIGTERM):
         add_signal(GLib.PRIORITY_DEFAULT, sig, tray.quit)
     Gtk.main()

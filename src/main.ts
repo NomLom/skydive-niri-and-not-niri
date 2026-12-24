@@ -292,6 +292,7 @@ class AudioPlayer {
  * Captures microphone audio via `pw-record` -> `ffmpeg` (Opus RTP) -> WebRTC Audio Track.
  */
 class MicStreamer {
+  onPCM?: (chunk: Buffer) => void;
   private udp: Socket | null = null;
   private pw: ChildProcess | null = null;
   private ff: ChildProcess | null = null;
@@ -404,6 +405,7 @@ class MicStreamer {
       pwArgs.push("-");
       this.pw = spawn("pw-record", pwArgs, { stdio: ["ignore", "pipe", "pipe"] });
       this.pw.stdout?.on("data", (d: Buffer) => {
+        this.onPCM?.(d);
         for (let i = 0; i + 1 < d.length; i += 8) {
           const v = Math.abs(d.readInt16LE(i));
           if (v > this.recentPeak) this.recentPeak = v;
@@ -1000,6 +1002,8 @@ export class SkydiveSession {
     this.commands?.interrupt();
     if (this.connected) this.scheduleFrame(0);
   }
+
+  set speechMonitor(listener: (chunk: Buffer) => void) { this.micStreamer.onPCM = listener; }
 
   getMicStatus() {
     return this.micStreamer.getStatus();

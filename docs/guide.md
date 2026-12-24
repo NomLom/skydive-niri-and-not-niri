@@ -104,11 +104,20 @@ display selection. The following rules apply to the tray and CLI scale mode.
   requested fractions. The portal determines the source. The preview
   remains an estimate if the portal uses a different geometry.
 
+The floating bar also requires GTK Layer Shell 0.1 introspection and Pycairo.
+Speech detection uses libwebrtc-audio-processing-2.so.1 when installed.
+Without it the idle warning cannot detect speech. Rebuild the native overlay
+before starting this branch to avoid two input bars.
+
+The draggable floating bar stays local until you press Enter, click the send arrow or enable the mic. Drag the grip to move it. The tray can hide or restore it. The white Stop button disconnects and keeps the bar open. **Connect to Skydive · text** opens a session with the microphone off.
+
+With the mic off, the bar disconnects after 15 idle seconds. Typing resets the countdown. Pending work, queued tasks and confirmations pause it. Unsent drafts remain in the bar. With the mic on, the Stop square warms from black to red over 15–60 seconds of inactivity. Detected speech, typing or work cools it in about 1.4 seconds. This is an idle warning, not a quota meter. The bar requires GTK Layer Shell and uses local WebRTC voice activity detection.
+
 Opening the tray leaves it idle. Choose a resolution and click **Start voice**
 to start sharing with the usual portal permissions. Changing the selection
 affects only the next session. The mic indicator tracks recent outgoing
 packets. **Mute microphone** leaves screen sharing and input enabled.
-**Stop session** disconnects and releases the desktop. Uncheck **Enable voice sessions**
+**Stop session** disconnects and releases the desktop. Uncheck **Enable sessions**
 to stop the Bun worker and block starts while keeping the icon available.
 Re-enabling returns to idle. This switch resets on quit. **Quit** also removes
 the tray icon. The tray controls only the worker it started.

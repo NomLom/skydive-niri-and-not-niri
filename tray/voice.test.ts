@@ -27,7 +27,7 @@ test("resume without resetting history, packet-based status, mute and idempotent
   await worker.stop();
   await worker.stop();
   worker.mic();
-  expect(events).toEqual(["connect true", "waiting", "muted", "streaming", "closing", "close", "exit 0"]);
+  expect(events).toEqual(["connect true", "available", "waiting", "available", "muted", "available", "streaming", "closing", "close", "exit 0"]);
 });
 
 test("startup failure closes without retry", async () => {
@@ -98,4 +98,23 @@ test("empty history, failed submission and stop do not disrupt or replay work", 
   worker.requestReview("auto");
   await worker.stop();
   expect(events).not.toContain("review");
+});
+
+test("text-only start and idle recheck protect long work", async () => {
+  const {worker, session, events, mic} = fixture();
+  mic.active=false;
+  worker.text("hello");
+  await worker.start(false);
+  expect(events[0]).toBe("connect false");
+  expect(events).toContain("submitted");
+  session.reviewState="busy";
+  worker.idleStop();
+  expect(session.connected).toBe(true);
+  session.reviewState="idle";
+  mic.active=true;
+  worker.idleStop();
+  expect(session.connected).toBe(true);
+  mic.active=false;
+  worker.idleStop();
+  expect(session.connected).toBe(false);
 });

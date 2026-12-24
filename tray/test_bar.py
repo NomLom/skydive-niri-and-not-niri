@@ -1,0 +1,64 @@
+"""Offline GTK checks on a private D-Bus with simulated activity."""
+from pathlib import Path
+from unittest.mock import patch
+import tempfile
+import time
+from skydive import Tray, GLib
+from bar import Bar, warmth, colour
+
+with tempfile.TemporaryDirectory() as temp, patch("skydive.Indicator"):
+    t=Tray(lambda scale: None,lambda:False,Path(temp)/"auto-review")
+    GLib.source_remove(t.timer)
+    b=t.bar=Bar(t)
+    GLib.source_remove(b.timer)
+    b.hide()
+    sent=[]
+    t.send=sent.append
+    t.child=True
+    t.active_scale=min(t.modes)
+    t.show("muted")
+    t.heartbeat=time.monotonic()
+    b.update()
+    b.entry.set_text("test draft")
+    t.working=True
+    for _ in range(40):
+        b.last-=1
+        b.update()
+    assert sent==[] and b.status.get_text()=="Working"
+    t.working=False
+    b.last-=14.8
+    b.update()
+    assert not sent
+    b.last-=.3
+    b.update()
+    assert sent==["idle-stop"] and b.status.get_text()=="Still sharing"
+    t.idle_request-=3
+    b.update()
+    assert sent[-1]=="stop"
+    t.deadline=None
+    t.show("streaming")
+    b.update()
+    b.last-=61
+    b.frame-=1
+    b.update()
+    assert b.heat==1 and colour(b.heat)[0]>.9
+    b.activity()
+    b.frame-=.2
+    b.update()
+    assert 0<b.heat<1
+    b.frame-=1.5
+    b.update()
+    assert b.heat==0 and len(sent)==2
+    t.heartbeat-=5
+    b.update()
+    assert b.status.get_text()=="No response"
+    t.child=None
+    t.show("ended")
+    b.update()
+    assert b.entry.get_text()=="test draft" and b.status.get_text()=="Offline"
+    assert warmth(15)==0 and warmth(60)==1
+    b.place(80,100)
+    b.release()
+    assert b.path.read_text()=="80 100"
+    b.destroy()
+    print("Long task, timeout, stalled close, warning, cooldown, draft and position passed")
