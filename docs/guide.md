@@ -85,8 +85,10 @@ introspection packages. No Python dependencies are needed for the CLI.
 
 After `bun install` and `bun run build`, run `python3 tray/skydive.py` from the
 checkout. Alternatively, run `python3 tray/install.py` with Bun on PATH to add
-**Skydive Voice** to the application menu. The entry points to this checkout.
-To uninstall, quit the tray and delete the desktop file printed by the installer.
+**Skydive Voice** to the application menu. For a desktop shortcut, run
+`python3 tray/install.py --desktop` separately (requires `xdg-user-dir`).
+Both launchers point to this checkout. KDE may ask you to trust the shortcut.
+To uninstall, quit the tray and delete each file printed by the installer.
 Reinstall if you move the checkout or Bun.
 
 For a single Wayland monitor the tray uses its logical size to hide redundant
@@ -96,7 +98,8 @@ has only Native. With multiple or unknown outputs, all ceilings remain available
 The helper always applies the ceiling to the display selected for sharing.
 No choice exceeds 3840 px.
 
-The tray previews the encoded dimensions and approximate linear scale on
+Choose Low, Medium, High, Extra high or Max where available. The **Next start**
+line previews the selected dimensions and approximate linear scale on
 a known output. Divide the encoded long side by the logical display’s long
 side. For example, on a 5297×1490 desktop, Low is 1280×360 (≈0.24×) and
 Max is 3840×1080 (≈0.72×). Only Native is 1×, allowing for even rounding.
@@ -106,7 +109,9 @@ Opening the tray leaves it idle. Choose a resolution and click **Start voice**
 to start sharing with the usual portal permissions. Changing the selection
 affects only the next session. The mic indicator tracks recent outgoing
 packets. **Mute microphone** leaves screen sharing and input enabled.
-**Stop session** disconnects and releases the desktop. **Quit** also removes
+**Stop session** disconnects and releases the desktop. Uncheck **Enable voice sessions**
+to stop the Bun worker and block starts while keeping the icon available.
+Re-enabling returns to idle. This switch resets on quit. **Quit** also removes
 the tray icon. The tray controls only the worker it started.
 
 Each start uses fresh in-memory history. This leaves the CLI database alone.

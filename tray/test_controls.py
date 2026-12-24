@@ -83,12 +83,18 @@ for size, cap in [((1024, 768), 1280), ((1280, 720), 1280), ((1920, 1080), 1920)
     assert [n for n, b in tray.presets.items() if b.get_visible()] == list(choices(size))
     assert tray.presets[cap].get_sensitive() == (cap != 1280)
     if size:
-        assert f"{size[0]}×{size[1]}" in tray.presets[cap].get_label()
+        assert f"{size[0]}×{size[1]}" in tray.detail.get_label()
+        assert tray.presets[cap].get_label() == "Native"
 tray.presets[1280].activate()
 tray.start()
 assert not children and not tray.start_item.get_sensitive()
 busy = False
 wait("idle")
+tray.enabled.set_active(False)
+tray.start()
+assert tray.state == "disabled" and not children and not tray.start_item.get_sensitive()
+assert tray.presets[1920].get_label() == "Medium"
+tray.enabled.set_active(True)
 tray.start_item.activate()
 wait("failed")
 assert tray.start_item.get_sensitive() and caps == [1280]
@@ -101,9 +107,12 @@ tray.presets[3072].activate()
 assert tray.active_cap == 2560 and tray.presets[3072].get_active()
 tray.mic.activate()
 wait("muted")
-tray.stop_item.activate()
+tray.enabled.set_active(False)
 tray.stop()
-wait("ended")
+wait("disabled")
+assert tray.child is None and children[-1].poll() == 0
+tray.enabled.set_active(True)
+assert tray.state == "idle" and tray.child is None
 tray.start_item.activate()
 wait("streaming")
 tray.stop()

@@ -32,10 +32,11 @@ NAME = "skydive-niri-voice"
 ICON = str(ROOT / "tray/parachute.png")
 _ = gettext.translation("skydive-niri", ROOT / "locale", fallback=True).gettext
 PRESETS = {
-    1280: _("Low"), 1920: _("Balanced"), 2560: _("High"),
+    1280: _("Low"), 1920: _("Medium"), 2560: _("High"),
     3072: _("Extra high"), 3840: _("Max"),
 }
 STATUS = {
+    "disabled": _("Disabled · Bun off"),
     "idle": _("Idle · microphone off"),
     "busy": _("Another Skydive session is running"),
     "opening": _("Connecting…"),
@@ -119,8 +120,12 @@ class Tray:
             return entry
 
         self.info = item("Skydive Voice")
+        self.enabled = Gtk.CheckMenuItem.new_with_label(_("Enable voice sessions"))
+        self.enabled.set_active(True)
+        self.enabled.connect("toggled", self.toggle_enabled)
+        self.menu.append(self.enabled)
         self.menu.append(Gtk.SeparatorMenuItem())
-        item(_("Resolution for next start"))
+        self.detail = item(_("Resolution for next start"))
         self.preferred = 1280
         self.modes = {}
         self.presets = {}
@@ -149,6 +154,23 @@ class Tray:
     def select(self, button, cap):
         if button.get_active():
             self.preferred = cap
+            self.update_detail()
+
+    def update_detail(self):
+        for cap, label in self.modes.items():
+            if self.presets[cap].get_active():
+                self.detail.set_label(_("Next start") + " · " + label)
+                break
+
+    def toggle_enabled(self, button):
+        if not button.get_active():
+            if self.child:
+                self.stop()
+            else:
+                self.show("disabled")
+        elif not self.child:
+            self.check_at = 0
+            self.show("busy" if self.busy() else "idle")
 
     def refresh_modes(self):
         modes = choices(logical_size(Gdk.Display.get_default()))
@@ -160,12 +182,15 @@ class Tray:
         for cap, button in self.presets.items():
             button.set_visible(cap in modes)
             if cap in modes:
-                button.set_label(modes[cap])
+                button.set_label(_("Native") if modes[cap].startswith(_("Native") + " · ") else PRESETS[cap])
                 button.set_sensitive(len(modes) > 1)
         self.presets[min(preferred, max(modes))].set_active(True)
         self.preferred = preferred
+        self.update_detail()
 
     def show(self, state):
+        if not self.child and not self.enabled.get_active():
+            state = "disabled"
         if state == self.state:
             return
         self.state = state
@@ -174,17 +199,17 @@ class Tray:
             label += f" · ≤ {self.active_cap} px"
         self.info.set_label(label)
         self.icon.set_title("Skydive Voice — " + label)
-        icon = {"streaming": "media-record", "muted": "microphone-sensitivity-muted",
+        icon = {"disabled": "system-shutdown", "streaming": "media-record", "muted": "microphone-sensitivity-muted",
                 "waiting": "dialog-warning", "failed": "dialog-error",
                 "opening": "network-connect"}.get(state, ICON)
         self.icon.set_icon_full(icon, label)
-        self.start_item.set_sensitive(not self.child and state != "busy")
+        self.start_item.set_sensitive(not self.child and state not in ("busy", "disabled"))
         self.mic.set_sensitive(state in ("muted", "streaming", "waiting"))
         self.mic.set_label(_("Unmute microphone") if state == "muted" else _("Mute microphone"))
         self.stop_item.set_sensitive(bool(self.child) and state != "closing")
 
     def start(self):
-        if self.child or self.quitting:
+        if self.child or self.quitting or not self.enabled.get_active():
             return
         if self.busy():
             self.show("busy")
@@ -233,6 +258,8 @@ class Tray:
                 return True
             self.check_at = time.monotonic() + 3
             self.refresh_modes()
+            if not self.enabled.get_active():
+                return True
             if self.busy():
                 self.show("busy")
             elif self.state == "busy":

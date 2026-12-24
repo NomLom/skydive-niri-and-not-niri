@@ -1,12 +1,25 @@
 """Install a per-user KDE menu entry pointing to this checkout."""
+import argparse
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 
 root = Path(__file__).resolve().parent
 entry = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "applications/skydive-niri-voice.desktop"
-if entry.exists():
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--desktop", action="store_true", help="Install on the desktop instead of the application menu")
+args = parser.parse_args()
+if args.desktop:
+    try:
+        desktop = Path(subprocess.check_output(["xdg-user-dir", "DESKTOP"], text=True).strip())
+    except (OSError, subprocess.CalledProcessError):
+        sys.exit("Could not locate the desktop with xdg-user-dir.")
+    if not desktop.is_absolute() or not desktop.is_dir() or desktop.samefile(Path.home()):
+        sys.exit("No desktop directory configured.")
+    entry = desktop / entry.name
+if entry.exists() or entry.is_symlink():
     sys.exit(f"Refusing to overwrite {entry}")
 bun = shutil.which("bun")
 if not bun:
@@ -38,4 +51,6 @@ StartupNotify=false
 Categories=AudioVideo;Audio;
 Keywords=Microphone;Voice;Tray;
 """)
+if args.desktop:
+    entry.chmod(0o755)
 print(f"Installed {entry}. Remove this file to uninstall.")
