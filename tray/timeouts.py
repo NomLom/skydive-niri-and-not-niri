@@ -4,6 +4,7 @@ import math
 import time
 from gi.repository import Gtk
 
+BUTTON_FACE = (0.84, 0.85, 0.86)  # soft silver
 PRESETS = ((5, 15, 30, 60), (60, 120, 300, 600))
 DEFAULTS = (15, 300)
 NOTICE = ("Idle disconnects can save allowance.\n"
@@ -150,7 +151,7 @@ class Clock(Gtk.Button):
             cr.move_to(32 + shift, y)
             cr.show_text(text)
         cr.translate(widget.get_allocated_width()-17, widget.get_allocated_height()/2)
-        cr.set_source_rgb(.98, .99, 1)
+        cr.set_source_rgb(*BUTTON_FACE)
         cr.arc(0, 0, 14, 0, math.tau)
         cr.fill()
         cr.set_source_rgb(.06, .08, .11)

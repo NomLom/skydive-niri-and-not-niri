@@ -5,7 +5,7 @@ import time
 import gi
 gi.require_version("GtkLayerShell", "0.1")
 from dictation import Dictation
-from timeouts import Clock
+from timeouts import Clock, BUTTON_FACE
 from allowance import Allowance, draw_ring
 from gi.repository import GtkLayerShell as Layer, Gtk, Gdk, GLib
 
@@ -201,7 +201,7 @@ class Bar(Gtk.Window):
     def draw_mic(self,widget,cr):
         live=self.tray.state in ("streaming","waiting")
         cr.translate(widget.get_allocated_width()/2,widget.get_allocated_height()/2)
-        cr.set_source_rgb(.98,.99,1)
+        cr.set_source_rgb(*BUTTON_FACE)
         cr.arc(0,0,14,0,math.tau)
         cr.fill()
         cr.set_source_rgb(*((0,.48,.58) if live else (.06,.08,.11)))
@@ -218,7 +218,7 @@ class Bar(Gtk.Window):
         cr.line_to(3,9)
         cr.stroke()
         if not live:
-            cr.set_source_rgb(1,1,1)
+            cr.set_source_rgb(*BUTTON_FACE)
             cr.set_line_width(4)
             cr.move_to(-7,-7)
             cr.line_to(7,7)
@@ -230,8 +230,9 @@ class Bar(Gtk.Window):
     def draw_send(self,widget,cr):
         cr.translate(widget.get_allocated_width()/2,widget.get_allocated_height()/2)
         mode, blue, count = self.indicator
+        fade = tuple(a+(b-a)*blue for a,b in zip(BUTTON_FACE,(.05,.48,1.)))
         edge = {"error":(.94,.12,.19), "pending":(.98,.63,.08),
-                "disabled":(.48,.53,.60)}.get(mode, (1-.95*blue,1-.52*blue,1.))
+                "disabled":(.48,.53,.60)}.get(mode, fade)
         if blue and mode=="live":
             cr.set_source_rgba(.1,.56,1,.24*blue)
             cr.arc(0,0,16.5,0,math.tau)
@@ -239,7 +240,7 @@ class Bar(Gtk.Window):
         cr.set_source_rgb(*edge)
         cr.arc(0,0,14,0,math.tau)
         cr.fill()
-        cr.set_source_rgb(.98,.99,1)
+        cr.set_source_rgb(*BUTTON_FACE)
         cr.arc(0,0,10.5,0,math.tau)
         cr.fill()
         cr.set_source_rgb(.06,.08,.11)
@@ -304,7 +305,7 @@ class Bar(Gtk.Window):
             cr.set_source_rgba(*rgb,self.heat*.15)
             cr.arc(0,0,radius,0,math.tau)
             cr.fill()
-        cr.set_source_rgb(.98,.99,1)
+        cr.set_source_rgb(*BUTTON_FACE)
         cr.arc(0,0,14,0,math.tau)
         cr.fill()
         if self.allowance:
