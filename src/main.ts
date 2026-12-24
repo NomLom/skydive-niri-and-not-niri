@@ -545,6 +545,13 @@ export class SkydiveSession {
   private historyTimer?: ReturnType<typeof setTimeout>;
   private sync?: HistorySync;
 
+  get reviewState(): "busy" | "empty" | "idle" {
+    const sync = this.sync;
+    if (!this.connected || !sync || sync.incomplete || this.state.busy ||
+        this.selection.local != null || sync.tasks.some(task => task.state !== "done")) return "busy";
+    return sync.tasks.length ? "idle" : "empty";
+  }
+
   syncStatus() {
     if (!this.sync) return "No active history";
     const { revision, tasks, incomplete } = this.sync;

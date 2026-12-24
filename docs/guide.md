@@ -113,8 +113,29 @@ to stop the Bun worker and block starts while keeping the icon available.
 Re-enabling returns to idle. This switch resets on quit. **Quit** also removes
 the tray icon. The tray controls only the worker it started.
 
-Each start uses fresh in-memory history. This leaves the CLI database alone.
-Server-side synchronization still applies. The offline control test uses
+### Reviewing previous tasks
+
+The tray uses the client's account-scoped history sync. It stores history
+separately from the CLI in `$XDG_STATE_HOME/skydive-niri/voice.sqlite3`
+(default `~/.local/state/skydive-niri/voice.sqlite3`). This database may contain
+private requests and attachments. Reconnecting can send saved records and
+referenced attachments back to the service even when automatic review is off.
+
+- **Review previous tasks on startup** defaults to off. Enabling it during
+  a session also requests a review. The setting persists across launches
+  through `$XDG_CONFIG_HOME/skydive-niri/auto-review` (default under `~/.config`).
+- **Review previous tasks now** sends a one-time request while connected,
+  independent of the checkbox. Turning off automatic review cancels a queued
+  automatic request and leaves manual requests and history intact.
+
+The tray waits for pending commands, inputs, safety checks, history writes
+and active or queued tasks to clear. Disconnecting drops unsent requests.
+With saved tasks, the tray sends an ordinary text request to consult history
+for context and wait without acting on prior instructions. This can use quota
+and appear in history. **Review requested** confirms submission only. The
+service decides what to recall. The prompt is not an access control.
+
+The offline control test uses
 fake workers and requires a graphical session and `dbus-run-session`:
 
 ```sh

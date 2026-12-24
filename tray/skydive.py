@@ -106,14 +106,26 @@ def other_session():
 def launch(scale, bun="bun"):
     if scale not in PRESETS:
         raise ValueError("Invalid video scale")
+    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "skydive-niri"
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    db = state / "voice.sqlite3"
     return subprocess.Popen(
         [bun, "tray/voice.ts"], cwd=ROOT, start_new_session=True,
-        env=dict(os.environ, SDN_VIDEO_SCALE=str(scale)), bufsize=0,
+        env=dict(os.environ, SDN_HISTORY_DB=str(db), SDN_VIDEO_SCALE=str(scale)), bufsize=0,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
 
+REVIEW_STATUS = {
+    b"review-queued": _("Review queued until idle"),
+    b"review-sent": _("Review requested"),
+    b"review-empty": _("No previous tasks"),
+    b"review-failed": _("Review request failed"),
+    b"review-cancelled": _("Review cancelled"),
+}
+
+
 class Tray:
-    def __init__(self, spawn=launch, busy=other_session):
+    def __init__(self, spawn=launch, busy=other_session, preference=None):
         self.spawn, self.busy = spawn, busy
         self.child = self.state = self.deadline = None
         self.quitting = False
@@ -152,8 +164,17 @@ class Tray:
         self.mic = item(_("Mute microphone"), lambda: self.send("mic"))
         self.stop_item = item(_("Stop session"), self.stop)
         self.menu.append(Gtk.SeparatorMenuItem())
+        self.preference = preference or Path(GLib.get_user_config_dir()) / "skydive-niri/auto-review"
+        self.auto = Gtk.CheckMenuItem.new_with_label(_("Review previous tasks on startup"))
+        self.auto.set_active(self.preference.is_file())
+        self.auto.connect("toggled", self.toggle_review)
+        self.menu.append(self.auto)
+        self.review = item(_("Review previous tasks now"), lambda: self.send("review"))
+        self.review_info = item("")
+        self.menu.append(Gtk.SeparatorMenuItem())
         item(_("Quit"), self.quit)
         self.menu.show_all()
+        self.review_info.hide()
         self.refresh_modes()
         self.icon = Indicator.Indicator.new(NAME, ICON, Indicator.IndicatorCategory.APPLICATION_STATUS)
         self.icon.set_menu(self.menu)
@@ -171,6 +192,19 @@ class Tray:
             if self.presets[scale].get_active():
                 self.detail.set_label(_("Next start") + " · " + label)
                 break
+
+    def toggle_review(self, button):
+        enabled = button.get_active()
+        try:
+            if enabled:
+                self.preference.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                self.preference.touch(mode=0o600)
+            else:
+                self.preference.unlink(missing_ok=True)
+        except OSError:
+            self.review_info.set_label(_("Could not save review preference"))
+            self.review_info.show()
+        self.send("auto" if enabled else "cancel")
 
     def toggle_enabled(self, button):
         if not button.get_active():
@@ -215,6 +249,9 @@ class Tray:
                 "opening": "network-connect"}.get(state, ICON)
         self.icon.set_icon_full(icon, label)
         self.start_item.set_sensitive(not self.child and state not in ("busy", "disabled"))
+        self.review.set_sensitive(state in ("muted", "streaming", "waiting"))
+        if not self.child:
+            self.review_info.hide()
         self.mic.set_sensitive(state in ("muted", "streaming", "waiting"))
         self.mic.set_label(_("Unmute microphone") if state == "muted" else _("Mute microphone"))
         self.stop_item.set_sensitive(bool(self.child) and state != "closing")
@@ -237,6 +274,8 @@ class Tray:
         self.last = time.monotonic()
         self.show("opening")
         self.send("start")
+        if self.auto.get_active():
+            self.send("auto")
 
     def send(self, command):
         if self.child and not self.deadline:
@@ -284,6 +323,9 @@ class Tray:
                 continue
             if line == b"closing":
                 self.closing()
+            elif line in REVIEW_STATUS:
+                self.review_info.set_label(REVIEW_STATUS[line])
+                self.review_info.show()
             elif line in (b"muted", b"streaming", b"waiting"):
                 self.last = now
                 self.show(line.decode())

@@ -1,4 +1,6 @@
 """Run with dbus-run-session -- python3 -B tray/test_controls.py. No Skydive worker."""
+from pathlib import Path
+import tempfile
 import subprocess
 import sys
 import time
@@ -16,7 +18,12 @@ for command in sys.stdin:
     if command.strip() == 'stop':
         if sys.argv[1] == 'hang': continue
         sys.exit(0)
-    print('muted', flush=True)
+    if command.strip() in ('auto', 'review'):
+        print('review-sent', flush=True)
+    elif command.strip() == 'cancel':
+        print('review-cancelled', flush=True)
+    else:
+        print('muted', flush=True)
 """
 children = []
 modes = iter(["fail", "ok", "hang", "ok", "ok", "ok"])
@@ -67,8 +74,19 @@ for size in [(3840, 2160), (4096, 3072), (4000, 4000), (2160, 7680), (7680, 2160
 busy = True
 # No real status notifier or fallback icon on the test desktop.
 geometry = patch("skydive.logical_size", return_value=None).start()
+prefs = tempfile.TemporaryDirectory()
+preference = Path(prefs.name) / "auto-review"
 with patch("skydive.Indicator"):
-    tray = Tray(spawn, lambda: busy)
+    tray = Tray(spawn, lambda: busy, preference)
+assert not tray.auto.get_active() and not tray.review.get_sensitive()
+
+def review_label(label):
+    end = time.monotonic() + 3
+    while tray.review_info.get_label() != label or not tray.review_info.get_visible():
+        assert time.monotonic() < end
+        GLib.MainContext.default().iteration(False)
+        time.sleep(.01)
+
 
 def wait(state):
     end = time.monotonic() + 9
@@ -105,6 +123,14 @@ tray.presets[0.5].activate()
 tray.start_item.activate()
 tray.start()
 wait("streaming")
+assert tray.review.get_sensitive() and not tray.review_info.get_visible()
+tray.review.activate()
+review_label("Review requested")
+assert not preference.exists()
+tray.review_info.hide()
+tray.auto.set_active(True)
+review_label("Review requested")
+assert preference.is_file()
 assert len(children) == 2 and scales == [0.25, 0.5]
 tray.presets[0.625].activate()
 assert tray.active_scale == 0.5 and tray.presets[0.625].get_active()
@@ -118,6 +144,10 @@ tray.enabled.set_active(True)
 assert tray.state == "idle" and tray.child is None
 tray.start_item.activate()
 wait("streaming")
+review_label("Review requested")
+tray.auto.set_active(False)
+review_label("Review cancelled")
+assert not preference.exists()
 tray.stop()
 wait("failed")
 assert children[-1].returncode == -9
@@ -135,4 +165,5 @@ assert scales == [0.25, 0.5, 0.625, 0.375, 0.75, 0.25]
 GLib.idle_add(tray.quit)
 Gtk.main()
 assert all(p.poll() is not None for p in children) and tray.child is None
+prefs.cleanup()
 print("Busy guard, retry, double start, mute, stop, timeout and quit passed")
