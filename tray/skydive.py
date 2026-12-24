@@ -11,7 +11,8 @@ import time
 
 import gi
 gi.require_version("Gtk", "3.0")
-from gi.repository import GLib, Gtk
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, GLib, Gtk
 
 try:
     from gi.repository import GLibUnix
@@ -45,6 +46,30 @@ STATUS = {
     "failed": _("Session failed · retry Start voice"),
     "ended": _("Session ended · microphone off"),
 }
+
+
+def logical_size(display):
+    # Wayland monitor geometry already includes rotation and fractional scaling.
+    # XWayland may present a virtual desktop rather than the portal outputs.
+    if not display or display.__gtype__.name != "GdkWaylandDisplay" or display.get_n_monitors() != 1:
+        return None
+    monitor = display.get_monitor(0)
+    if monitor:
+        rect = monitor.get_geometry()
+        if rect.width >= 2 and rect.height >= 2:
+            return rect.width, rect.height
+    return None
+
+
+def choices(size):
+    modes = {}
+    for cap, label in PRESETS.items():
+        if size and max(size) <= max(PRESETS) and (max(size) & ~1) <= cap:
+            w, h = size
+            modes[cap] = _("Native") + f" ({w & ~1}×{h & ~1})"
+            break
+        modes[cap] = f"{label} (≤ {cap} px)"
+    return modes
 
 
 def other_session():
@@ -87,10 +112,13 @@ class Tray:
         self.info = item("Skydive Voice")
         self.menu.append(Gtk.SeparatorMenuItem())
         item(_("Resolution for next start"))
+        self.preferred = 1280
+        self.modes = {}
         self.presets = {}
         group = None
-        for cap, label in PRESETS.items():
-            button = Gtk.RadioMenuItem.new_with_label(group, f"{label} ({cap} px)")
+        for cap in PRESETS:
+            button = Gtk.RadioMenuItem.new_with_label(group, "")
+            button.connect("toggled", self.select, cap)
             group = button.get_group()
             self.presets[cap] = button
             self.menu.append(button)
@@ -102,11 +130,31 @@ class Tray:
         self.menu.append(Gtk.SeparatorMenuItem())
         item(_("Quit"), self.quit)
         self.menu.show_all()
+        self.refresh_modes()
         self.icon = Indicator.Indicator.new(NAME, ICON, Indicator.IndicatorCategory.APPLICATION_STATUS)
         self.icon.set_menu(self.menu)
         self.show("busy" if busy() else "idle")
         self.icon.set_status(Indicator.IndicatorStatus.ACTIVE)
         self.timer = GLib.timeout_add(250, self.tick)
+
+    def select(self, button, cap):
+        if button.get_active():
+            self.preferred = cap
+
+    def refresh_modes(self):
+        modes = choices(logical_size(Gdk.Display.get_default()))
+        if modes == self.modes:
+            return
+        self.modes = modes
+        # A temporarily smaller display must not erase the user's preference.
+        preferred = self.preferred
+        for cap, button in self.presets.items():
+            button.set_visible(cap in modes)
+            if cap in modes:
+                button.set_label(modes[cap])
+                button.set_sensitive(len(modes) > 1)
+        self.presets[min(preferred, max(modes))].set_active(True)
+        self.preferred = preferred
 
     def show(self, state):
         if state == self.state:
@@ -114,7 +162,7 @@ class Tray:
         self.state = state
         label = STATUS[state]
         if self.child:
-            label += f" · {self.active_cap} px"
+            label += f" · ≤ {self.active_cap} px"
         self.info.set_label(label)
         self.icon.set_title("Skydive Voice — " + label)
         icon = {"streaming": "media-record", "muted": "microphone-sensitivity-muted",
@@ -133,6 +181,7 @@ class Tray:
             self.show("busy")
             return
         try:
+            self.refresh_modes()
             self.active_cap = next(cap for cap, button in self.presets.items() if button.get_active())
             self.child = self.spawn(self.active_cap)
         except OSError:
@@ -174,6 +223,7 @@ class Tray:
             if time.monotonic() < self.check_at:
                 return True
             self.check_at = time.monotonic() + 3
+            self.refresh_modes()
             if self.busy():
                 self.show("busy")
             elif self.state == "busy":
@@ -204,6 +254,7 @@ class Tray:
             p.stdin.close()
             p.stdout.close()
             self.child = self.deadline = None
+            self.refresh_modes()
             self.show("failed" if result else "ended")
             if self.quitting:
                 Gtk.main_quit()

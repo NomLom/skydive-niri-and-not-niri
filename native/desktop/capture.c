@@ -129,9 +129,10 @@ bool capture_open(void) {
     FAIL("Unknown capture backend");
   if (app.w < 2 || app.h < 2 || app.w > 16384 || app.h > 16384)
     FAIL("Invalid display dimensions");
-  double factor = cap / MAX(app.w, app.h);
-  app.video_w = MAX(2, 2 * (int)round(app.w * factor / 2));
-  app.video_h = MAX(2, 2 * (int)round(app.h * factor / 2));
+  // The selected display is authoritative, even if the tray saw another size.
+  double factor = MIN(1., cap / MAX(app.w, app.h));
+  app.video_w = MIN(app.w & ~1, MAX(2, 2 * (int)round(app.w * factor / 2)));
+  app.video_h = MIN(app.h & ~1, MAX(2, 2 * (int)round(app.h * factor / 2)));
   x264_param_t p;
   x264_param_default_preset(&p, "ultrafast", "zerolatency");
   p.i_width = app.video_w;

@@ -61,7 +61,7 @@ See [REPL commands](../README.md#repl-commands) for the interactive controls.
 
 ### Video size
 
-The native encoder scales the selected display to a longer side of 1280 pixels
+The native encoder limits the longer side of the selected logical display to 1280 pixels
 by default. It preserves the aspect ratio and rounds each dimension to an even
 number. Set `SDN_VIDEO_CAP` to 1280, 1920, 2560, 3072 or 3840 before starting
 the client. For example:
@@ -70,8 +70,8 @@ the client. For example:
 SDN_VIDEO_CAP=2560 bun run start
 ```
 
-Higher settings can improve text legibility on wide displays. They cost more
-CPU and bandwidth and can upscale smaller displays. The client advertises the
+Higher ceilings can improve text legibility on wide displays at the cost of
+CPU and bandwidth. Smaller displays are never enlarged. The client advertises the
 H.264 level selected by x264. If the connection fails, try a smaller size.
 Run `bash testing/video-size.sh` with ffprobe installed to check the encoder
 offline using generated frames.
@@ -88,6 +88,13 @@ checkout. Alternatively, run `python3 tray/install.py` with Bun on PATH to add
 **Skydive Voice** to the application menu. The entry points to this checkout.
 To uninstall, quit the tray and delete the desktop file printed by the installer.
 Reinstall if you move the checkout or Bun.
+
+For a single Wayland monitor the tray uses its logical size to hide redundant
+ceilings. **Native** means the logical display size rounded down to even
+dimensions. A 1920×1080 display offers Low and Native. A display up to 1280 px
+has only Native. With multiple or unknown outputs, all ceilings remain available.
+The helper always applies the ceiling to the display selected for sharing.
+No choice exceeds 3840 px.
 
 Opening the tray leaves it idle. Choose a resolution and click **Start voice**
 to start sharing with the usual portal permissions. Changing the selection

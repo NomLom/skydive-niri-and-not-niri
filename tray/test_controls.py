@@ -2,10 +2,10 @@
 import subprocess
 import sys
 import time
-
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from skydive import Tray, GLib, Gtk
+from skydive import Tray, GLib, Gtk, choices, logical_size, PRESETS
 
 fake = """
 import sys
@@ -31,8 +31,29 @@ def spawn(cap):
     return p
 
 
+def display(*sizes):
+    return SimpleNamespace(
+        __gtype__=SimpleNamespace(name="GdkWaylandDisplay"),
+        get_n_monitors=lambda: len(sizes),
+        get_monitor=lambda i: SimpleNamespace(get_geometry=lambda: SimpleNamespace(
+            width=sizes[i][0], height=sizes[i][1])),
+    )
+
+
+assert logical_size(None) is None
+assert logical_size(display()) is None
+assert logical_size(display((1920, 1080), (2560, 1440))) is None
+assert logical_size(display((5297, 1490))) == (5297, 1490)
+assert choices(None) == choices((5297, 1490)) == choices((3841, 2160))
+assert list(choices((1281, 721))) == [1280]
+assert list(choices((1080, 1920))) == [1280, 1920]
+assert list(choices((1440, 2560))) == [1280, 1920, 2560]
+assert list(choices((1366, 768))) == [1280, 1920]
+assert list(choices((3840, 2160))) == list(PRESETS)
+
 busy = True
 # No real status notifier or fallback icon on the test desktop.
+geometry = patch("skydive.logical_size", return_value=None).start()
 with patch("skydive.Indicator"):
     tray = Tray(spawn, lambda: busy)
 
@@ -43,6 +64,17 @@ def wait(state):
         GLib.MainContext.default().iteration(False)
         time.sleep(.01)
 
+tray.presets[3072].activate()
+for size, cap in [((1024, 768), 1280), ((1280, 720), 1280), ((1920, 1080), 1920),
+                  ((2560, 1440), 2560), (None, 3072)]:
+    geometry.return_value = size
+    tray.refresh_modes()
+    assert tray.presets[cap].get_active()
+    assert [n for n, b in tray.presets.items() if b.get_visible()] == list(choices(size))
+    assert tray.presets[cap].get_sensitive() == (cap != 1280)
+    if size:
+        assert f"{size[0]}×{size[1]}" in tray.presets[cap].get_label()
+tray.presets[1280].activate()
 tray.start()
 assert not children and not tray.start_item.get_sensitive()
 busy = False

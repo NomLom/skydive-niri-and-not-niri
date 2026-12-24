@@ -4,7 +4,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: skydive-niri\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-20 13:23+0000\n"
+"POT-Creation-Date: 2026-12-24 03:43+0000\n"
 "PO-Revision-Date: 2026-12-20 21:16+0900\n"
 "Last-Translator: Automatically generated\n"
 "Language-Team: none\n"
@@ -143,6 +143,10 @@ msgstr "Session failed · retry Start voice"
 #: tray/skydive.py
 msgid "Session ended · microphone off"
 msgstr "Session ended · microphone off"
+
+#: tray/skydive.py
+msgid "Native"
+msgstr "Native"
 
 #: tray/skydive.py
 msgid "Resolution for next start"
