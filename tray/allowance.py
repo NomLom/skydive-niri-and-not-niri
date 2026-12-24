@@ -81,12 +81,12 @@ def draw_ring(cr, rows):
         cr.stroke()
         if left:
             cr.set_source_rgb(*tint(left))
-            cr.arc(0, 0, 11.5, end - (end - start) * left / 100, end)
+            cr.arc(0, 0, 11.5, start, start + (end - start) * left / 100)
             cr.stroke()
         elif rows:
             # Distinguish exhaustion from missing data.
             cr.set_source_rgb(*tint(0))
-            cr.arc(0, 0, 11.5, end - .12, end)
+            cr.arc(0, 0, 11.5, start, start + .12)
             cr.stroke()
 
 

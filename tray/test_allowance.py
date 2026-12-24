@@ -21,6 +21,19 @@ class Tests(unittest.TestCase):
         self.assertNotIn("credit", summary(rows, 100))
         self.assertEqual(windows(dict(rateLimits=dict(primary=dict(usedPercent=-1,windowDurationMins=10)))), [])
 
+    def test_remaining_arc_clockwise(self):
+        surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, 34, 40)
+        ctx = cairo.Context(surface)
+        ctx.translate(17, 20)
+        draw_ring(ctx, [(10080, 12, None)])
+        pixels = bytes(surface.get_data())
+        def coloured(x):
+            offset = (9 * 34 + x) * 4
+            rgb = pixels[offset:offset + 3]
+            return max(rgb) - min(rgb) > 60
+        self.assertTrue(coloured(21))
+        self.assertFalse(coloured(12))
+
     def test_ring(self):
         self.assertEqual(tint(50), tint(100))
         self.assertGreater(tint(10)[0], tint(10)[2])
