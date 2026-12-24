@@ -433,6 +433,8 @@ class Tray:
             if self.access:
                 self.access.close()
             self.child = self.deadline = None
+            if self.bar and self.bar.allowance and not self.quitting:
+                self.bar.allowance.disconnected()
             self.refresh_modes()
             self.show("failed" if result else "ended")
             if self.quitting:
@@ -455,6 +457,7 @@ if __name__ == "__main__":
     from bar import Bar
     tray = Tray(spawn=lambda scale, **kw: launch(scale, args.bun, **kw))
     tray.bar = Bar(tray)
+    tray.bar.monitor_allowance()
     tray.bar.connect("hide", lambda *_: tray.visible.set_active(False))
     for sig in (signal.SIGINT, signal.SIGTERM):
         add_signal(GLib.PRIORITY_DEFAULT, sig, tray.quit)

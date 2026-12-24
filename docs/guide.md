@@ -137,6 +137,23 @@ to stop the Bun worker and block starts while keeping the icon available.
 Re-enabling returns to idle. This switch resets on quit. **Quit** also removes
 the tray icon. The tray controls only the worker it started.
 
+### Codex allowance ring
+
+The ring inside Stop shows the signed-in Codex account's recurring limits.
+It stays blue down to 50% left, then shifts through amber to red. One window
+uses the whole circle. With two, the shorter window is on the right and the
+longer one on the left. Hover for percentages, local renewal times and the
+last check. Grey without a coloured mark means unavailable. The centre
+square still warns about session inactivity.
+
+The optional Codex CLI must be signed in and available on PATH or in
+`~/.local/bin`. The tray reads `account/rateLimits/read` through the local
+Codex app server at launch, every five minutes while connected and after
+a session ends with the tray open. Click the ring offline to refresh.
+During a session the button still stops sharing. Checks contact the account
+service without opening Skydive. They exclude one-off reset credits and
+cannot measure usage attributable to Skydive alone.
+
 ### Local dictation
 
 Click the left mic once and speak. After about 1.2 seconds of quiet following

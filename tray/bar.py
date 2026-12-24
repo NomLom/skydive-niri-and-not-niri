@@ -6,6 +6,7 @@ import gi
 gi.require_version("GtkLayerShell", "0.1")
 from dictation import Dictation
 from timeouts import Clock
+from allowance import Allowance, draw_ring
 from gi.repository import GtkLayerShell as Layer, Gtk, Gdk, GLib, Pango
 
 IDLE = 15
@@ -96,10 +97,11 @@ class Bar(Gtk.Window):
         self.clock=Clock(self)
         box.pack_start(self.clock,False,False,0)
         box.pack_start(self.mic,False,False,0)
+        self.allowance=None
         self.stop=Gtk.Button()
         self.stop.set_tooltip_text("Disconnect and stop sharing")
         self.stop.set_focus_on_click(False)
-        self.stop.connect("clicked",lambda *_: tray.stop())
+        self.stop.connect("clicked",self.stop_or_refresh)
         self.art=Gtk.DrawingArea()
         self.art.set_size_request(34,40)
         self.art.connect("draw",self.draw_stop)
@@ -173,6 +175,16 @@ class Bar(Gtk.Window):
             cr.set_line_width(1.8)
             cr.stroke()
 
+    def monitor_allowance(self):
+        self.allowance=Allowance(self)
+        self.stop.set_sensitive(True)
+
+    def stop_or_refresh(self,*_):
+        if self.tray.child:
+            self.tray.stop()
+        elif self.allowance:
+            self.allowance.refresh()
+
     def draw_stop(self,widget,cr):
         cr.translate(widget.get_allocated_width()/2,widget.get_allocated_height()/2)
         rgb=colour(self.heat)
@@ -183,6 +195,8 @@ class Bar(Gtk.Window):
         cr.set_source_rgb(.98,.99,1)
         cr.arc(0,0,14,0,math.tau)
         cr.fill()
+        if self.allowance:
+            draw_ring(cr,self.allowance.rows)
         cr.set_source_rgb(*rgb)
         cr.rectangle(-6,-6,12,12)
         cr.fill()
@@ -238,7 +252,12 @@ class Bar(Gtk.Window):
             self.mic_art.queue_draw()
             self.mic.set_tooltip_text("Mute microphone" if mic else "Turn microphone on")
             self.mic.set_sensitive(live or t.start_item.get_sensitive())
-            self.stop.set_sensitive(bool(t.child) and not t.deadline)
+            self.stop.set_sensitive(not t.deadline and bool(t.child or self.allowance))
+            if self.allowance:
+                if live:
+                    self.allowance.connected()
+                else:
+                    self.allowance.tooltip()
             if not t.child:
                 self.awaiting=None
         local=self.dictation
