@@ -325,7 +325,6 @@ if __name__ == "__main__":
     tray = Tray(spawn=lambda **kw: launch(args.bun, **kw))
     tray.bar = Bar(tray)
     tray.bar.monitor_allowance()
-    tray.bar.connect("hide", lambda *_: tray.visible.set_active(False))
     for sig in (signal.SIGINT, signal.SIGTERM):
         add_signal(GLib.PRIORITY_DEFAULT, sig, tray.quit)
     GLib.idle_add(tray.prepare_access)
