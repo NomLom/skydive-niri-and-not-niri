@@ -122,7 +122,16 @@ class Bar(Gtk.Window):
         box.pack_start(self.stop,False,False,0)
         self.connect("delete-event",lambda *_: self.hide_on_delete())
         self.monitor=Gdk.Display.get_default().get_monitor(0)
-        Layer.set_monitor(self,self.monitor)
+        # On a single output let KWin choose the current Wayland output.
+        # Pinning a removed wl_output prevents remapping after monitor sleep.
+        self.pinned=self.get_display().get_n_monitors()>1
+        if self.pinned:
+            Layer.set_monitor(self,self.monitor)
+        self.remapping=False
+        self.display_timer=None
+        self.display_handler=self.get_screen().connect("monitors-changed",self.display_changed)
+        self.connect("destroy",self.disconnect_display)
+        self.connect("hide",self.on_hide)
         self.show_all()
         self.set_focus(None)
         # Keep saved coordinates relative to the original full-width bar.
@@ -144,6 +153,42 @@ class Bar(Gtk.Window):
         self.previous=None
         self.update()
         self.timer=GLib.timeout_add(50,self.update)
+
+    def on_hide(self,*_):
+        if not self.remapping:
+            self.tray.visible.set_active(False)
+
+    def disconnect_display(self,*_):
+        self.get_screen().disconnect(self.display_handler)
+        if self.display_timer:
+            GLib.source_remove(self.display_timer)
+            self.display_timer=None
+
+    def display_changed(self,*_):
+        if self.display_timer:
+            GLib.source_remove(self.display_timer)
+        self.display_timer=GLib.timeout_add(250,self.restore_display)
+
+    def restore_display(self):
+        self.display_timer=None
+        display=self.get_display()
+        if not display.get_n_monitors():
+            return False
+        visible=self.get_visible()
+        self.remapping=True
+        try:
+            if visible:
+                self.hide()
+            self.monitor=display.get_monitor(0)
+            self.pinned=self.pinned or display.get_n_monitors()>1
+            if self.pinned:
+                Layer.set_monitor(self,self.monitor)
+            self.place(self.x,self.y)
+            if visible:
+                self.show()
+        finally:
+            self.remapping=False
+        return False
 
     def set_prompt_width(self,width):
         self.prompt_width=width
